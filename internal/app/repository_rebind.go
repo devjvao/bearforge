@@ -12,7 +12,7 @@ import (
 )
 
 // RepositoryRebindRequest selects registered repositories and the exact saved
-// grant reviewed before changing their API association and HTTPS helper routing.
+// grant reviewed before changing their saved connection for managed operations.
 type RepositoryRebindRequest struct {
 	Repositories        []string
 	Connection, GrantID string
@@ -21,7 +21,7 @@ type RepositoryRebindRequest struct {
 }
 
 // RebindRepositories rotates saved credentials without cloning, fetching, or
-// changing worktrees. A journal owns the helper/catalog persistence boundaries.
+// changing worktrees. A journal owns legacy helper cleanup and catalog updates.
 func (s *Service) RebindRepositories(ctx context.Context, req RepositoryRebindRequest) (Result, error) {
 	r := NewResult("repo.rebind")
 	if len(req.Repositories) == 0 {
@@ -75,9 +75,9 @@ func (s *Service) RebindRepositories(ctx context.Context, req RepositoryRebindRe
 		r.Items = append(r.Items, Item{Repository: id, Path: path, Outcome: "planned"})
 	}
 	encoded, err := json.Marshal(struct {
-		Root, Revision string
-		Steps          []Step
-	}{s.Store.RootPath(), revision, steps})
+		Root, Revision, GitIntegration string
+		Steps                          []Step
+	}{s.Store.RootPath(), revision, managedHTTPSIntegration, steps})
 	if err != nil {
 		return r, err
 	}
@@ -214,7 +214,7 @@ func rebindReview(step Step, path string) ImportReassociationChange {
 	change := ImportReassociationChange{Repository: step.Repository, Path: path, Origin: after.Remotes["origin"], Previous: previous,
 		CatalogPrevious: &previous, Replacement: importConnectionBinding(after), GitIntegration: "unchanged_ssh"}
 	if strings.HasPrefix(change.Origin, "https://") {
-		change.HelperScope, change.GitIntegration = change.Origin, "replace_scoped_helper"
+		change.HelperScope, change.GitIntegration = change.Origin, managedHTTPSIntegration
 		if previous.Connection != "" {
 			change.ReviewedBindings = []ImportConnectionBinding{previous}
 		}
@@ -307,12 +307,9 @@ func (s *Service) applyRepositoryRebind(ctx context.Context, op *Operation) (Res
 		}
 		s.event(step.Repository, "running")
 		if current.GitURL != "" {
-			if s.RebindConnection == nil {
-				return fail(domain.E("unavailable", "reviewed Git connection replacement is unavailable"))
-			}
 			previous := current
 			previous.Connection, previous.GrantID = before.Provider["connection"], before.Provider["grant_id"]
-			if err := s.RebindConnection(ctx, path, previous, current); err != nil {
+			if err := s.migrateGitHelper(ctx, path, previous, current); err != nil {
 				return fail(err)
 			}
 		}

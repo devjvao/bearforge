@@ -27,7 +27,11 @@ func (s *Service) planWorkspaceBranch(ctx context.Context, bare, remote string, 
 	remoteRef := "refs/remotes/" + remote + "/" + step.Branch
 	var remoteOID string
 	if !req.Offline && req.Base == "" && req.Tracking != "preserve" {
-		oid, err := s.Git.AdvertisedBranch(ctx, bare, remote, step.Branch)
+		git, err := s.managedGit(repo, remote)
+		if err != nil {
+			return err
+		}
+		oid, err := git.AdvertisedBranch(ctx, bare, remote, step.Branch)
 		if err != nil {
 			return fmt.Errorf("select a workspace branch (use --offline for cached branch selection): %w", err)
 		}
@@ -189,7 +193,11 @@ func (s *Service) prepareRemoteBranch(ctx context.Context, bare string, repo dom
 	if repo.Remotes[pin.Remote] != pin.URL {
 		return domain.E("conflict", "selected remote changed since planning; review the add plan again")
 	}
-	oid, err := s.Git.AdvertisedBranch(ctx, bare, pin.Remote, step.Branch)
+	git, err := s.managedGit(repo, pin.Remote)
+	if err != nil {
+		return err
+	}
+	oid, err := git.AdvertisedBranch(ctx, bare, pin.Remote, step.Branch)
 	if err != nil {
 		return err
 	}
@@ -197,7 +205,7 @@ func (s *Service) prepareRemoteBranch(ctx context.Context, bare string, repo dom
 		return domain.E("conflict", "remote branch changed since planning; review the add plan again")
 	}
 	if oid != "" {
-		if err := s.Git.FetchBranch(ctx, bare, pin.Remote, step.Branch, oid); err != nil {
+		if err := git.FetchBranch(ctx, bare, pin.Remote, step.Branch, oid); err != nil {
 			return err
 		}
 	}

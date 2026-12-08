@@ -323,7 +323,7 @@ func (s *Service) commitImportTask(ctx context.Context, op *Operation, result im
 	if err := checkRepositoryFolder(catalog, repo); err != nil {
 		return fail(err, false)
 	}
-	if err := s.bindImportStep(ctx, *step, item.Path); err != nil {
+	if err := s.migrateImportHelper(ctx, *step, item.Path); err != nil {
 		return fail(err, false)
 	}
 	if !exists || !reflect.DeepEqual(registered, repo) {

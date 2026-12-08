@@ -158,7 +158,7 @@ func TestHumanRepairPreviewWrapsBindingsAndPreservesReviewDetails(t *testing.T) 
 	}
 	assertResultLinesFit(t, output.String(), 80)
 	compact := compactResultText(output.String())
-	for _, want := range []string{change.Path, change.Previous.GrantID, change.Replacement.GrantID, "catalog account", "catalog-grant", "previous helper", "helper-grant", change.Origin, "useHttpPath=true", "octocat"} {
+	for _, want := range []string{change.Path, change.Previous.GrantID, change.Replacement.GrantID, "catalog account", "catalog-grant", "previous helper", "helper-grant", change.Origin, "Remove matching legacy Bearforge helper settings", "octocat"} {
 		if !strings.Contains(compact, compactResultText(want)) {
 			t.Errorf("repair preview lost %q: %s", want, output.String())
 		}

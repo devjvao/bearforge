@@ -63,8 +63,8 @@ func TestRecloneSSHDoesNotRequireAPICredentials(t *testing.T) {
 			s.GitForConnection = func(domain.CredentialRequest) (app.Git, error) {
 				return nil, errors.New("SSH does not use an HTTPS transfer client")
 			}
-			s.BindConnection = func(context.Context, string, domain.CredentialRequest) error {
-				return errors.New("SSH does not persist an HTTPS helper")
+			s.RemoveLegacyGitHelper = func(context.Context, string, domain.CredentialRequest, domain.CredentialRequest) error {
+				return errors.New("unexpected HTTPS helper migration for SSH")
 			}
 			plan, err := s.RecloneRepository(ctx, "api", true, "")
 			if err != nil {
@@ -105,9 +105,10 @@ func TestRecloneRestoresReboundOriginAuthentication(t *testing.T) {
 		scoped = req
 		return &importGit{Git: client, local: filepath.Join(filepath.Dir(store.Root), "remote")}, nil
 	}
-	s.BindConnection = func(ctx context.Context, path string, req domain.CredentialRequest) error {
+	migrate := s.RemoveLegacyGitHelper
+	s.RemoveLegacyGitHelper = func(ctx context.Context, path string, previous, req domain.CredentialRequest) error {
 		bound = req
-		return s.RebindConnection(ctx, path, domain.CredentialRequest{}, req)
+		return migrate(ctx, path, previous, req)
 	}
 	plan, err = s.RecloneRepository(ctx, "api", true, "")
 	if err != nil {
@@ -123,8 +124,8 @@ func TestRecloneRestoresReboundOriginAuthentication(t *testing.T) {
 	if len(resolver.requests) != 1 || resolver.requests[0] != expected {
 		t.Fatalf("reclone resolved credentials with the wrong scope: %+v", resolver.requests)
 	}
-	if helper, err := client.Config(ctx, bare, "credential."+expected.GitURL+".helper"); err != nil || helper == "" {
-		t.Fatalf("published repository lacks the restored binding: %q %v", helper, err)
+	if helper, err := client.Config(ctx, bare, "credential."+expected.GitURL+".helper"); err != nil || helper != "" {
+		t.Fatalf("reclone installed a shared Git credential override: %v", err)
 	}
 }
 
@@ -168,7 +169,7 @@ func checkRecloneBindingResume(t *testing.T, legacy bool) {
 	}
 	bindingErr := errors.New("binding temporarily unavailable")
 	attempts := 0
-	s.BindConnection = func(context.Context, string, domain.CredentialRequest) error {
+	s.RemoveLegacyGitHelper = func(context.Context, string, domain.CredentialRequest, domain.CredentialRequest) error {
 		attempts++
 		if attempts == 1 {
 			return bindingErr

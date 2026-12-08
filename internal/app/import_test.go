@@ -202,7 +202,7 @@ func TestImportAcceptsSavedConnectionNamesAndRefreshesSameGrantOnResume(t *testi
 	s.Git = &importGit{Git: s.Git, local: remote, fail: "/api.git"}
 	resolver := &importResolver{grant: "grant"}
 	s.Credentials = resolver
-	s.BindConnection = func(context.Context, string, domain.CredentialRequest) error { return nil }
+	s.RemoveLegacyGitHelper = func(context.Context, string, domain.CredentialRequest, domain.CredentialRequest) error { return nil }
 	selected := importSelection("api")
 	selected.Source.Connection = "Work GitHub"
 	selected.Source.GrantID = "grant"
@@ -230,15 +230,12 @@ func TestImportReviewedGrantCannotChangeAndReassociationRepairsSameOperation(t *
 	resolver := &importResolver{grant: "old-grant"}
 	s.Credentials = resolver
 	bound := 0
-	s.BindConnection = func(ctx context.Context, path string, req domain.CredentialRequest) error {
+	s.RemoveLegacyGitHelper = func(_ context.Context, _ string, _, req domain.CredentialRequest) error {
 		bound++
 		if req.GrantID != resolver.grant {
 			return errors.New("wrong bound grant")
 		}
 		return nil
-	}
-	s.RebindConnection = func(ctx context.Context, path string, _, current domain.CredentialRequest) error {
-		return s.BindConnection(ctx, path, current)
 	}
 	api, worker := importSelection("api"), importSelection("worker")
 	api.Source.Connection, api.Source.GrantID = "work", "old-grant"

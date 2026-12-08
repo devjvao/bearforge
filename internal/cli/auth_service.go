@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"os"
 	"strings"
 	"sync"
 
@@ -46,35 +45,14 @@ func (o *options) configureServiceAuthentication(service *app.Service) serviceAu
 		}
 		return o.connectionGit(client, request.Connection, request.GrantID, request.GitURL)
 	}
-	service.BindConnection = func(ctx context.Context, path string, request domain.CredentialRequest) error {
-		if request.TokenEnv != "" || request.Connection == "" || !strings.HasPrefix(request.GitURL, "https://") {
-			return nil
-		}
+	service.RemoveLegacyGitHelper = func(ctx context.Context, path string, previous, current domain.CredentialRequest) error {
 		client, ok := base.(*gitcli.Client)
 		if !ok {
-			return domain.E("unavailable", "Git adapter cannot persist a saved connection")
+			return domain.E("unavailable", "Git adapter cannot migrate a legacy credential helper")
 		}
-		executable, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		return client.BindConnection(ctx, path, gitcli.ConnectionBinding{Connection: request.Connection, GrantID: request.GrantID, URL: request.GitURL, Executable: executable})
-	}
-	service.RebindConnection = func(ctx context.Context, path string, previous, current domain.CredentialRequest) error {
-		if current.TokenEnv != "" || current.Connection == "" || !strings.HasPrefix(current.GitURL, "https://") {
-			return nil
-		}
-		client, ok := base.(*gitcli.Client)
-		if !ok {
-			return domain.E("unavailable", "Git adapter cannot repair a saved connection")
-		}
-		executable, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		oldBinding := gitcli.ConnectionBinding{Connection: previous.Connection, GrantID: previous.GrantID, URL: previous.GitURL, Executable: executable}
-		newBinding := gitcli.ConnectionBinding{Connection: current.Connection, GrantID: current.GrantID, URL: current.GitURL, Executable: executable}
-		return client.RebindConnection(ctx, path, oldBinding, newBinding)
+		oldBinding := gitcli.ConnectionBinding{Connection: previous.Connection, GrantID: previous.GrantID, URL: previous.GitURL}
+		newBinding := gitcli.ConnectionBinding{Connection: current.Connection, GrantID: current.GrantID, URL: current.GitURL}
+		return client.RemoveLegacyGitHelper(ctx, path, oldBinding, newBinding)
 	}
 	return credentials
 }

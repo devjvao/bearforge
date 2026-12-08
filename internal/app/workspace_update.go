@@ -318,7 +318,7 @@ func (s *Service) applyMappedWorkspaceUpdate(ctx context.Context, req UpdateWork
 		intentErr = s.Store.CheckWorkspaceRevisions(req.Workspace, snapshot.workspaceRevision, snapshot.catalogRevision)
 		return intentErr
 	}}
-	result, err := s.executeWorktreeUpdate(ctx, req, g, p, &reviewed)
+	result, err := s.executeWorktreeUpdate(ctx, req, g, snapshot.catalog.Repositories[req.Repository], p, &reviewed)
 	if intentErr != nil && len(result.Items) > 0 && len(result.Items[0].AppliedMoves) == 0 {
 		result.Items[0].Outcome = "skipped"
 	}

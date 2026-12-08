@@ -108,6 +108,7 @@ func tokenSetupGuide(c Connection) string {
 			"- Project permissions: Project read, if the form includes this selector.",
 			"Use your Git username. The account must already have repository access; company policy may require token approval.")
 	}
+	lines = append(lines, "Bearforge uses this token for API access and managed HTTPS reads. Git and IDE pushes use your usual Git credentials.")
 	return strings.Join(lines, "\n")
 }
 

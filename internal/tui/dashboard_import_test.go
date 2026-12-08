@@ -611,8 +611,13 @@ func TestDashboardImportReviewSeparatesEnvironmentAPIFromExistingGit(t *testing.
 	m.importRun.phase = importReview
 	m.importRun.request = app.ImportRequest{Repositories: []app.ImportRepository{{ID: "api", Transport: "https", Source: domain.RepositorySource{Connection: "work", GrantID: "grant", TokenEnv: "WORK_TOKEN"}}}}
 	content := strings.Join(m.importContent(), "\n")
-	if strings.Contains(content, "remote-scoped Bearforge credential helper") || !strings.Contains(content, "API credential: environment variable WORK_TOKEN") || !strings.Contains(content, "existing configured Git helpers") {
+	if strings.Contains(content, "Bearforge HTTPS reads use this grant") || !strings.Contains(content, "API credential: environment variable WORK_TOKEN") || !strings.Contains(content, "existing configured Git helpers") {
 		t.Fatalf("mixed credential preview mislabels Git account: %s", content)
+	}
+	m.importRun.request.Repositories[0].Source.TokenEnv = ""
+	content = strings.Join(m.importContent(), "\n")
+	if !strings.Contains(content, "Bearforge HTTPS reads use this grant") || !strings.Contains(content, "Git and IDE pushes use your usual Git credentials") {
+		t.Fatalf("saved connection preview mislabels push credentials: %s", content)
 	}
 }
 

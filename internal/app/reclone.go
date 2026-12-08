@@ -256,7 +256,7 @@ func (s *Service) stageReclone(ctx context.Context, op *Operation, step *Step, r
 	if err := prepare.PrepareReclone(ctx, stage, repo, op.ID); err != nil {
 		return err
 	}
-	if err := s.bindTransferConnection(ctx, stage, credentials); err != nil {
+	if err := s.migrateGitHelper(ctx, stage, domain.CredentialRequest{}, credentials); err != nil {
 		return err
 	}
 	step.State = "publishing"

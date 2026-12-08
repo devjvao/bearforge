@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -73,7 +74,7 @@ func (s *Service) Sync(ctx context.Context, names []string, jobs int, dry bool) 
 			failures[i] = err
 		} else {
 			s.event(item.Repository, "running")
-			failures[i] = s.Git.Fetch(ctx, item.Path)
+			failures[i] = s.syncRepository(ctx, c.Repositories[item.Repository], item.Path)
 		}
 		item.Outcome = "synced"
 		if failures[i] != nil {
@@ -88,6 +89,22 @@ func (s *Service) Sync(ctx context.Context, names []string, jobs int, dry bool) 
 		r.Outcome = "partial"
 	}
 	return r, err
+}
+
+func (s *Service) syncRepository(ctx context.Context, repo domain.Repository, path string) error {
+	git, err := s.managedGit(repo, "")
+	if err != nil {
+		return err
+	}
+	// A later API token override selects native Git for this fetch. The saved
+	// grant still identifies the helper installed before the override.
+	binding := domain.CredentialRequest{GitURL: repo.Remotes["origin"], Connection: repo.Provider["connection"], GrantID: repo.Provider["grant_id"]}
+	if strings.HasPrefix(binding.GitURL, "https://") && binding.Connection != "" && binding.GrantID != "" {
+		if err := s.migrateGitHelper(ctx, path, domain.CredentialRequest{}, binding); err != nil {
+			return err
+		}
+	}
+	return git.Fetch(ctx, path)
 }
 
 // runSyncJobs claims indices in order. Returning false stops new work while
