@@ -19,6 +19,16 @@ func (s *Service) migrateGitHelper(ctx context.Context, path string, previous, c
 	return s.RemoveLegacyGitHelper(ctx, path, previous, current)
 }
 
+// The registered origin and grant identify the legacy helper even when an API
+// token override is active or the original connection is no longer available.
+func (s *Service) migrateRegisteredGitHelper(ctx context.Context, path string, repo domain.Repository) error {
+	binding := domain.CredentialRequest{GitURL: repo.Remotes["origin"], Connection: repo.Provider["connection"], GrantID: repo.Provider["grant_id"]}
+	if !strings.HasPrefix(binding.GitURL, "https://") || binding.Connection == "" || binding.GrantID == "" {
+		return nil
+	}
+	return s.migrateGitHelper(ctx, path, domain.CredentialRequest{}, binding)
+}
+
 // managedGit selects the saved HTTPS grant for a network operation. Fetch-all
 // passes an empty remote; the Git adapter scopes its helper to the exact origin.
 func (s *Service) managedGit(repo domain.Repository, remote string) (Git, error) {

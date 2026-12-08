@@ -138,6 +138,13 @@ Repository Git checks use the registered bare repository's configuration, includ
 
 Older Bearforge HTTPS imports installed a repository-local credential helper. Every linked worktree could then present Bearforge's read-only token to the server, even after the server granted your account write access. After upgrading Bearforge, run `bearforge sync REPO` once with the affected repository's registered ID. During this fetch, Bearforge removes matching legacy helper settings from the shared repository. Retry the push from your existing worktree or IDE. This also works for GitHub and Bitbucket Cloud HTTPS imports.
 
+If migration reports a single empty credential helper, an older import may have stopped halfway through setup. Git also uses an empty helper to deliberately disable inherited credentials. Open `git config --local --edit` from the affected worktree or bare repository and locate the `[credential "https://…"]` section for its registered origin.
+
+- To use the same credentials as a normal clone, remove the empty `helper =` line. If the section contains `useHttpPath = true`, keep or remove it according to how your normal clone selects credentials for that URL.
+- To keep a deliberate reset, leave it in place and add your intended scoped helper after it. A second empty `helper =` line confirms that you want inherited helpers disabled without installing another helper.
+
+If a reclone stopped before publishing the bare repository, its Git config is in `.bearforge/staging/OPERATION_ID.git/config` under the Bearforge root. After reviewing the settings, run `bearforge sync REPO` again, or `bearforge operations resume OPERATION_ID` if Bearforge reported an unfinished operation.
+
 For a continued refusal, run `git remote get-url --push origin` in the worktree and check that it points to the intended repository. For HTTPS, check the account and token selected by your normal Git credential manager. For SSH, check which account owns your key. That account needs permission to push to the target branch, and an HTTPS token must also allow writes. Bearforge does not cache the server's push decision.
 
 `bearforge auth logout --connection NAME` removes that local saved grant. It does not revoke the token at the provider. Existing repository references remain disconnected and cannot silently choose another account; use the displayed management link for provider-side revocation. `--yes` is required to replace an existing connection grant noninteractively.
@@ -197,7 +204,7 @@ The repair preview is confirmed before changing the journal and resuming. Termin
 
 Recovering or abandoning a workspace removal keeps the current workspace selected while its manifest remains. If removal has deleted the manifest, refresh selects another available workspace, including when a later journal update fails.
 
-For an HTTPS import with a saved connection, Bearforge supplies its credential only while running a managed Git read for the registered origin. If the server requests credentials and the grant is disconnected, Bearforge reports an authentication failure. Ordinary Git and GoLand use their own Git credentials for fetching and pushing. SSH imports use your existing agent or keys.
+For an HTTPS import with a saved connection, Bearforge supplies its credential only while running a managed Git read for the registered origin URL. During sync, remotes with a different URL use your usual Git credentials, even when their URL is under the same path as the origin. If the server requests credentials and the grant is disconnected, Bearforge reports an authentication failure. Ordinary Git and GoLand use their own Git credentials for fetching and pushing. SSH imports use your existing agent or keys.
 
 ### Case-distinct Git refs on Windows and other filesystems
 

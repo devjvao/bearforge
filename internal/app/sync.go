@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -96,13 +95,8 @@ func (s *Service) syncRepository(ctx context.Context, repo domain.Repository, pa
 	if err != nil {
 		return err
 	}
-	// A later API token override selects native Git for this fetch. The saved
-	// grant still identifies the helper installed before the override.
-	binding := domain.CredentialRequest{GitURL: repo.Remotes["origin"], Connection: repo.Provider["connection"], GrantID: repo.Provider["grant_id"]}
-	if strings.HasPrefix(binding.GitURL, "https://") && binding.Connection != "" && binding.GrantID != "" {
-		if err := s.migrateGitHelper(ctx, path, domain.CredentialRequest{}, binding); err != nil {
-			return err
-		}
+	if err := s.migrateRegisteredGitHelper(ctx, path, repo); err != nil {
+		return err
 	}
 	return git.Fetch(ctx, path)
 }

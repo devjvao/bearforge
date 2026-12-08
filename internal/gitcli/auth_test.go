@@ -2,12 +2,16 @@ package gitcli
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/devjvao/bearforge/internal/domain"
 )
 
 func TestConnectionHelperFailureStopsLaterAccount(t *testing.T) {
@@ -208,6 +212,62 @@ func TestUnreviewedOrMixedLegacyHelperIsPreserved(t *testing.T) {
 			if err != nil || string(got) != strings.Join(values, "\x00")+"\x00" {
 				t.Fatal("mixed or unreviewed helper chain changed")
 			}
+		})
+	}
+}
+
+func TestLegacyHelperMigrationReportsInterruptedInstall(t *testing.T) {
+	client, bare, _ := fixture(t)
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name       string
+		pathValues []string
+		confirmed  []string
+	}{
+		{"inherit helpers after first write", nil, nil},
+		{"keep reset after path setting", []string{"true"}, []string{"", ""}},
+		{"configure scoped helper", []string{"true"}, []string{"", "native-helper"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := ConnectionBinding{Connection: "team", GrantID: "grant", URL: "https://code.example.invalid/" + strings.ReplaceAll(tc.name, " ", "-") + ".git"}
+			key := "credential." + current.URL
+			add := func(suffix, value string) {
+				t.Helper()
+				if _, err := client.Run(ctx, bare, "config", "--local", "--add", key+suffix, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(suffix string, want []string) {
+				t.Helper()
+				got, err := client.localConfigValues(ctx, bare, key+suffix)
+				if err != nil || !slices.Equal(got, want) {
+					t.Fatalf("%s: got %q, want %q, err %v", suffix, got, want, err)
+				}
+			}
+			add(".helper", "")
+			for _, value := range tc.pathValues {
+				add(".useHttpPath", value)
+			}
+			err := client.RemoveLegacyGitHelper(ctx, bare, ConnectionBinding{}, current)
+			var conflict *domain.Error
+			if !errors.As(err, &conflict) || conflict.Code != "conflict" || !strings.Contains(err.Error(), "empty") {
+				t.Fatalf("expected an actionable conflict for an ambiguous credential reset, got %v", err)
+			}
+			check(".helper", []string{""})
+			check(".useHttpPath", tc.pathValues)
+
+			if len(tc.confirmed) == 0 {
+				if _, err := client.Run(ctx, bare, "config", "--local", "--fixed-value", "--unset-all", key+".helper", ""); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				add(".helper", tc.confirmed[1])
+			}
+			if err := client.RemoveLegacyGitHelper(ctx, bare, ConnectionBinding{}, current); err != nil {
+				t.Fatalf("retry after confirming native credential configuration: %v", err)
+			}
+			check(".helper", tc.confirmed)
+			check(".useHttpPath", tc.pathValues)
 		})
 	}
 }

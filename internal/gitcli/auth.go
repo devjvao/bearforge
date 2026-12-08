@@ -58,13 +58,12 @@ func (c *Client) WithConnection(binding ConnectionBinding) (*Client, error) {
 		return nil, err
 	}
 	configured := *c
-	configured.commandConfig = append([]string{}, c.commandConfig...)
-	configured.commandConfig = append(configured.commandConfig, "-c", key+".helper=", "-c", key+".helper="+helper, "-c", key+".useHttpPath=true")
+	configured.connection = &gitConnectionConfig{url: binding.URL, args: []string{"-c", key + ".helper=", "-c", key + ".helper=" + helper, "-c", key + ".useHttpPath=true"}}
 	return &configured, nil
 }
 
 // RemoveLegacyGitHelper recognizes only the reviewed previous or current grant.
-// Fresh repositories and native helper chains require no configuration changes.
+// Fresh repositories and unambiguous native helper chains need no changes.
 func (c *Client) RemoveLegacyGitHelper(ctx context.Context, path string, previous, current ConnectionBinding) error {
 	if previous.URL != "" && previous.URL != current.URL {
 		return domain.E("conflict", "credential reassociation cannot change the remote URL")
@@ -75,9 +74,15 @@ func (c *Client) RemoveLegacyGitHelper(ctx context.Context, path string, previou
 	}
 	reader := *c
 	reader.commandConfig = nil
+	reader.connection = nil
 	helpers, err := reader.localConfigValues(ctx, path, key+".helper")
 	if err != nil {
 		return err
+	}
+	// Older releases wrote the reset before appending their helper. A lone
+	// reset is indistinguishable from a user's choice to disable inheritance.
+	if len(helpers) == 1 && helpers[0] == "" {
+		return domain.E("conflict", "this HTTPS origin's single empty local credential.helper disables inherited credentials. Remove the empty value to use inherited helpers. To retain the reset, append the intended native helper or a second empty value. Review the origin's useHttpPath setting and retry")
 	}
 	for _, helper := range helpers {
 		if !strings.Contains(helper, " auth git-credential --connection ") && !strings.Contains(helper, "Bearforge credential helper failed;") {

@@ -23,7 +23,13 @@ type Client struct {
 	globalConfig  string
 	noSystem      bool
 	commandConfig []string
+	connection    *gitConnectionConfig
 	offline       bool
+}
+
+type gitConnectionConfig struct {
+	url  string
+	args []string
 }
 type CommandError struct {
 	ExitCode  int
@@ -89,6 +95,9 @@ func (c *Client) command(ctx context.Context, dir string, env []string, args ...
 		prefix = append(prefix, "-c", "core.longpaths=true")
 	}
 	prefix = append(prefix, c.commandConfig...)
+	if c.connection != nil {
+		prefix = append(prefix, c.connection.args...)
+	}
 	if dir != "" {
 		prefix = append(prefix, "-C", dir)
 	}
@@ -413,7 +422,7 @@ func (c *Client) Fetch(ctx context.Context, path string) error {
 	}
 	var verificationErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		if _, err := c.Run(ctx, path, "-c", "fetch.parallel=1", "fetch", "--all", "--prune"); err != nil {
+		if err := c.fetchPlannedRemotes(ctx, path, expected.remotes); err != nil {
 			return err
 		}
 		// Separate advertisements are not the transfer's snapshot. Reconcile
@@ -423,8 +432,8 @@ func (c *Client) Fetch(ctx context.Context, path string) error {
 			return err
 		}
 		verificationErr = nil
-		if sameRefNames(expected, after) {
-			verificationErr = c.verifyFetchedRefs(ctx, path, after)
+		if sameRefNames(expected.refs, after.refs) {
+			verificationErr = c.verifyFetchedRefs(ctx, path, after.refs)
 			if verificationErr == nil {
 				return nil
 			}

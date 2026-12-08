@@ -429,21 +429,36 @@ func (c *Client) looseRefSpellings(ctx context.Context, path string, sensitive b
 	return spellings, symlinks, err
 }
 
+type fetchRemote struct {
+	name string
+	git  *Client
+}
+
+type fetchPlan struct {
+	remotes []fetchRemote
+	refs    []string
+}
+
 // fetchRefPlan inspects every selected remote before fetch writes any refs.
-func (c *Client) fetchRefPlan(ctx context.Context, path string) ([]string, error) {
+func (c *Client) fetchRefPlan(ctx context.Context, path string) (fetchPlan, error) {
+	var plan fetchPlan
 	remotes, err := c.fetchRemotes(ctx, path)
 	if err != nil {
-		return nil, err
+		return plan, err
 	}
-	var expected, potential []string
-	for _, remote := range remotes {
-		names, err := c.advertised(ctx, path, remote, remote)
+	plan.remotes, err = c.planFetchRemotes(ctx, path, remotes)
+	if err != nil {
+		return plan, err
+	}
+	var potential []string
+	for _, remote := range plan.remotes {
+		names, err := remote.git.advertised(ctx, path, remote.name, remote.name)
 		if err != nil {
-			return nil, err
+			return plan, err
 		}
-		tagOpt, err := c.Config(ctx, path, "remote."+remote+".tagOpt")
+		tagOpt, err := c.Config(ctx, path, "remote."+remote.name+".tagOpt")
 		if err != nil {
-			return nil, err
+			return plan, err
 		}
 		for _, name := range names {
 			if strings.HasPrefix(name, "refs/tags/") {
@@ -454,18 +469,18 @@ func (c *Client) fetchRefPlan(ctx context.Context, path string) ([]string, error
 				// checks, but only --tags promises to fetch every advertised tag.
 				potential = append(potential, name)
 				if tagOpt == "--tags" {
-					expected = append(expected, name)
+					plan.refs = append(plan.refs, name)
 				}
 			} else {
 				potential = append(potential, name)
-				expected = append(expected, name)
+				plan.refs = append(plan.refs, name)
 			}
 		}
 	}
 	if err := c.checkFetchDestinations(ctx, path, potential); err != nil {
-		return nil, err
+		return plan, err
 	}
-	return expected, nil
+	return plan, nil
 }
 
 func (c *Client) checkFetchDestinations(ctx context.Context, path string, potential []string) error {

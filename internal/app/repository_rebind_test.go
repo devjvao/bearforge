@@ -19,12 +19,16 @@ import (
 
 func rebindFixture(t *testing.T, connected bool) (*app.Service, *config.Store, string, *importResolver) {
 	t.Helper()
+	return rebindOriginFixture(t, connected, "https://github.com/team/api.git")
+}
+
+func rebindOriginFixture(t *testing.T, connected bool, origin string) (*app.Service, *config.Store, string, *importResolver) {
+	t.Helper()
 	s, store, remote := fixture(t)
 	if _, err := s.AddRepository(t.Context(), "api", remote, false); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(store.Root, "repos", "api.git")
-	origin := "https://github.com/team/api.git"
 	if out, err := exec.Command("git", "-C", path, "remote", "set-url", "origin", origin).CombinedOutput(); err != nil {
 		t.Fatalf("set fixture origin: %v %s", err, out)
 	}
