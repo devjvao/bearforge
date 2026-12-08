@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/devjvao/bearforge/internal/app"
@@ -63,8 +64,8 @@ func TestRecloneSSHDoesNotRequireAPICredentials(t *testing.T) {
 			s.GitForConnection = func(domain.CredentialRequest) (app.Git, error) {
 				return nil, errors.New("SSH does not use an HTTPS transfer client")
 			}
-			s.BindConnection = func(context.Context, string, domain.CredentialRequest) error {
-				return errors.New("SSH does not persist an HTTPS helper")
+			s.RemoveLegacyGitHelper = func(context.Context, string, domain.CredentialRequest, domain.CredentialRequest) error {
+				return errors.New("unexpected HTTPS helper migration for SSH")
 			}
 			plan, err := s.RecloneRepository(ctx, "api", true, "")
 			if err != nil {
@@ -105,9 +106,10 @@ func TestRecloneRestoresReboundOriginAuthentication(t *testing.T) {
 		scoped = req
 		return &importGit{Git: client, local: filepath.Join(filepath.Dir(store.Root), "remote")}, nil
 	}
-	s.BindConnection = func(ctx context.Context, path string, req domain.CredentialRequest) error {
+	migrate := s.RemoveLegacyGitHelper
+	s.RemoveLegacyGitHelper = func(ctx context.Context, path string, previous, req domain.CredentialRequest) error {
 		bound = req
-		return s.RebindConnection(ctx, path, domain.CredentialRequest{}, req)
+		return migrate(ctx, path, previous, req)
 	}
 	plan, err = s.RecloneRepository(ctx, "api", true, "")
 	if err != nil {
@@ -116,15 +118,15 @@ func TestRecloneRestoresReboundOriginAuthentication(t *testing.T) {
 	if _, err := s.RecloneRepository(ctx, "api", false, plan.PlanDigest); err != nil {
 		t.Fatal(err)
 	}
-	if scoped != expected || bound != expected {
+	if scoped != expected || bound.Connection != expected.Connection || bound.GrantID != expected.GrantID || bound.GitURL != expected.GitURL {
 		t.Fatalf("rebind scope %+v, transfer %+v, binding %+v", expected, scoped, bound)
 	}
 	expected.AllowRefresh = true
 	if len(resolver.requests) != 1 || resolver.requests[0] != expected {
 		t.Fatalf("reclone resolved credentials with the wrong scope: %+v", resolver.requests)
 	}
-	if helper, err := client.Config(ctx, bare, "credential."+expected.GitURL+".helper"); err != nil || helper == "" {
-		t.Fatalf("published repository lacks the restored binding: %q %v", helper, err)
+	if helper, err := client.Config(ctx, bare, "credential."+expected.GitURL+".helper"); err != nil || helper != "" {
+		t.Fatalf("reclone installed a shared Git credential override: %v", err)
 	}
 }
 
@@ -135,6 +137,69 @@ func TestRecloneResumesBindingWithoutFetchingExtraRemote(t *testing.T) {
 	}{{"transferred", false}, {"legacy started phase", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkRecloneBindingResume(t, tc.legacy)
+		})
+	}
+}
+
+func TestRecloneResumeRetiresLegacyHelperWithoutProvider(t *testing.T) {
+	for _, tc := range []struct {
+		name, state      string
+		staged, tokenEnv bool
+	}{
+		{"transferred", "transferred", true, false},
+		{"before rename", "publishing", true, false},
+		{"after rename with API override", "publishing", false, true},
+		{"succeeded before journal completion", "succeeded", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GIT_ALLOW_PROTOCOL", "file")
+			s, store, bare, _ := rebindOriginFixture(t, true, "https://git.example.invalid/bitbucket/scm/team/api.git")
+			s.Credentials, s.PRs = nil, nil // Publication recovery only needs the recorded grant identity.
+			ctx := t.Context()
+			catalog, revision, err := store.LoadCatalog()
+			if err != nil {
+				t.Fatal(err)
+			}
+			repo := catalog.Repositories["api"]
+			if tc.tokenEnv {
+				repo.Provider["token_env"] = "EXAMPLE_API_TOKEN"
+				catalog.Repositories["api"] = repo
+				if err := store.SaveCatalog(catalog, revision); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const id = "interrupted-reclone"
+			prGit(t, bare, "config", "bearforge.recloneOperation", id)
+			receipts, err := filepath.Glob(filepath.Join(bare, ".bearforge-clone-*"))
+			if err != nil || len(receipts) != 1 {
+				t.Fatalf("expected one clone receipt: %v, %v", receipts, err)
+			}
+			step := app.Step{Repository: repo.ID, Folder: repo.Folder, State: tc.state, OnDemandBranches: true,
+				CloneStage: strings.TrimPrefix(filepath.Base(receipts[0]), ".bearforge-clone-")}
+			op := &app.Operation{Version: 1, ID: id, Root: store.RootPath(), Kind: "repo.reclone", State: "partial",
+				Repository: &repo, Steps: []app.Step{step}}
+			if tc.staged {
+				if err := store.EnsureDir(".bearforge", "staging"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(bare, filepath.Join(store.Root, ".bearforge", "staging", id+".git")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.Journal.Save(op); err != nil {
+				t.Fatal(err)
+			}
+			result, err := s.Resume(ctx, id)
+			if err != nil || len(result.Items) != 1 || result.Items[0].Outcome != "restored" {
+				t.Fatalf("resume publishing: %+v, %v", result, err)
+			}
+			cfg, err := s.Git.(*gitcli.Client).Run(ctx, bare, "config", "--local", "--list")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(cfg), "credential."+repo.Remotes["origin"]+".") {
+				t.Fatal("restored repository still overrides ordinary Git credentials")
+			}
 		})
 	}
 }
@@ -168,7 +233,7 @@ func checkRecloneBindingResume(t *testing.T, legacy bool) {
 	}
 	bindingErr := errors.New("binding temporarily unavailable")
 	attempts := 0
-	s.BindConnection = func(context.Context, string, domain.CredentialRequest) error {
+	s.RemoveLegacyGitHelper = func(context.Context, string, domain.CredentialRequest, domain.CredentialRequest) error {
 		attempts++
 		if attempts == 1 {
 			return bindingErr

@@ -84,7 +84,7 @@ func TestImportReassociationPreviewDescribesBindingsAndGitScope(t *testing.T) {
 			if change.Origin != steps[0].ImportedRepository.Remotes["origin"] {
 				t.Fatalf("missing exact origin: %s", encoded)
 			}
-			if transport == "https" && (change.HelperScope != change.Origin || change.GitIntegration != "replace_scoped_helper") {
+			if transport == "https" && (change.HelperScope != change.Origin || change.GitIntegration != "use_managed_https") {
 				t.Fatalf("missing HTTPS helper scope: %s", encoded)
 			}
 			if transport == "ssh" && (change.HelperScope != "" || change.GitIntegration != "unchanged_ssh") {

@@ -113,8 +113,9 @@ func (s *Service) applyReclone(ctx context.Context, op *Operation) (Result, erro
 	if err != nil {
 		return finish(err)
 	}
+	resumingPublication := step.State == "publishing" || step.State == "succeeded"
 	if occupied {
-		if exists || (step.State != "publishing" && step.State != "succeeded") {
+		if exists || !resumingPublication {
 			return finish(domain.E("conflict", "reclone destination appeared before publication"))
 		}
 		if step.CloneStage != "" {
@@ -173,6 +174,13 @@ func (s *Service) applyReclone(ctx context.Context, op *Operation) (Result, erro
 	if err := s.verifyRepositoryAt(ctx, repo, destination); err != nil {
 		return finish(err)
 	}
+	// Older versions journaled publication after installing the shared helper.
+	// At either side of the rename their transfer is complete and needs no token.
+	if resumingPublication {
+		if err := s.migrateRegisteredGitHelper(ctx, destination, repo); err != nil {
+			return finish(err)
+		}
+	}
 	step.State = "succeeded"
 	r.Items = []Item{{Repository: repo.ID, Path: destination, Outcome: "restored"}}
 	return finish(nil)
@@ -219,11 +227,11 @@ func (s *Service) stageReclone(ctx context.Context, op *Operation, step *Step, r
 			step.State = "transferred"
 		}
 	}
-	credentials, err := s.recloneCredentialRequest(repo)
-	if err != nil {
-		return err
-	}
 	if step.State != "transferred" {
+		credentials, err := s.recloneCredentialRequest(repo)
+		if err != nil {
+			return err
+		}
 		if err := s.validateTransferCredentials(ctx, credentials, true); err != nil {
 			return err
 		}
@@ -256,7 +264,7 @@ func (s *Service) stageReclone(ctx context.Context, op *Operation, step *Step, r
 	if err := prepare.PrepareReclone(ctx, stage, repo, op.ID); err != nil {
 		return err
 	}
-	if err := s.bindTransferConnection(ctx, stage, credentials); err != nil {
+	if err := s.migrateRegisteredGitHelper(ctx, stage, repo); err != nil {
 		return err
 	}
 	step.State = "publishing"

@@ -114,7 +114,7 @@ func (m dashboardModel) importContent() []string {
 			}
 			lines = append(lines, prefix+label+": "+displayText(values[i]))
 		}
-		lines = append(lines, "API verification does not prove Git read access.", "SSH uses your existing keys/agent; HTTPS can use the selected grant.")
+		lines = append(lines, "API verification does not prove Git read access.", "Bearforge can use the selected grant for HTTPS reads. SSH uses your existing keys or agent.")
 		if run.source.TokenEnv != "" {
 			lines = append(lines, "API credential: environment variable "+displayText(run.source.TokenEnv), "Git uses existing helpers / SSH, independently of this API credential.")
 		}
@@ -256,7 +256,7 @@ func (m dashboardModel) importContent() []string {
 				lines = append(lines, "API credential: environment variable "+displayText(r.Source.TokenEnv))
 			}
 			if r.Source.Connection != "" && r.Source.TokenEnv == "" && r.Transport == "https" {
-				lines = append(lines, "Git integration: remote-scoped Bearforge credential helper for this URL.")
+				lines = append(lines, "Bearforge HTTPS reads use this grant. Git and IDE pushes use your usual Git credentials.")
 			} else {
 				lines = append(lines, "Git integration: existing configured Git helpers / SSH agent.")
 			}

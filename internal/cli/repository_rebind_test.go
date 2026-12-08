@@ -14,7 +14,6 @@ import (
 	"github.com/devjvao/bearforge/internal/app"
 	"github.com/devjvao/bearforge/internal/auth"
 	"github.com/devjvao/bearforge/internal/config"
-	"github.com/devjvao/bearforge/internal/gitcli"
 	"github.com/devjvao/bearforge/internal/operation"
 )
 
@@ -44,14 +43,6 @@ func TestRepositoryRebindCLIReviewsThenRepairsExistingRepositories(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	git, err := gitcli.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	heads, worktrees := map[string]string{}, map[string]string{}
 	for _, id := range []string{"api", "web"} {
 		path := filepath.Join(root, "repos", id+".git")
@@ -62,10 +53,8 @@ func TestRepositoryRebindCLIReviewsThenRepairsExistingRepositories(t *testing.T)
 		repo.Provider = map[string]string{"kind": "github", "api_url": server.URL}
 		if id == "api" {
 			repo.Provider["connection"], repo.Provider["grant_id"] = "revoked", "old-grant"
-			if err := git.BindConnection(t.Context(), path, gitcli.ConnectionBinding{Connection: "revoked", GrantID: "old-grant", URL: origin, Executable: executable}); err != nil {
-				t.Fatal(err)
-			}
 		}
+		dashboardGit(t, "-C", path, "config", "credential."+origin+".helper", "native-helper")
 		catalog.Repositories[id] = repo
 		heads[id] = dashboardGit(t, "-C", path, "show-ref", "--head")
 		worktrees[id] = dashboardGit(t, "-C", path, "worktree", "list", "--porcelain")
@@ -120,8 +109,8 @@ func TestRepositoryRebindCLIReviewsThenRepairsExistingRepositories(t *testing.T)
 			t.Fatalf("binding not updated: %s", id)
 		}
 		helper := dashboardGit(t, "-C", path, "config", "--local", "--get-all", "credential."+repo.Remotes["origin"]+".helper")
-		if !strings.Contains(helper, connection.GrantID) || strings.Contains(helper, "old-grant") || strings.Contains(helper, "replacement-token") {
-			t.Fatal("scoped helper was not safely replaced")
+		if helper != "native-helper" {
+			t.Fatal("rebind changed the helper used by ordinary Git")
 		}
 		if dashboardGit(t, "-C", path, "show-ref", "--head") != heads[id] || dashboardGit(t, "-C", path, "worktree", "list", "--porcelain") != worktrees[id] {
 			t.Fatal("rebind changed refs or worktrees")

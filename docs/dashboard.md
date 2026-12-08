@@ -45,7 +45,7 @@ Keys are contextual inside forms and dialogs. In a text field, `q` is text; Ctrl
 
 Press `i` even when the root has no workspaces. Choose a saved GitHub or Bitbucket connection, use the shared guided token setup, or select the environment/anonymous option where supported. Choose the provider scope and HTTPS or SSH transport, then explicitly load repositories. Space selects repositories, `/` filters, and `e` edits portable local IDs. Selections survive filtering. Already registered entries are disabled; retired repositories point to restoration.
 
-Enter previews clone URLs, destination paths, connection identity and scoped HTTPS credential integration. Only `y` starts the reviewed batch. Independent successes remain if a clone fails. Once repositories are registered, use `n` to create a workspace and `a` to add its members.
+Enter previews clone URLs, destination paths, and the connection Bearforge will use. A saved connection supplies credentials for Bearforge's HTTPS reads. Ordinary Git and IDE pushes use your usual Git credentials. Only `y` starts the reviewed batch. Independent successes remain if a clone fails. Once repositories are registered, use `n` to create a workspace and `a` to add its members.
 
 New import batches clone concurrently up to the catalog's `defaults.jobs` limit (default 4, range 1–64), or the dashboard's `--jobs` override. Resuming an unfinished import uses the current catalog limit. Each repository's row updates as it finishes, while the completed/total count advances independently of slower clones. Catalog and recovery-journal updates remain serialized. Ctrl-C stops queued work, cancels active clones, and waits for active clones and journal updates to drain; retained clones remain available for recovery.
 

@@ -52,9 +52,10 @@ func importReassociationDocument(p *colorprofile.Writer, plan app.ImportReassoci
 		}
 		bindings = append(bindings, []string{"Replacement", change.Replacement.Connection, change.Replacement.GrantID})
 		sections = append(sections, recoveryOutputHeading(p, "Connection changes"), renderResultRows(p, []string{"SOURCE", "CONNECTION", "GRANT"}, bindings, width))
-		if change.GitIntegration == "replace_scoped_helper" {
+		if change.GitIntegration == "use_managed_https" || change.GitIntegration == "replace_scoped_helper" {
 			sections = append(sections, recoveryOutputHeading(p, "Git integration"), terminalRecords(p, [][]string{
-				{"Action", "Replace Bearforge credential routing"}, {"Scope", change.HelperScope}, {"Settings", "Reset this URL's helper chain; useHttpPath=true"},
+				{"Action", "Use the replacement grant for Bearforge HTTPS reads"}, {"Scope", change.HelperScope},
+				{"Cleanup", "Remove matching legacy Bearforge helper settings"}, {"Git and IDE", "Use your usual Git credentials"},
 			}, width))
 			previous := [][]string{}
 			for _, binding := range change.ReviewedBindings {

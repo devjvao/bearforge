@@ -19,12 +19,16 @@ import (
 
 func rebindFixture(t *testing.T, connected bool) (*app.Service, *config.Store, string, *importResolver) {
 	t.Helper()
+	return rebindOriginFixture(t, connected, "https://github.com/team/api.git")
+}
+
+func rebindOriginFixture(t *testing.T, connected bool, origin string) (*app.Service, *config.Store, string, *importResolver) {
+	t.Helper()
 	s, store, remote := fixture(t)
 	if _, err := s.AddRepository(t.Context(), "api", remote, false); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(store.Root, "repos", "api.git")
-	origin := "https://github.com/team/api.git"
 	if out, err := exec.Command("git", "-C", path, "remote", "set-url", "origin", origin).CombinedOutput(); err != nil {
 		t.Fatalf("set fixture origin: %v %s", err, out)
 	}
@@ -48,12 +52,21 @@ func rebindFixture(t *testing.T, connected bool) (*app.Service, *config.Store, s
 		t.Fatal(err)
 	}
 	if connected {
-		if err := client.BindConnection(t.Context(), path, gitcli.ConnectionBinding{Connection: "revoked", GrantID: "old-grant", URL: origin, Executable: executable}); err != nil {
+		// Recreate the shared configuration written by older releases.
+		legacy, err := client.WithConnection(gitcli.ConnectionBinding{Connection: "revoked", GrantID: "old-grant", URL: origin, Executable: executable})
+		if err != nil {
 			t.Fatal(err)
 		}
+		helper, err := legacy.Config(t.Context(), path, "credential."+origin+".helper")
+		if err != nil || helper == "" {
+			t.Fatalf("legacy helper fixture: %v", err)
+		}
+		prGit(t, path, "config", "--add", "credential."+origin+".helper", "")
+		prGit(t, path, "config", "--add", "credential."+origin+".helper", helper)
+		prGit(t, path, "config", "credential."+origin+".useHttpPath", "true")
 	}
-	s.RebindConnection = func(ctx context.Context, path string, previous, current domain.CredentialRequest) error {
-		return client.RebindConnection(ctx, path,
+	s.RemoveLegacyGitHelper = func(ctx context.Context, path string, previous, current domain.CredentialRequest) error {
+		return client.RemoveLegacyGitHelper(ctx, path,
 			gitcli.ConnectionBinding{Connection: previous.Connection, GrantID: previous.GrantID, URL: previous.GitURL, Executable: executable},
 			gitcli.ConnectionBinding{Connection: current.Connection, GrantID: current.GrantID, URL: current.GitURL, Executable: executable})
 	}
@@ -98,7 +111,7 @@ func TestRepositoryRebindPreservesClonesAndOnlyUsesReplacementCredential(t *test
 				t.Fatal(err)
 			}
 			plan := preview.Data.(app.ImportReassociationPlan)
-			if len(plan.Changes) != 1 || plan.Changes[0].Origin != "https://github.com/team/api.git" || plan.Changes[0].GitIntegration != "replace_scoped_helper" {
+			if len(plan.Changes) != 1 || plan.Changes[0].Origin != "https://github.com/team/api.git" || plan.Changes[0].GitIntegration != "use_managed_https" {
 				t.Fatalf("incomplete review: %+v", plan)
 			}
 			afterPreview, _, _ := store.LoadCatalog()
@@ -122,8 +135,8 @@ func TestRepositoryRebindPreservesClonesAndOnlyUsesReplacementCredential(t *test
 				t.Fatal("rebind replaced repository directory")
 			}
 			helper, err := s.Git.Config(t.Context(), path, "credential.https://github.com/team/api.git.helper")
-			if err != nil || !strings.Contains(helper, "'replacement'") || !strings.Contains(helper, "'new-grant'") || strings.Contains(helper, "'old-grant'") {
-				t.Fatalf("helper did not rotate: %q %v", helper, err)
+			if err != nil || helper != "" {
+				t.Fatalf("worktrees still have a repository credential override: %v", err)
 			}
 			for _, request := range resolver.requests {
 				if request.Connection != "replacement" || request.GrantID != "new-grant" || request.Provider != "github" || request.GitURL != "https://github.com/team/api.git" {
@@ -177,8 +190,8 @@ func TestRepositoryRebindResumesAfterHelperAndCatalogPersistenceBoundaries(t *te
 				t.Fatalf("missing partial repair: %+v %v", result, err)
 			}
 			helper, err := s.Git.Config(t.Context(), path, "credential.https://github.com/team/api.git.helper")
-			if err != nil || !strings.Contains(helper, "'new-grant'") {
-				t.Fatal("fixture did not reach persisted helper boundary")
+			if err != nil || helper != "" {
+				t.Fatal("fixture did not reach the legacy helper cleanup boundary")
 			}
 			failingStore.fail, failingJournal.fail = false, false
 			if _, err := s.Resume(t.Context(), result.OperationID); err != nil {
@@ -228,8 +241,8 @@ func TestRepositoryRebindResumePreflightsEveryOriginBeforeChangingAnyHelper(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	bind := s.RebindConnection
-	s.RebindConnection = func(context.Context, string, domain.CredentialRequest, domain.CredentialRequest) error {
+	migrate := s.RemoveLegacyGitHelper
+	s.RemoveLegacyGitHelper = func(context.Context, string, domain.CredentialRequest, domain.CredentialRequest) error {
 		return errors.New("injected stopped repair")
 	}
 	req.DryRun, req.ExpectedPlan = false, preview.PlanDigest
@@ -237,7 +250,7 @@ func TestRepositoryRebindResumePreflightsEveryOriginBeforeChangingAnyHelper(t *t
 	if err == nil || result.OperationID == "" {
 		t.Fatal("fixture did not leave a pending repair")
 	}
-	s.RebindConnection = bind
+	s.RemoveLegacyGitHelper = migrate
 	if out, err := exec.Command("git", "-C", workerPath, "remote", "set-url", "origin", "https://github.com/other/worker.git").CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
@@ -309,8 +322,8 @@ func TestRepositoryRebindPreservesAnUnrelatedScopedHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.DryRun, req.ExpectedPlan = false, preview.PlanDigest
-	if _, err := s.RebindRepositories(t.Context(), req); err == nil {
-		t.Fatal("replaced an unrelated scoped helper")
+	if _, err := s.RebindRepositories(t.Context(), req); err != nil {
+		t.Fatalf("user's scoped Git helper prevented a managed credential change: %v", err)
 	}
 	if helper, _ := s.Git.Config(t.Context(), path, key); helper != "unrelated-helper" {
 		t.Fatal("conflicting helper was overwritten")
@@ -324,7 +337,7 @@ func TestRepositoryRebindResumeRejectsChangedJournalCoordinates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.RebindConnection = func(context.Context, string, domain.CredentialRequest, domain.CredentialRequest) error {
+	s.RemoveLegacyGitHelper = func(context.Context, string, domain.CredentialRequest, domain.CredentialRequest) error {
 		return errors.New("stopped repair")
 	}
 	req.DryRun, req.ExpectedPlan = false, preview.PlanDigest

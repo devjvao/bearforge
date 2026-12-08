@@ -24,7 +24,7 @@ func repairPreviewResult() app.Result {
 		Repository: "api", Path: "/code/repos/api.git", Origin: "https://github.com/team/api.git",
 		Previous:    app.ImportConnectionBinding{Connection: "work", GrantID: "old-grant"},
 		Replacement: app.ImportConnectionBinding{Connection: "work", GrantID: "new-grant", Account: "octocat", IdentityVerified: true},
-		HelperScope: "https://github.com/team/api.git", GitIntegration: "replace_scoped_helper",
+		HelperScope: "https://github.com/team/api.git", GitIntegration: "use_managed_https",
 	}}}
 	return r
 }
@@ -36,7 +36,7 @@ func TestImportReassociationHumanReviewExplainsAccountAndGitChanges(t *testing.T
 		t.Fatal(err)
 	}
 	compact := compactResultText(output.String())
-	for _, want := range []string{"Connection changes", "Previous work old-grant", "Replacement work new-grant", "Account octocat (verified)", "Origin https://github.com/team/api.git", "Replace Bearforge credential routing", "Scope https://github.com/team/api.git", "useHttpPath=true"} {
+	for _, want := range []string{"Connection changes", "Previous work old-grant", "Replacement work new-grant", "Account octocat (verified)", "Origin https://github.com/team/api.git", "Use the replacement grant for Bearforge HTTPS reads", "Scope https://github.com/team/api.git", "Remove matching legacy Bearforge helper settings"} {
 		if !strings.Contains(compact, compactResultText(want)) {
 			t.Fatalf("review missing %q: %s", want, output.String())
 		}

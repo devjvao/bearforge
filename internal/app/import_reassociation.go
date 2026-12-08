@@ -56,16 +56,18 @@ type ImportReassociationPlan struct {
 	Changes         []ImportReassociationChange `json:"changes"`
 }
 
+const managedHTTPSIntegration = "use_managed_https"
+
 func importConnectionBinding(repo domain.Repository) ImportConnectionBinding {
 	return ImportConnectionBinding{Connection: repo.Provider["connection"], GrantID: repo.Provider["grant_id"]}
 }
 
 func importReassociationDigest(root, revision string, before, after *Operation, ids []string) string {
 	b, _ := json.Marshal(struct {
-		Root, Revision string
-		Before, After  *Operation
-		IDs            []string
-	}{root, revision, before, after, ids})
+		Root, Revision, GitIntegration string
+		Before, After                  *Operation
+		IDs                            []string
+	}{root, revision, managedHTTPSIntegration, before, after, ids})
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
 }
@@ -197,7 +199,7 @@ func (s *Service) ReassociateImport(ctx context.Context, req ImportReassociation
 			change.CatalogPrevious = &binding
 		}
 		if replacement.Provider["transport"] == "https" {
-			change.HelperScope, change.GitIntegration = change.Origin, "replace_scoped_helper"
+			change.HelperScope, change.GitIntegration = change.Origin, managedHTTPSIntegration
 			for _, binding := range reviewedImportBindings(*step) {
 				if binding.Provider["connection"] != req.Connection || binding.Provider["grant_id"] != req.GrantID {
 					change.ReviewedBindings = append(change.ReviewedBindings, importConnectionBinding(binding))
@@ -234,7 +236,7 @@ func (s *Service) ReassociateImport(ctx context.Context, req ImportReassociation
 	return r, nil
 }
 
-func (s *Service) bindImportStep(ctx context.Context, step Step, path string) error {
+func (s *Service) migrateImportHelper(ctx context.Context, step Step, path string) error {
 	repo := *step.ImportedRepository
 	if repo.Provider["transport"] == "https" && repo.Provider["token_env"] == "" && repo.Provider["connection"] != "" {
 		current := importCredentialRequest(repo)
@@ -245,10 +247,7 @@ func (s *Service) bindImportStep(ctx context.Context, step Step, path string) er
 			if old.Connection == current.Connection && old.GrantID == current.GrantID {
 				continue
 			}
-			if s.RebindConnection == nil {
-				return domain.E("unavailable", "reviewed Git connection replacement is unavailable")
-			}
-			err := s.RebindConnection(ctx, path, old, current)
+			err := s.migrateGitHelper(ctx, path, old, current)
 			if err == nil {
 				return nil
 			}
@@ -262,7 +261,7 @@ func (s *Service) bindImportStep(ctx context.Context, step Step, path string) er
 			return lastConflict
 		}
 	}
-	return s.bindTransferConnection(ctx, path, importCredentialRequest(repo))
+	return s.migrateGitHelper(ctx, path, domain.CredentialRequest{}, importCredentialRequest(repo))
 }
 
 // reviewedImportBindings contains only nonsecret bindings approved for this

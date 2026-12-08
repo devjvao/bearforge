@@ -52,6 +52,9 @@ func TestLoginDefaultsToGuidedTokenDespiteOAuthEnvironment(t *testing.T) {
 			if connection.Method != MethodToken || connection.TokenKind != wantKind || !strings.Contains(notice, "Token setup: "+wantURL) || opened != wantURL {
 				t.Fatal("login did not directly guide token setup")
 			}
+			if !strings.Contains(notice, "Git and IDE pushes use your usual Git credentials") {
+				t.Fatalf("login should distinguish the saved token from push credentials: %s", notice)
+			}
 			if len(secrets.values) != 1 || connection.RefreshRef != "" || connection.ClientSecretRef != "" || connection.ClientID != "" || connection.TokenURL != "" {
 				t.Fatal("token login persisted OAuth credentials or configuration")
 			}

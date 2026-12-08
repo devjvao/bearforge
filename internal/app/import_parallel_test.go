@@ -593,7 +593,7 @@ func TestConcurrentCloneCompletionsPreserveRegistrationOrder(t *testing.T) {
 		req.Repositories[i].Source.Connection = "work"
 		req.Repositories[i].Source.GrantID = "grant"
 	}
-	s.BindConnection = func(_ context.Context, path string, _ domain.CredentialRequest) error {
+	s.RemoveLegacyGitHelper = func(_ context.Context, path string, _, _ domain.CredentialRequest) error {
 		id := strings.TrimSuffix(filepath.Base(path), ".git")
 		c, _, err := independent.LoadCatalog()
 		if err != nil {
@@ -693,7 +693,10 @@ func TestImportFolderRecheckedBeforeCredentialBinding(t *testing.T) {
 	req.Repositories[0].Source.GrantID = "grant"
 	s.Credentials = &importResolver{grant: "grant"}
 	var bound bool
-	s.BindConnection = func(context.Context, string, domain.CredentialRequest) error { bound = true; return nil }
+	s.RemoveLegacyGitHelper = func(context.Context, string, domain.CredentialRequest, domain.CredentialRequest) error {
+		bound = true
+		return nil
+	}
 	req = confirmParallelImport(t, s, req)
 	_, run := startParallelImport(t, s, req)
 	if name := run.nextName(t, git.started, "first local clone and origin rewrite for a"); name != "a" {

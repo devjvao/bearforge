@@ -2,12 +2,16 @@ package gitcli
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/devjvao/bearforge/internal/domain"
 )
 
 func TestConnectionHelperFailureStopsLaterAccount(t *testing.T) {
@@ -73,79 +77,197 @@ func TestConnectionHelperPreservesQuotedMetadataAndSecretProtocol(t *testing.T) 
 	}
 }
 
-func TestConnectionRoutingIsScopedAndPersistsWithoutChangingOtherHelpers(t *testing.T) {
+func TestManagedConnectionKeepsOrdinaryGitCredentials(t *testing.T) {
 	client, bare, root := fixture(t)
-	remote := "https://git.example.com/scm/team/api.git"
-	binding := ConnectionBinding{Connection: "work", GrantID: "grant", URL: remote, Executable: filepath.Join(root, "Bear Forge", "bearforge.exe"), RegistryPath: filepath.Join(root, "auth.json")}
+	ctx := t.Context()
+	url := "https://git.example.com/scm/team/api.git"
+	key := "credential." + url
+	binding := ConnectionBinding{Connection: "work", GrantID: "grant", URL: url, Executable: filepath.Join(root, "managed-helper")}
+	if err := os.WriteFile(binding.Executable, []byte("#!/bin/sh\nprintf 'username=managed\\npassword=fixture\\n\\n'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	tree := filepath.Join(root, "checkout")
+	if _, err := client.Run(ctx, bare, "worktree", "add", "--detach", tree, "main"); err != nil {
+		t.Fatal(err)
+	}
+	native := "!f() { printf 'username=native\\npassword=fixture\\n\\n'; }; f"
+	if _, err := client.Run(ctx, bare, "config", "--local", key+".helper", native); err != nil {
+		t.Fatal(err)
+	}
+	other := "https://git.example.com/scm/team/other.git"
+	if _, err := client.Run(ctx, bare, "config", "--local", "credential."+other+".helper", native); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.RemoveLegacyGitHelper(ctx, bare, ConnectionBinding{}, binding); err != nil {
+		t.Fatal(err)
+	}
 	scoped, err := client.WithConnection(binding)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := scoped.Run(t.Context(), bare, "config", "--get-urlmatch", "credential.helper", remote)
-	if err != nil || !strings.Contains(string(out), "git-credential") || !strings.Contains(string(out), "--connection") {
-		t.Fatalf("invocation routing missing: %s, %v", out, err)
+	for _, tc := range []struct {
+		git      *Client
+		url      string
+		username string
+	}{
+		{client, url, "native"}, {scoped, url, "managed"},
+		{scoped, other, "native"}, {client, url, "native"},
+	} {
+		out, err := tc.git.runWithInput(ctx, tree, nil, strings.NewReader("url="+tc.url+"\n\n"), "credential", "fill")
+		if err != nil || !strings.Contains(string(out), "username="+tc.username+"\n") {
+			t.Fatalf("Git did not select the %s credential: %v", tc.username, err)
+		}
 	}
-	if _, err := client.Run(t.Context(), bare, "config", "--get-urlmatch", "credential.helper", remote); !isExit(err, 1) {
-		t.Fatal("creating scoped client persisted configuration")
-	}
-	if _, err := client.Run(t.Context(), bare, "config", "--local", "credential.https://unrelated.example.com.helper", "existing-helper"); err != nil {
-		t.Fatal(err)
-	}
-	if err := scoped.BindConnection(t.Context(), bare, binding); err != nil {
-		t.Fatal(err)
-	}
-	other, err := client.Config(t.Context(), bare, "credential.https://unrelated.example.com.helper")
-	if err != nil || other != "existing-helper" {
-		t.Fatal("unrelated credential helper changed")
-	}
-	out, err = client.Run(t.Context(), bare, "config", "--get-urlmatch", "credential.helper", remote)
-	if err != nil || !strings.Contains(string(out), "git-credential") {
-		t.Fatal("ordinary Git cannot reuse selected connection")
-	}
-	if err := scoped.BindConnection(t.Context(), bare, binding); err != nil {
-		t.Fatal("binding is not idempotent:", err)
+	if _, err := client.Run(ctx, bare, "config", "--local", "--get", key+".useHttpPath"); !isExit(err, 1) {
+		t.Fatal("ordinary Git inherited a managed credential setting")
 	}
 }
 
-func TestConnectionRoutingRefusesConflictingScopedHelper(t *testing.T) {
+func TestReviewedConnectionCleansOnlyOwnedLegacySettings(t *testing.T) {
 	client, bare, root := fixture(t)
-	remote := "https://git.example.com/scm/team/api.git"
-	key := "credential." + remote + ".helper"
-	if _, err := client.Run(t.Context(), bare, "config", "--local", key, "existing-helper"); err != nil {
-		t.Fatal(err)
-	}
-	binding := ConnectionBinding{Connection: "work", GrantID: "grant", URL: remote, Executable: filepath.Join(root, "bearforge.exe")}
-	if err := client.BindConnection(t.Context(), bare, binding); err == nil {
-		t.Fatal("conflicting helper overwritten without review")
-	}
-	value, err := client.Config(t.Context(), bare, key)
-	if err != nil || value != "existing-helper" {
-		t.Fatal("refused association changed the helper")
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name       string
+		pathValues []string
+		wantPaths  []string
+	}{
+		{"legacy", []string{"true"}, nil},
+		{"interrupted", nil, nil},
+		{"edited", []string{"false"}, []string{"false"}},
+		{"multiple", []string{"false", "true"}, []string{"false", "true"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url := "https://git.example.com/scm/team/" + tc.name + ".git"
+			old := ConnectionBinding{Connection: "work", GrantID: "first", URL: url, Executable: filepath.Join(root, "Smith's [old]", "bearforge.exe")}
+			key := "credential." + url
+			// Released helper from v0.3.0 through v1.0.0. Keep this independent
+			// of the current managed helper so changes cannot invalidate migration.
+			oldPath := strings.ReplaceAll(filepath.ToSlash(old.Executable), "'", "'\\''")
+			legacy := `!f() { if result=$('` + oldPath + `' auth git-credential --connection 'work' --grant-id 'first' --url '` + url + `' "$@"); then printf '%s\n\n' "$result"; else printf 'quit=true\n\n'; printf '%s\n' 'Bearforge credential helper failed; reinstall Bearforge at its configured path or review the repository connection.' >&2; fi; }; f`
+			add := func(suffix, value string) {
+				t.Helper()
+				if _, err := client.Run(ctx, bare, "config", "--local", "--add", key+suffix, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			add(".helper", "")
+			add(".helper", legacy)
+			add(".username", "native-user")
+			for _, value := range tc.pathValues {
+				add(".useHttpPath", value)
+			}
+			previous := old
+			previous.Executable = filepath.Join(root, "new", "bearforge.exe")
+			current := previous
+			current.GrantID = "replacement"
+			for range 2 {
+				if err := client.RemoveLegacyGitHelper(ctx, bare, previous, current); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := client.Run(ctx, bare, "config", "--local", "--get-all", key+".helper"); !isExit(err, 1) {
+				t.Fatal("legacy helper or its reset remains")
+			}
+			paths, err := client.Run(ctx, bare, "config", "--local", "--get-all", key+".useHttpPath")
+			if len(tc.wantPaths) == 0 {
+				if !isExit(err, 1) {
+					t.Fatal("legacy useHttpPath remains")
+				}
+			} else if err != nil || strings.TrimSuffix(string(paths), "\n") != strings.Join(tc.wantPaths, "\n") {
+				t.Fatal("modified useHttpPath was changed")
+			}
+			if got, err := client.Config(ctx, bare, key+".username"); err != nil || got != "native-user" {
+				t.Fatal("unrelated credential setting changed")
+			}
+		})
 	}
 }
 
-func TestReviewedConnectionRebindingAcceptsOnlyExpectedPriorHelper(t *testing.T) {
+func TestUnreviewedOrMixedLegacyHelperIsPreserved(t *testing.T) {
 	client, bare, root := fixture(t)
-	previous := ConnectionBinding{Connection: "work", GrantID: "previous", URL: "https://git.example.com/scm/team/api.git", Executable: filepath.Join(root, "bearforge.exe")}
-	current := previous
-	current.GrantID = "replacement"
-	if err := client.BindConnection(t.Context(), bare, previous); err != nil {
-		t.Fatal(err)
+	ctx := t.Context()
+	for _, mixed := range []bool{false, true} {
+		t.Run(fmt.Sprint(mixed), func(t *testing.T) {
+			old := ConnectionBinding{Connection: "work", GrantID: "old", URL: fmt.Sprintf("https://git.example.com/%t.git", mixed), Executable: filepath.Join(root, "bearforge.exe")}
+			key, helper, err := connectionHelper(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			values := []string{"", helper}
+			reviewed := old
+			if mixed {
+				values = append(values, "native-helper")
+			} else {
+				reviewed.GrantID = "other"
+			}
+			for _, value := range values {
+				if _, err := client.Run(ctx, bare, "config", "--local", "--add", key+".helper", value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := client.RemoveLegacyGitHelper(ctx, bare, ConnectionBinding{}, reviewed); err == nil {
+				t.Fatal("unreviewed helper accepted")
+			}
+			got, err := client.Run(ctx, bare, "config", "--local", "--null", "--get-all", key+".helper")
+			if err != nil || string(got) != strings.Join(values, "\x00")+"\x00" {
+				t.Fatal("mixed or unreviewed helper chain changed")
+			}
+		})
 	}
-	if err := client.BindConnection(t.Context(), bare, current); err == nil {
-		t.Fatal("ordinary bind silently replaced a grant")
-	}
-	if err := client.RebindConnection(t.Context(), bare, previous, current); err != nil {
-		t.Fatal("reviewed reassociation failed:", err)
-	}
-	if err := client.RebindConnection(t.Context(), bare, previous, current); err != nil {
-		t.Fatal("reassociation resume is not idempotent:", err)
-	}
-	key := "credential." + current.URL + ".helper"
-	if _, err := client.Run(t.Context(), bare, "config", "--local", "--replace-all", key, "another-helper"); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.RebindConnection(t.Context(), bare, previous, current); err == nil {
-		t.Fatal("reviewed reassociation overwrote an externally changed helper")
+}
+
+func TestLegacyHelperMigrationReportsInterruptedInstall(t *testing.T) {
+	client, bare, _ := fixture(t)
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name       string
+		pathValues []string
+		confirmed  []string
+	}{
+		{"inherit helpers after first write", nil, nil},
+		{"keep reset after path setting", []string{"true"}, []string{"", ""}},
+		{"configure scoped helper", []string{"true"}, []string{"", "native-helper"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := ConnectionBinding{Connection: "team", GrantID: "grant", URL: "https://code.example.invalid/" + strings.ReplaceAll(tc.name, " ", "-") + ".git"}
+			key := "credential." + current.URL
+			add := func(suffix, value string) {
+				t.Helper()
+				if _, err := client.Run(ctx, bare, "config", "--local", "--add", key+suffix, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(suffix string, want []string) {
+				t.Helper()
+				got, err := client.localConfigValues(ctx, bare, key+suffix)
+				if err != nil || !slices.Equal(got, want) {
+					t.Fatalf("%s: got %q, want %q, err %v", suffix, got, want, err)
+				}
+			}
+			add(".helper", "")
+			for _, value := range tc.pathValues {
+				add(".useHttpPath", value)
+			}
+			err := client.RemoveLegacyGitHelper(ctx, bare, ConnectionBinding{}, current)
+			var conflict *domain.Error
+			if !errors.As(err, &conflict) || conflict.Code != "conflict" || !strings.Contains(err.Error(), "empty") {
+				t.Fatalf("expected an actionable conflict for an ambiguous credential reset, got %v", err)
+			}
+			check(".helper", []string{""})
+			check(".useHttpPath", tc.pathValues)
+
+			if len(tc.confirmed) == 0 {
+				if _, err := client.Run(ctx, bare, "config", "--local", "--fixed-value", "--unset-all", key+".helper", ""); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				add(".helper", tc.confirmed[1])
+			}
+			if err := client.RemoveLegacyGitHelper(ctx, bare, ConnectionBinding{}, current); err != nil {
+				t.Fatalf("retry after confirming native credential configuration: %v", err)
+			}
+			check(".helper", tc.confirmed)
+			check(".useHttpPath", tc.pathValues)
+		})
 	}
 }

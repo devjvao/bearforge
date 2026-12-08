@@ -14,7 +14,7 @@ func addRepositoryRebindCommand(repo *cobra.Command, o *options) {
 	command := &cobra.Command{
 		Use:   "rebind REPOSITORY... --connection NAME",
 		Short: "Review and replace saved authentication for registered repositories",
-		Long:  "Review and replace the saved connection and grant for selected registered repositories. Updates scoped HTTPS Git credential routing while preserving clones, refs, and worktrees. Use --dry-run to inspect the changes first.",
+		Long:  "Review and replace the saved connection Bearforge uses for the selected repositories. For HTTPS, this also removes matching legacy Bearforge credential helper settings. Git and IDE pushes use your usual Git credentials. Use --dry-run to inspect the changes first.",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, ids []string) error {
 			if name == "" {

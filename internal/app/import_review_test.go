@@ -18,23 +18,17 @@ type reviewedBindingAdapter struct {
 	failure  error
 }
 
-func (a *reviewedBindingAdapter) bind(_ context.Context, _ string, request domain.CredentialRequest) error {
-	if a.grant != "" && a.grant != request.GrantID {
-		return domain.E("conflict", "another reviewed helper is installed")
+func (a *reviewedBindingAdapter) migrate(_ context.Context, _ string, previous, current domain.CredentialRequest) error {
+	if previous.Connection != "" {
+		a.previous = append(a.previous, previous.GrantID)
 	}
-	a.grant = request.GrantID
-	return nil
-}
-
-func (a *reviewedBindingAdapter) rebind(_ context.Context, _ string, previous, current domain.CredentialRequest) error {
-	a.previous = append(a.previous, previous.GrantID)
 	if a.failure != nil {
 		return a.failure
 	}
-	if a.grant != previous.GrantID && a.grant != current.GrantID {
+	if a.grant != "" && a.grant != previous.GrantID && a.grant != current.GrantID {
 		return domain.E("conflict", "installed helper does not match previous/current review")
 	}
-	a.grant = current.GrantID
+	a.grant = ""
 	return nil
 }
 
@@ -57,7 +51,7 @@ func TestImportRepeatedRepairPreservesAppliedHelperBeforeCatalogFailure(t *testi
 	resolver := &importResolver{grant: "a"}
 	s.Credentials = resolver
 	binding := &reviewedBindingAdapter{}
-	s.BindConnection, s.RebindConnection = binding.bind, binding.rebind
+	s.RemoveLegacyGitHelper = binding.migrate
 	selected := importSelection("api")
 	selected.Source.Connection = "work"
 	selected.Source.GrantID = "a"
@@ -84,9 +78,11 @@ func TestImportRepeatedRepairPreservesAppliedHelperBeforeCatalogFailure(t *testi
 	reviewedRepair(t, s, op.ID, "b")
 	failing := &failingCatalog{IntentStore: store, fail: true}
 	s.Store = failing
-	if _, err := s.Resume(t.Context(), op.ID); err == nil || binding.grant != "b" {
-		t.Fatalf("expected helper B before catalog failure: %v %+v", err, binding)
+	if _, err := s.Resume(t.Context(), op.ID); err == nil {
+		t.Fatal("expected catalog failure")
 	}
+	// An older release could already have installed B before this save failed.
+	binding.grant = "b"
 	resolver.grant = "c"
 	reviewedRepair(t, s, op.ID, "c")
 	failing.fail = false
@@ -94,7 +90,7 @@ func TestImportRepeatedRepairPreservesAppliedHelperBeforeCatalogFailure(t *testi
 		t.Fatal("lost applied helper provenance:", err)
 	}
 	c, _, err := store.LoadCatalog()
-	if err != nil || c.Repositories["api"].Provider["grant_id"] != "c" || binding.grant != "c" {
+	if err != nil || c.Repositories["api"].Provider["grant_id"] != "c" || binding.grant != "" {
 		t.Fatalf("repair did not finish: %+v %v %+v", c, err, binding)
 	}
 }
@@ -105,7 +101,7 @@ func TestImportRepeatedRepairPreservesUnappliedPriorHelperAndStopsDurabilityErro
 	resolver := &importResolver{grant: "a"}
 	s.Credentials = resolver
 	binding := &reviewedBindingAdapter{}
-	s.BindConnection, s.RebindConnection = binding.bind, binding.rebind
+	s.RemoveLegacyGitHelper = binding.migrate
 	failing := &failingCatalog{IntentStore: store, fail: true}
 	s.Store = failing
 	selected := importSelection("api")
@@ -118,9 +114,11 @@ func TestImportRepeatedRepairPreservesUnappliedPriorHelperAndStopsDurabilityErro
 	}
 	req.DryRun, req.ExpectedPlan = false, p.PlanDigest
 	r, err := s.ImportRepositories(t.Context(), req)
-	if err == nil || binding.grant != "a" {
-		t.Fatalf("expected unregistered helper A: %v", err)
+	if err == nil {
+		t.Fatal("expected catalog failure")
 	}
+	// Before upgrading, this failed import could have left helper A on disk.
+	binding.grant = "a"
 	resolver.grant = "b"
 	reviewedRepair(t, s, r.OperationID, "b")
 	// B is replaced without ever being applied. The actual helper is still A.
@@ -139,7 +137,7 @@ func TestImportRepeatedRepairPreservesUnappliedPriorHelperAndStopsDurabilityErro
 		t.Fatal("lost unapplied helper provenance:", err)
 	}
 	c, _, err := store.LoadCatalog()
-	if err != nil || c.Repositories["api"].Provider["grant_id"] != "c" || binding.grant != "c" {
+	if err != nil || c.Repositories["api"].Provider["grant_id"] != "c" || binding.grant != "" {
 		t.Fatalf("repair did not finish: %+v %v %+v", c, err, binding)
 	}
 }

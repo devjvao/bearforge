@@ -82,11 +82,11 @@ func (s *Service) UpdateWorktree(ctx context.Context, req UpdateWorktreeRequest)
 	if err != nil {
 		return r, err
 	}
-	return s.executeWorktreeUpdate(ctx, req, g, p, nil)
+	return s.executeWorktreeUpdate(ctx, req, g, snapshot.catalog.Repositories[req.Repository], p, nil)
 }
 
 // The caller holds the mutation lock for the duration of a confirmed update.
-func (s *Service) executeWorktreeUpdate(ctx context.Context, req UpdateWorktreeRequest, g worktreeUpdater, p worktreeUpdate, expected *reviewedWorkspaceMoves) (Result, error) {
+func (s *Service) executeWorktreeUpdate(ctx context.Context, req UpdateWorktreeRequest, g worktreeUpdater, repo domain.Repository, p worktreeUpdate, expected *reviewedWorkspaceMoves) (Result, error) {
 	r := NewResult("workspace.update-worktree")
 	item := Item{Workspace: req.Workspace, Repository: req.Repository, Path: p.Path, Branch: p.Branch, ExpectedBranch: p.MappedBranch, Base: p.Base.label(), Start: p.Head, Outcome: "planned"}
 	if p.Upstream.Name != "" {
@@ -105,7 +105,11 @@ func (s *Service) executeWorktreeUpdate(ctx context.Context, req UpdateWorktreeR
 			if t.Name == "" || i == 1 && t == p.Base {
 				continue
 			}
-			if err := s.Git.FetchBranch(ctx, p.Bare, t.Remote, t.Name, t.Tip); err != nil {
+			git, err := s.managedGit(repo, t.Remote)
+			if err != nil {
+				return failedWorktreeUpdate(r, err)
+			}
+			if err := git.FetchBranch(ctx, p.Bare, t.Remote, t.Name, t.Tip); err != nil {
 				return failedWorktreeUpdate(r, fmt.Errorf("fetch %s: %w", t.label(), err))
 			}
 		}
@@ -346,8 +350,11 @@ func (s *Service) updateRemoteTarget(ctx context.Context, bare string, repo doma
 	if _, ok := repo.Remotes[remote]; !ok {
 		return t, domain.E("conflict", "remote %s is not registered for %s", remote, repo.ID)
 	}
-	var err error
-	t.Tip, err = s.Git.AdvertisedBranch(ctx, bare, remote, name)
+	git, err := s.managedGit(repo, remote)
+	if err != nil {
+		return t, err
+	}
+	t.Tip, err = git.AdvertisedBranch(ctx, bare, remote, name)
 	if err == nil && t.Tip == "" {
 		err = domain.E("conflict", "remote branch %s is missing; check the repository default and tracking configuration", t.label())
 	}

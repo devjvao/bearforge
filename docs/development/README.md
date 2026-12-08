@@ -20,7 +20,7 @@ go build -trimpath -o bin/bearforge.exe ./cmd/bearforge
 .\bin\bearforge.exe version
 ```
 
-Add the checkout's `bin` directory to PATH to use the `bearforge` commands in the guides, or invoke the executable by its full path. Keep the installed executable at a stable absolute path when using saved HTTPS credentials: Git's scoped credential helper invokes that path after the dashboard closes.
+Add the checkout's `bin` directory to PATH to use the `bearforge` commands in the guides, or invoke the executable by its full path.
 
 Saved authentication uses Windows Credential Manager, Linux Secret Service or macOS Keychain. macOS source builds require cgo, Apple clang and the macOS SDK to include the native Keychain backend. A macOS build without cgo retains environment-token workflows and reports saved-secret storage as unavailable. Linux needs an unlocked Secret Service collection and session bus. See [token storage](../onboarding.md#token-storage-and-automation) for operational details.
 

@@ -179,16 +179,15 @@ type ProcessRunner interface {
 	Run(context.Context, domain.ProcessSpec, func(domain.OutputChunk)) (domain.ProcessResult, error)
 }
 type Service struct {
-	Credentials      domain.CredentialResolver
-	GitForConnection func(domain.CredentialRequest) (Git, error)
-	BindConnection   func(context.Context, string, domain.CredentialRequest) error
-	RebindConnection func(context.Context, string, domain.CredentialRequest, domain.CredentialRequest) error
-	Store            IntentStore
-	Git              Git
-	Journal          Journal
-	Observe          func(Event)
-	Executor         ProcessRunner
-	PRs              PullRequestProvider
+	Credentials           domain.CredentialResolver
+	GitForConnection      func(domain.CredentialRequest) (Git, error)
+	RemoveLegacyGitHelper func(context.Context, string, domain.CredentialRequest, domain.CredentialRequest) error
+	Store                 IntentStore
+	Git                   Git
+	Journal               Journal
+	Observe               func(Event)
+	Executor              ProcessRunner
+	PRs                   PullRequestProvider
 }
 
 func New(store IntentStore, git Git, journal Journal) *Service {

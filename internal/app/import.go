@@ -683,13 +683,3 @@ func (s *Service) transferClone(ctx context.Context, step *Step, remote, path st
 	}
 	return s.Git.Clone(ctx, remote, path)
 }
-
-func (s *Service) bindTransferConnection(ctx context.Context, path string, req domain.CredentialRequest) error {
-	if req.GitURL != "" && req.Connection != "" && req.TokenEnv == "" {
-		if s.BindConnection == nil {
-			return domain.E("unavailable", "persistent Git connection binding is unavailable")
-		}
-		return s.BindConnection(ctx, path, req)
-	}
-	return nil
-}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode"
 
@@ -19,13 +20,24 @@ type ConnectionBinding struct {
 	RegistryPath string
 }
 
-func connectionHelper(binding ConnectionBinding) (string, string, error) {
+func (binding ConnectionBinding) credentialKey() (string, error) {
 	u, err := url.Parse(binding.URL)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Contains(binding.URL, "=") || strings.ContainsFunc(binding.URL, unicode.IsControl) {
-		return "", "", domain.E("invalid", "credential routing requires a validated HTTPS remote")
+		return "", domain.E("invalid", "credential routing requires a validated HTTPS remote")
 	}
-	if binding.Connection == "" || binding.GrantID == "" || !filepath.IsAbs(binding.Executable) || strings.ContainsFunc(binding.Connection+binding.GrantID+binding.Executable+binding.RegistryPath, unicode.IsControl) {
-		return "", "", domain.E("invalid", "credential routing requires a connection, grant, and absolute installed executable path")
+	if binding.Connection == "" || binding.GrantID == "" || strings.ContainsFunc(binding.Connection+binding.GrantID, unicode.IsControl) {
+		return "", domain.E("invalid", "credential routing requires a connection and a grant")
+	}
+	return "credential." + binding.URL, nil
+}
+
+func connectionHelper(binding ConnectionBinding) (string, string, error) {
+	key, err := binding.credentialKey()
+	if err != nil {
+		return "", "", err
+	}
+	if !filepath.IsAbs(binding.Executable) || strings.ContainsFunc(binding.Executable+binding.RegistryPath, unicode.IsControl) {
+		return "", "", domain.E("invalid", "credential routing requires a valid absolute executable path and registry path")
 	}
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
 	executable := filepath.ToSlash(binding.Executable)
@@ -34,7 +46,7 @@ func connectionHelper(binding ConnectionBinding) (string, string, error) {
 		command += " --registry " + quote(filepath.ToSlash(binding.RegistryPath))
 	}
 	command += " \"$@\"); then printf '%s\\n\\n' \"$result\"; else printf 'quit=true\\n\\n'; printf '%s\\n' 'Bearforge credential helper failed; reinstall Bearforge at its configured path or review the repository connection.' >&2; fi; }; f"
-	return "credential." + binding.URL, command, nil
+	return key, command, nil
 }
 
 // WithConnection returns an immutable invocation-scoped client. It does not
@@ -46,59 +58,82 @@ func (c *Client) WithConnection(binding ConnectionBinding) (*Client, error) {
 		return nil, err
 	}
 	configured := *c
-	configured.commandConfig = append([]string{}, c.commandConfig...)
-	configured.commandConfig = append(configured.commandConfig, "-c", key+".helper=", "-c", key+".helper="+helper, "-c", key+".useHttpPath=true")
+	configured.connection = &gitConnectionConfig{url: binding.URL, args: []string{"-c", key + ".helper=", "-c", key + ".helper=" + helper, "-c", key + ".useHttpPath=true"}}
 	return &configured, nil
 }
 
-// BindConnection makes the reviewed connection available to ordinary Git and
-// IDEs without replacing any unrelated helper chain or another scoped helper.
-func (c *Client) BindConnection(ctx context.Context, path string, binding ConnectionBinding) error {
-	return c.bindConnection(ctx, path, binding, nil)
-}
-
-// RebindConnection applies a reviewed old-to-new grant transition. It accepts
-// the exact previous helper or the already-applied current helper, preserving
-// safe retries after catalog persistence failed.
-func (c *Client) RebindConnection(ctx context.Context, path string, previous, current ConnectionBinding) error {
+// RemoveLegacyGitHelper recognizes only the reviewed previous or current grant.
+// Fresh repositories and unambiguous native helper chains need no changes.
+func (c *Client) RemoveLegacyGitHelper(ctx context.Context, path string, previous, current ConnectionBinding) error {
 	if previous.URL != "" && previous.URL != current.URL {
 		return domain.E("conflict", "credential reassociation cannot change the remote URL")
 	}
-	if previous.Connection == "" {
-		return c.bindConnection(ctx, path, current, nil)
-	}
-	return c.bindConnection(ctx, path, current, &previous)
-}
-
-func (c *Client) bindConnection(ctx context.Context, path string, binding ConnectionBinding, previous *ConnectionBinding) error {
-	key, helper, err := connectionHelper(binding)
+	key, err := current.credentialKey()
 	if err != nil {
 		return err
 	}
-	// Read local values without invocation overrides, which could hide a conflict.
 	reader := *c
 	reader.commandConfig = nil
-	existing, err := reader.Run(ctx, path, "config", "--local", "--get-all", key+".helper")
-	if err != nil && !isExit(err, 1) {
+	reader.connection = nil
+	helpers, err := reader.localConfigValues(ctx, path, key+".helper")
+	if err != nil {
 		return err
 	}
-	previousHelper := ""
-	if previous != nil {
-		_, previousHelper, err = connectionHelper(*previous)
+	// Older releases wrote the reset before appending their helper. A lone
+	// reset is indistinguishable from a user's choice to disable inheritance.
+	if len(helpers) == 1 && helpers[0] == "" {
+		return domain.E("conflict", "this HTTPS origin's single empty local credential.helper disables inherited credentials. Remove the empty value to use inherited helpers. To retain the reset, append the intended native helper or a second empty value. Review the origin's useHttpPath setting and retry")
+	}
+	for _, helper := range helpers {
+		if !strings.Contains(helper, " auth git-credential --connection ") && !strings.Contains(helper, "Bearforge credential helper failed;") {
+			continue
+		}
+		if len(helpers) != 2 || helpers[0] != "" || helpers[1] != helper ||
+			(!matchesLegacyHelper(helper, previous) && !matchesLegacyHelper(helper, current)) {
+			return domain.E("conflict", "the scoped Bearforge credential helper differs from the reviewed binding; review the local helper configuration")
+		}
+
+		// Remove the old path flag first so a failed or interrupted cleanup can
+		// still identify the helper and its reset. Leave user-changed values alone.
+		pathValues, err := reader.localConfigValues(ctx, path, key+".useHttpPath")
 		if err != nil {
 			return err
 		}
-	}
-	for _, value := range strings.Split(strings.TrimSpace(string(existing)), "\n") {
-		if value != "" && value != helper && value != previousHelper {
-			return domain.E("conflict", "a scoped Git credential helper already exists for this remote; review it before associating a connection")
+		if len(pathValues) == 1 && pathValues[0] == "true" {
+			if _, err := reader.Run(ctx, path, "config", "--local", "--fixed-value", "--unset-all", key+".useHttpPath", "true"); err != nil {
+				return err
+			}
 		}
+		// One Git config lock/replacement removes both owned values. A distinct
+		// helper added in the meantime does not match this anchored expression.
+		pattern := "^(" + regexp.QuoteMeta(helper) + ")?$"
+		_, err = reader.Run(ctx, path, "config", "--local", "--unset-all", key+".helper", pattern)
+		return err
 	}
-	for _, setting := range [][2]string{{key + ".helper", ""}, {key + ".useHttpPath", "true"}} {
-		if _, err := reader.Run(ctx, path, "config", "--local", "--replace-all", setting[0], setting[1]); err != nil {
-			return err
-		}
+	return nil
+}
+
+func (c *Client) localConfigValues(ctx context.Context, path, key string) ([]string, error) {
+	out, err := c.Run(ctx, path, "config", "--local", "--null", "--get-all", key)
+	if isExit(err, 1) {
+		return nil, nil
 	}
-	_, err = reader.Run(ctx, path, "config", "--local", "--add", key+".helper", helper)
-	return err
+	if err != nil {
+		return nil, err
+	}
+	return strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00"), nil
+}
+
+// The executable may have moved. Decode its single quoted path and reproduce
+// the entire legacy command before claiming ownership. Never execute its text.
+var legacyHelperExecutable = regexp.MustCompile("^!f\\(\\) \\{ if result=\\$\\('(([^']|'\\\\'')*)' auth git-credential --connection ")
+
+func matchesLegacyHelper(helper string, binding ConnectionBinding) bool {
+	match := legacyHelperExecutable.FindStringSubmatch(helper)
+	if match == nil {
+		return false
+	}
+	binding.Executable = filepath.FromSlash(strings.ReplaceAll(match[1], "'\\''", "'"))
+	_, expected, err := connectionHelper(binding)
+	return err == nil && expected == helper
 }
