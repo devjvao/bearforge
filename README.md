@@ -1,4 +1,9 @@
-# Bearforge
+<h1 id="bearforge">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/bearforge-curled-logo-dark.svg">
+    <img src="docs/brand/bearforge-curled-logo.svg" width="316" alt="Bearforge">
+  </picture>
+</h1>
 
 Manage related Git repositories in named workspaces, with a CLI and terminal
 dashboard. Each workspace gets its own Git worktrees, so you can keep several
