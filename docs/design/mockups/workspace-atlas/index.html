@@ -1,0 +1,565 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bearforge · Workspace atlas</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#161719;font:14px/1.45 "Segoe UI Variable","Segoe UI",system-ui,sans-serif}
+.atlas{--base:#19191c;--surface:#222226;--elevated:#2c2b30;--text:#faf6f1;--muted-ink:#b9b3b0;--edge:#ffffff1c;--hot:#ff9466;--accent-ink:#ffab86;--success:#9aceb1;--rail:#141517;--active:#352722;color-scheme:dark;background:radial-gradient(ellipse at 70% -18%,#573a363d,transparent 55%),var(--base);color:var(--text);display:grid;grid-template-columns:216px minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:100vh;height:100dvh}
+button,input,select{font:inherit;color:inherit}button{cursor:pointer}button{background:none;border:0;padding:0}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--hot);outline-offset:3px}button:disabled{opacity:.55;cursor:default}h1,h2,h3,p{margin:0}svg.i{flex:none;vertical-align:middle}a{color:inherit}
+.rail{background:var(--rail);border-right:1px solid var(--edge);padding:25px 16px 20px;display:flex;flex-direction:column;min-width:0;min-height:0;overflow:auto}
+.brand{width:max-content;margin:0 0 45px 9px;line-height:0}.brand-wordmark{width:154px;height:auto;display:block;color:#f4eadb}
+.nav{display:grid;gap:5px}.nav button{display:flex;align-items:center;gap:12px;text-align:left;width:100%;min-width:0;color:var(--muted-ink);padding:11px 13px;border-radius:8px;font-weight:550}.nav button:hover{background:var(--elevated);color:var(--text)}.nav button[aria-current]{background:var(--active);color:var(--accent-ink);box-shadow:inset 2px 0 var(--hot)}.nav button svg{width:18px}
+.nav-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.workspace-shell{min-width:0;min-height:0;display:grid;grid-template-rows:auto minmax(0,1fr)}.topbar{min-height:74px;display:flex;align-items:center;gap:18px;border-bottom:1px solid var(--edge);padding:0 clamp(18px,3vw,54px);justify-content:space-between}.searchbox{display:flex;align-items:center;gap:9px;color:var(--muted-ink);max-width:440px;flex:1}.searchbox input{width:100%;color:var(--text);border:0;background:transparent;font-size:13px;padding:8px 0;min-width:40px}.searchbox input::placeholder{color:var(--muted-ink)}kbd{white-space:nowrap;border:1px solid var(--edge);border-radius:4px;padding:2px 5px;font:10px ui-monospace,monospace}.iconbtn{display:inline-grid;place-items:center;width:36px;height:36px;border:1px solid var(--edge);background:var(--surface);border-radius:10px}.iconbtn:hover{background:var(--elevated)}.content{min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;padding:27px clamp(18px,3vw,54px) 36px}.pagehead,.section-head,.title-row,.between{display:flex;align-items:center;justify-content:space-between;gap:12px}.pagehead{align-items:flex-end;margin-bottom:19px}.pagehead h1,.aux h1{font-size:clamp(30px,3.15vw,45px);line-height:1.12;letter-spacing:-.054em;font-weight:630}.pagehead p{font-size:13px;margin-top:6px}.subtle,.row-info{color:var(--muted-ink)}.mono{font:12px/1.45 Consolas,ui-monospace,monospace}.btn{border:1px solid var(--edge);background:var(--elevated);border-radius:8px;display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:8px 13px;min-height:36px;font-weight:600;font-size:13px}.btn:hover{filter:brightness(1.1)}.btn.primary{background:var(--hot);border-color:transparent;color:#24150e}
+.feature-grid{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(217px,1fr);gap:14px}
+.hero{display:grid;gap:14px;align-content:center;justify-items:start;min-width:0;padding:24px;border:1px solid color-mix(in srgb,var(--hot) 24%,var(--edge));border-radius:13px;background:color-mix(in srgb,var(--hot) 8%,var(--surface))}
+.hero-tag{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--accent-ink);font-weight:600}
+.hero h1,.hero h2{font-size:clamp(31px,3.5vw,51px);line-height:1.08;letter-spacing:-.05em;font-weight:630;overflow-wrap:anywhere}
+.hero-path{color:var(--muted-ink);margin:5px 0 0;overflow-wrap:anywhere}
+.hero-bottom{display:flex;justify-content:space-between;align-items:center;gap:12px;width:100%;flex-wrap:wrap;color:var(--muted-ink)}
+.hero .btn{background:var(--text);color:var(--base);border:0}
+.facts{display:flex;gap:7px 14px;align-items:center;flex-wrap:wrap;font-size:12px}.facts>span{display:inline-flex;align-items:center;gap:5px}
+.panel,.attention,.workcard{background:var(--surface);border:1px solid var(--edge);border-radius:13px}.attention{padding:20px;display:flex;flex-direction:column}.section-head h2,.attention h2,.shelf h2,.panel h2{font-size:18px;line-height:1.25;letter-spacing:-.035em;font-weight:620}.attention h2{display:flex;align-items:center;gap:9px}.attention h2 svg{color:var(--hot)}.attention>p{font-size:12px;color:var(--muted-ink);margin:5px 0 10px}.attention-list{display:grid;align-content:space-evenly;flex:1}.attention-row{display:flex;align-items:center;gap:10px;text-align:left;padding:11px 0;border-top:1px solid var(--edge);width:100%}.attention-row:hover .row-main{text-decoration:underline}.signal{height:30px;width:30px;display:grid;place-items:center;border-radius:8px;flex:none;background:color-mix(in srgb,var(--signal) 12%,transparent);color:var(--signal)}.row-main{display:block;font-weight:600;overflow-wrap:anywhere}.row-info{display:block;font-size:12px;margin-top:2px}.attention-row>.i{margin-left:auto;color:var(--muted-ink)}
+.shelf{margin-top:28px}.shelf-head{margin-bottom:13px;display:flex;justify-content:space-between;align-items:center;gap:12px}.shelf-title{display:flex;align-items:center;gap:9px}.total{font:11px/1.4 ui-monospace,monospace;padding:1px 6px;color:var(--muted-ink);border:1px solid var(--edge);border-radius:5px}.switcher{display:flex;gap:2px;border:1px solid var(--edge);padding:2px;border-radius:7px}.switcher button{display:grid;place-items:center;color:var(--muted-ink);width:29px;height:25px;border-radius:4px}.switcher [aria-pressed=true]{background:var(--elevated);color:var(--text)}.cardgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}.workcard{display:block;overflow:hidden;text-align:left;color:var(--text);transition:transform .15s,border-color .15s}.workcard:hover{transform:translateY(-2px);border-color:var(--muted-ink)}
+.workcard{padding:16px;min-width:0}.card-title{display:flex;align-items:center;gap:9px;font-size:17px;line-height:1.3;font-weight:620;letter-spacing:-.027em}
+.card-title .i:last-child{margin-left:auto;color:var(--muted-ink)}.card-title .folder-icon{display:inline-grid;place-items:center;color:var(--accent-ink);background:var(--active);width:31px;height:31px;flex:none;border-radius:8px}.card-title .folder-icon .i{margin:auto;color:inherit}
+.card-path{display:block;color:var(--muted-ink);margin:10px 0 13px;overflow-wrap:anywhere;font-size:12px}.card-meta{display:flex;gap:5px;align-items:center;color:var(--muted-ink);font-size:12px}
+.cardgrid.list{grid-template-columns:1fr}.list .workcard{display:grid;grid-template-columns:minmax(145px,.9fr) minmax(0,1.2fr) auto;align-items:center;gap:14px}.list .card-path{margin:0}.list .card-title>.i{display:none}
+.empty{padding:22px;color:var(--muted-ink);grid-column:1/-1}.back{color:var(--accent-ink);font-size:13px;margin:0 0 14px;display:inline-flex;align-items:center;gap:4px}.detail-hero{gap:8px}.tabs{display:flex;gap:18px;flex-wrap:wrap;margin:17px 0 13px;border-bottom:1px solid var(--edge)}.tabs button{padding:10px 1px;color:var(--muted-ink)}.tabs button[aria-pressed=true]{color:var(--accent-ink);box-shadow:inset 0 -2px var(--hot)}.data-row{width:100%;display:flex;text-align:left;align-items:center;gap:14px;padding:15px 17px;border-bottom:1px solid var(--edge)}.data-row:last-child{border-bottom:0}.data-row>.grow{flex:1;min-width:0}.data-row:hover:is(button){background:var(--elevated)}.chip{display:inline-flex;width:fit-content;font-size:11px;padding:3px 8px;border-radius:20px;color:var(--accent-ink);background:var(--active)}.chip.clean{background:transparent;color:var(--success)}.aux .section-head{margin-bottom:18px}.aux .panel+.panel{margin-top:14px}
+dialog{background:var(--surface);border:1px solid var(--edge);color:var(--text);border-radius:15px;padding:0;max-width:min(470px,calc(100% - 24px));width:100%;box-shadow:0 24px 80px #0005}dialog::backdrop{background:#0b0b0dbd}dialog header{padding:18px 21px 12px;display:flex;align-items:center;justify-content:space-between;gap:12px}dialog h2{font-size:20px;letter-spacing:-.03em}.modal-body{padding:0 21px 22px}.modal-body p{margin:5px 0 14px}.modal-body label{display:grid;gap:6px;margin:12px 0}.modal-body input,.modal-body select,.aux input,.aux select{display:block;width:100%;padding:9px 11px;background:var(--base);border:1px solid var(--edge);border-radius:6px;color:var(--text)}.modal-foot{margin-top:16px;display:flex;gap:7px;justify-content:flex-end}.atlas [hidden]{display:none!important}
+.searchbox{background:var(--surface);border:1px solid var(--edge);border-radius:8px;padding:0 10px}.searchbox:focus-within{border-color:var(--hot)}.searchbox input:focus-visible{outline:0}.tabs .tree-add{margin-left:auto;color:var(--accent-ink)}
+@media(max-width:1050px){.atlas{grid-template-columns:174px minmax(0,1fr)}.rail{padding-inline:12px}.brand{margin-left:7px}.brand-wordmark{width:140.5px}.content{padding-inline:21px}.topbar{padding-inline:21px}.attention{padding:15px}.feature-grid{grid-template-columns:minmax(0,1.7fr) minmax(195px,1fr);gap:11px}.cardgrid{gap:10px}.card-title{font-size:15px}.hero{padding:19px}}
+@media(max-width:790px){.atlas{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}.rail{display:flex;flex-direction:row;align-items:center;gap:12px;padding:11px 16px;border-right:0;border-bottom:1px solid var(--edge)}.brand{margin:0 auto 0 0}.brand-wordmark{width:115.5px}.nav{display:flex;gap:2px}.nav button{padding:7px 8px;font-size:12px;gap:6px}.topbar{min-height:50px}.content{padding-top:20px}}
+@media(max-width:600px){.content{padding:17px 13px 24px}.topbar{padding-inline:14px}.nav button{font-size:0;gap:0;padding:8px}.nav button .nav-label{display:none}.feature-grid{grid-template-columns:1fr}.attention{padding:12px 15px}.attention>p{display:none}.attention h2{margin-bottom:9px}.attention-row{padding:8px 0}.cardgrid{grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr))}.shelf{margin-top:19px}.pagehead{align-items:center}.pagehead .btn{padding:7px 9px;font-size:12px}.btn{min-height:38px}.rail{padding:11px 13px}.data-row{flex-wrap:wrap;gap:8px}.data-row .chip{margin-left:auto}kbd{display:none}.pagehead h1{font-size:32px}.pagehead p{font-size:12px}.hero h2{font-size:40px}.searchbox input{font-size:13px}}
+@media(max-width:400px){.pagehead{align-items:flex-start;flex-direction:column;gap:11px}.pagehead .btn{white-space:nowrap}.nav button{min-height:38px}}
+@media(max-width:600px){.list .workcard{grid-template-columns:minmax(0,1fr) auto;gap:7px}.list .card-path{grid-row:2;grid-column:1/-1}.list .card-meta{grid-row:1;grid-column:2}.atlas{grid-template-rows:auto minmax(0,1fr)}}
+/* The repository catalog keeps its page actions above the scrolling rows. */
+.catalog-page { display: flex; flex-direction: column; overflow: hidden; }
+.catalog-page .ax-page > .section-head, .catalog-page .ax-panelhead { flex: none; }
+.catalog-page .panel { display: flex; flex-direction: column; min-height: 0; }
+.catalog-page .ax-notice { flex: none; max-height: 14dvh; overflow: auto; }
+.content:focus-visible { outline: 2px solid var(--hot); outline-offset: -2px; }
+@media (forced-colors: none) {
+  .atlas :is(.modal-body, .ax-page) select {
+    appearance: none;
+    padding-inline-end: 36px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='m2 4 4 4 4-4' stroke='%23faf6f1' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 12px center;
+  }
+  .atlas select:dir(rtl) { background-position: left 12px center; }
+}
+.scroll-region { min-height: 0; min-width: 0; overflow: auto; overscroll-behavior: contain; }
+.scroll-region:focus-visible { outline: 2px solid var(--hot); outline-offset: -2px; }
+.feature-grid:not(:has(> .attention)) { grid-template-columns: minmax(0, 1fr); }
+.feature-grid .hero > * { min-width: 0; max-width: 100%; }
+.shelf .cardgrid { padding: 3px; }
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
+.atlas-pr{display:grid;gap:7px;padding:16px 20px;overflow-wrap:anywhere}
+.atlas-pr-branches,.atlas-pr-action{display:flex;align-items:center;flex-wrap:wrap;gap:7px}
+.atlas-pr-branches{font-size:12px}
+.atlas-pr-action{justify-content:space-between;margin-top:4px}
+.atlas-pr-action .btn{text-decoration:none;color:inherit}
+</style>
+</head>
+<body><div class="atlas"><aside class="rail"><button class="brand" data-action="nav" data-page="Workspaces" aria-label="Bearforge Workspaces"><svg xmlns="http://www.w3.org/2000/svg" viewBox="-16 -16 818 188" class="brand-wordmark" aria-hidden="true" focusable="false" fill="currentColor" fill-rule="evenodd">
+  <rect x="-16" y="-16" width="818" height="188" rx="32" fill="#141517"/>
+  <path id="curled-bear" transform="translate(-19.488515 -40.681938) scale(0.168733)"
+        d="M746.5 360.3C719.48 349.32 691.36 340.57 662.5 335.68C631.89 330.17 600.53 328.42 569.5 330.88C382.59 342.27 215.13 502.56 199.12 689.5C197.64 714.54 198.58 739.79 202.85 764.5C208.17 794.74 217.67 824.32 231.8 851.5C249.12 885.22 273.31 915.65 302.5 940.08L427.5 940.35L552.5 940.36L747.5 940.35C842.47 940.06 937.66 940.93 1032.5 939.93C1043.77 927.57 1051.14 911.98 1053.75 895.5C1061.81 849.72 1032.7 801.84 988.5 787.71L975.5 783.51C967.68 781.19 959.54 780.11 951.5 778.79L929.5 774.59L908.5 768.55C855.98 751 799.5 752.45 745.5 761.66L728.33 763.5L728.47 764.5C744.09 776.62 754.12 795.42 771.5 805.21C776.92 800.98 783.54 798.11 790.5 798.14C796.57 798.18 802.56 800.14 807.5 803.65C812.16 806.76 815.89 811.36 818.05 816.5C819.96 820.53 820.71 825.06 820.78 829.5L819.32 837.5C813.29 860.67 778.31 865.84 765.69 845.5C763.87 843.13 762.43 840.4 761.7 837.5C760.58 833.98 760.25 830.18 760.5 826.5C753.83 821.48 746.77 816.52 740.5 810.8L729.39 799.5L720.5 790.15C703.63 771.34 679.35 762.53 655.5 756.6C634.14 749.32 613.85 737.64 598.86 720.5C594.06 715.36 590.1 709.53 586.54 703.5C582.24 696.33 578.66 688.65 576.65 680.5C573.87 670.79 572.65 660.61 573.05 650.5C573.73 637.78 576.6 625.14 581.73 613.5C587.41 599.34 594.13 585.47 603.78 573.5C599.38 567.81 596.72 560.76 596.97 553.5C597.34 547.48 599.14 541.36 602.78 536.5C605.88 532.14 610.13 528.58 615.06 526.5C618.69 525.06 622.6 524.26 626.5 524.14C649.79 522.87 666.2 553.08 651.35 571.5C649.31 574.52 646.52 577.04 643.5 579.07C640.81 580.98 637.69 582.34 634.5 583.16C630.34 584.72 625.81 584.03 621.5 583.99C611.71 599.1 604.92 616.46 603.1 634.5C601.8 648.01 603.37 661.83 608.22 674.5C612.36 683.7 617.43 692.64 624.5 699.98C630.99 706.73 638.26 712.8 646.5 717.29C654.96 722.36 664 726.53 673.5 729.23C737.97 750.49 806.01 716.28 870.5 737.58C876.95 739.27 883.35 741.19 889.5 743.8C899.86 747.29 909.59 752.29 919.5 756.85C928.04 760.77 937.14 763.6 946.5 764.7C964.24 766.64 982.76 761.38 996.5 749.93C1010.26 738.16 1015.62 720.08 1023.71 704.5C1024.5 701.91 1025.13 699.23 1024.85 696.5C1024.77 694.02 1023.73 691.7 1022.66 689.5C1002.27 663.66 979.92 638.97 963.19 610.5L960.22 601.5C959.03 596.24 959.19 590.8 960.02 585.5C961.97 574.57 965.48 563.75 964.61 552.5C964.18 546.02 962.51 539.72 960.76 533.5C945.33 490.62 916.89 453.54 885.29 421.5C889.83 412.54 892.35 402.53 893.1 392.5C893.83 383.75 892.8 374.92 890.48 366.5C888.85 360.52 886.34 354.82 883.2 349.5C862.07 310.35 804.26 299.77 770.5 328.65C764.48 333.41 758.85 338.92 754.82 345.5L746.5 360.3Z"/>
+  <g id="wordmark" transform="translate(185.740393 17)">
+    <path id="letter-b" d="M0.8 2 H25.2 V31.9 C30.1 28.7 35.7 26.9 42.5 26.9 C60.5 26.9 71.8 41.3 71.8 61.8         C71.8 83.6 60.5 97.8 42.3 97.8 C35.6 97.8 30.2 96 25 92.4 V96 H0.8 Z         M25.1 61.9 C25.1 52 27.9 47.1 35.8 47.1 C42.9 47.1 46.8 52.5 46.8 62         C46.8 71.9 42.9 77.5 35.8 77.5 C27.4 77.5 25.1 72.1 25.1 61.9 Z" />
+    <path id="letter-e" d="M145.1 69.3 H99.8 C101.9 84.3 122 82.2 140.1 73.8 L137.4 92.9 C130.1 96.3 121 97.9 111.6 97.9         C89.4 97.9 75 84.1 75 62.2 C75 40.7 89.3 26.9 110.7 26.9 C132.8 26.9 145.2 39.4 145.2 63.4 Z         M99.7 53.9 H123 C122.4 46.8 118.6 43 111.6 43 C105.1 43 100.8 46.9 99.7 53.9 Z" />
+    <path id="letter-a" d="M156.2 31.7 C164.1 28.3 173.5 26.9 183.9 26.9 C206.6 26.9 215.9 35.2 215.9 54.7 V96 H193         L191.6 91.8 C186.8 95.7 180.5 97.8 172.1 97.8 C156.9 97.8 148.1 90.8 148.1 77         C148.1 62.4 157.4 53.7 178.2 53.7 H191.3 C190.7 45.3 186 43.8 176.8 43.8         C168.4 43.8 162.8 45.8 156.5 48.7 Z         M191.9 67.2 H183.5 C175.6 67.2 172.3 70.1 172.3 74.6 C172.3 79.2 175.1 81.4 180.8 81.4         C187.9 81.4 191.9 77.8 191.9 71.9 Z" />
+    <path id="letter-r" d="M223 28.3 H246.4 V34.1 C251.2 28.7 256.7 25.9 268 27.7 L266.8 49.8 C253.5 47.8 247 52.9 247 65.4         V96 H223 Z" />
+    <path id="letter-f" d="M280 28.4 C280 10.4 289.9 1.1 306.4 1.1 C312.2 1.1 316.9 1.7 320.4 2.7 L320 19.9         C307.6 17.5 304 19.8 304 28.4 H319.5 L318.7 47.8 H304 V96 H280 V47.8 H271.2 V28.4 Z" />
+    <path id="letter-o" d="M354.9 26.9 C377 26.9 390.9 40.8 390.9 62 C390.9 83.6 376.9 97.9 354.9 97.9         C332.6 97.9 319 83.7 319 62 C319 40.8 332.6 26.9 354.9 26.9 Z         M354.8 47 C347.4 47 343.5 52.4 343.5 62.2 C343.5 72.3 347.4 77.8 354.8 77.8         C362.3 77.8 366.1 72.3 366.1 62.2 C366.1 52.4 362.3 47 354.8 47 Z" />
+    <path id="letter-r2" d="M395.6 28.3 H418.9 L419.5 34.2 C424.5 28.6 430.9 25.7 441 28.2 L440 49.8         C426.6 47.7 419.2 53.4 419.2 66 V96 H395.6 Z" />
+    <path id="letter-g" d="M475.7 26.9 C480.5 26.9 483.9 27.4 487.1 28.3 H515 L514.6 43 L504.7 43.3         C505.9 45.8 506.8 48.7 506.8 52 C506.8 65.1 495.3 74.3 479.2 74.3         C473.4 74.3 469.3 74.1 465.5 73.5 C463.2 75.3 462.8 77.4 466.3 78.4         C469.2 79.4 474.6 79.2 482.2 79.2 H488.9 C505.5 79.2 514.3 86.8 514.3 100.9         C514.3 118.9 497.6 126.8 473.9 126.8 C451.4 126.8 438 119.6 438 106.1         C438 99.7 441.4 95.5 447.6 91.9 C444.3 88.9 442.5 85.4 442.5 80.8 C442.5 75.4 446.8 71.1 452 68.3         C446.2 63.8 443.4 58.3 443.4 50.8 C443.4 35.6 456.9 26.9 475.7 26.9 Z         M463.8 97 C461.5 98.5 459.9 100.5 459.9 103.1 C459.9 107.1 464.2 109.6 475 109.6         C486.1 109.6 491.5 107.6 491.5 103.1 C491.5 99.3 488 97 481.5 97 Z         M475.4 41.6 C469.6 41.6 466.4 45.5 466.4 50.9 C466.4 56.5 469.6 59.9 475.4 59.9         C480.6 59.9 484.1 56.3 484.1 50.9 C484.1 45.5 480.6 41.6 475.4 41.6 Z" />
+    <path id="letter-e2" d="M585.7 69.3 H540 C542.2 84.3 562.7 82.2 580.9 73.8 L577.8 92.9 C570.3 96.3 561.1 97.9 552.1 97.9         C529.7 97.9 515.4 84.1 515.4 62.2 C515.4 40.7 529.9 26.9 551.2 26.9         C573.4 26.9 585.9 39.4 585.9 63.4 Z         M540 53.9 H563.1 C562.4 46.8 558.7 43 551.6 43 C545.1 43 541.2 46.9 540 53.9 Z" />
+  </g>
+</svg></button><nav class="nav" aria-label="Main navigation"></nav></aside><div class="workspace-shell"><header class="topbar"><label class="searchbox"><span id="search-icon"></span><input id="search" type="search" aria-label="Search workspaces" placeholder="Search workspaces"><kbd>Ctrl K</kbd></label><button class="iconbtn" id="settings" data-action="nav" data-page="Settings" aria-label="Settings" title="Settings"></button></header><main class="content" id="main" tabindex="0" aria-label="Workspaces"></main></div>
+<dialog id="modal"><header><h2 id="modal-title"></h2><button class="iconbtn" data-action="close" aria-label="Close dialog">✕</button></header><div class="modal-body" id="modal-body"></div></dialog></div>
+<script>
+const icons = {
+  folder:'<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  layers:'<rect x="3" y="4" width="8" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="8" height="6" rx="1.5"/><rect x="14" y="14" width="7" height="6" rx="1.5"/>',
+  grid:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+  list:'<path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"/>',
+  box:'<path d="m12 3 9 5v9l-9 5-9-5V8zM3 8l9 5 9-5M12 13v9"/>',
+  connect:'<path d="m10 14 4-4m-6 2-2 2a3.5 3.5 0 0 0 5 5l3-3m2-4 2-2a3.5 3.5 0 0 0-5-5l-3 3"/>',
+  settings:'<path d="m9 5 1-2h4l1 2 2 1 2-.1 2 3-1.2 2v2l1.2 2-2 3-2-.1-2 1-1 2h-4l-1-2-2-1-2 .1-2-3 1.2-2v-2L3 9l2-3 2 .1z"/><circle cx="12" cy="12" r="3"/>',
+  branch:'<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10m0-2c0-5 12 0 12-6"/>',
+  arrow:'<path d="M5 12h14m-6-6 6 6-6 6"/>',out:'<path d="M6 18 18 6M7 6h11v11"/>',chevron:'<path d="m9 5 7 7-7 7"/>',back:'<path d="m14 5-7 7 7 7"/>',plus:'<path d="M12 5v14M5 12h14"/>',search:'<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',pull:'<circle cx="5" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M5 7v10m13 0v-6a5 5 0 0 0-5-5h-2m3-3-3 3 3 3"/>',alert:'<path d="M12 4 2 21h20zM12 9v5m0 3v.1"/>',activity:'<path d="M2 13h5l3-8 4 14 3-7h5"/>',device:'<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4"/>',file:'<path d="M5 3h9l5 5v13H5zM14 3v6h5M8 14h7"/>',down:'<path d="M12 3v15m-6-6 6 6 6-6M4 21h16"/>',check:'<path d="m4 12 5 5L20 6"/>'
+};
+function icon(name,size=18){return `<svg class="i" aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">${icons[name]||icons.box}</svg>`}
+const workspaces = [
+  {id:'atlas',name:'Atlas Platform',folder:'D:\\Work\\atlas-platform',trees:[['atlas-api','feat/cache','3 changed files'],['web-console','main','2 commits behind'],['docs-site','docs/onboarding','Clean'],['infrastructure','main','Clean'],['auth-service','main','Clean'],['shared-ui','feat/commands','Clean']],prs:[['#84','Clarify workspace onboarding','docs-site','open','docs/onboarding','main']]},
+  {id:'glacier',name:'Glacier Tools',folder:'D:\\Work\\glacier-tools',trees:[['toolchain','main','Clean'],['cli-kit','feat/version','Clean'],['release-bot','main','Clean'],['telemetry','main','Clean']],prs:[]},
+  {id:'basin',name:'Basin Studio',folder:'D:\\Work\\basin-studio',trees:[['studio-web','main','Clean'],['design-tokens','feat/palette','Clean']],prs:[]}
+];
+let page='Workspaces', selected='atlas', lastOpened='atlas', tab='Worktrees', layout='grid', query='';
+const main=document.querySelector('#main'), modal=document.querySelector('#modal'), search=document.querySelector('#search');
+function byId(id){return workspaces.find(w=>w.id===id)}
+function plural(n,word){return `${n} ${word}${n===1?'':'s'}`}
+function drawNav(){
+  document.querySelector('.nav').innerHTML=[['Workspaces','layers'],['Repositories','box'],['Connections','connect']].map(([label,symbol])=>`<button data-action="nav" data-page="${label}" aria-label="${label}" title="${label}" ${label===page||(page==='Detail'&&label==='Workspaces')?'aria-current="page"':''}>${icon(symbol)}<span class="nav-label">${label}</span></button>`).join('');
+}
+function navigate(next){page=next;query='';search.value='';render();main.scrollTop=0}
+function openWorkspace(id,nextTab='Worktrees'){
+  selected=id;tab=nextTab;
+  lastOpened=id;
+  navigate('Detail');
+}
+function hero(w,detail=false){
+  const heading=detail?'h1':'h2';
+  const facts=`<div class="facts"><span>${icon('branch',14)} ${plural(w.trees.length,'worktree')}</span><span>${icon('pull',14)} ${plural(w.prs.length,'pull request')}</span></div>`;
+  const open=detail?'':`<button class="btn" data-action="open" data-id="${w.id}">Open workspace ${icon('arrow',15)}</button>`;
+  return `<section class="hero${detail?' detail-hero':''}"${detail?' aria-label="Workspace summary"':''}><span class="hero-tag">${icon(detail?'folder':'clock',15)} ${detail?'Workspace':'Last opened'}</span><div><${heading} title="${axEscape(w.name)}">${axEscape(w.name)}</${heading}><p class="hero-path mono" title="${axEscape(w.folder)}">${axEscape(w.folder)}</p></div><div class="hero-bottom">${facts}${open}</div></section>`;
+}
+function attention(){
+  if (lastOpened !== 'atlas') return '';
+  const rows=[['file','#eab078','atlas-api','3 changed files','tree',0],['down','#86b2ca','web-console','2 commits behind','tree',1],['pull','#b3a0d2','docs-site','Review requested','pr',0]];
+  return `<aside class="attention"><h2>${icon('activity',19)} Needs attention</h2><p>Atlas Platform</p><div class="attention-list">${rows.map(([ico,tint,title,msg,kind,i])=>`<button class="attention-row" data-action="inspect" data-kind="${kind}" data-index="${i}" data-id="atlas"><span class="signal" style="--signal:${tint}">${icon(ico,16)}</span><span><span class="row-main">${title}</span><span class="row-info">${msg}</span></span>${icon('chevron',13)}</button>`).join('')}</div></aside>`;
+}
+function library(){
+  const filtered=workspaces.filter(w=>(w.name+' '+w.folder).toLowerCase().includes(query.trim().toLowerCase()));
+  return `<section class="shelf"><div class="shelf-head"><div class="shelf-title"><h2>${query.trim()?'Search results':'Workspace library'}</h2><span class="total">${filtered.length}</span></div><div class="switcher" role="group" aria-label="Workspace layout">${['grid','list'].map(mode=>`<button data-action="layout" data-mode="${mode}" aria-label="${mode} view" title="${mode} view" aria-pressed="${layout===mode}">${icon(mode,14)}</button>`).join('')}</div></div><div class="cardgrid ${layout}">${filtered.map(w=>`<button class="workcard" data-action="open" data-id="${w.id}"><span class="card-title"><span class="folder-icon">${icon('folder',17)}</span>${w.name}${icon('out',14)}</span><span class="card-path mono">${w.folder}</span><span class="card-meta">${icon('branch',14)} ${plural(w.trees.length,'worktree')}</span></button>`).join('')||'<p class="empty panel">No saved workspace matches your search.</p>'}</div></section>`;
+}
+function home(){
+  return `<div class="pagehead"><div><h1>Workspaces</h1><p class="subtle">${plural(workspaces.length,'saved workspace')} · ${plural(workspaces.reduce((n,w)=>n+w.trees.length,0),'worktree')}</p></div><button class="btn primary" data-action="add">${icon('plus',15)} Add workspace</button></div>${query.trim()?'':`<div class="feature-grid">${hero(byId(lastOpened))}${attention()}</div>`}${library()}`;
+}
+function pullRequestRow(workspace, [number,title,repository,state,source,target]){
+  const link = '#pr/' + encodeURIComponent(workspace.id) + '/' + encodeURIComponent(number.slice(1));
+  return `<article class="atlas-pr">
+    <strong>${axEscape(repository)}</strong>
+    <div class="atlas-pr-branches"><span class="mono">${axEscape(source)}</span><span aria-label="into">→</span><span class="mono">${axEscape(target)}</span><span class="chip clean">${axEscape(state)}</span></div>
+    <div class="atlas-pr-action"><strong>${axEscape(number)} · ${axEscape(title)}</strong><a class="btn" href="${link}" target="_blank" rel="noopener" aria-label="Open pull request ${axEscape(number)}">Open</a></div>
+  </article>`;
+}
+function detail(){
+  const w=byId(selected), isPR=tab==='Pull requests', rows=isPR?w.prs:w.trees;
+  return `<button class="back" data-action="nav" data-page="Workspaces">${icon('back',14)} Workspaces</button>${hero(w,true)}<div class="tabs" role="group" aria-label="Workspace sections">${['Worktrees','Pull requests'].map(name=>`<button data-action="tab" data-tab="${name}" aria-pressed="${tab===name}">${name} <span class="total">${name==='Worktrees'?w.trees.length:w.prs.length}</span></button>`).join('')}${isPR?'':`<button class="tree-add" data-action="add-tree">${icon('plus',14)} Add worktree</button>`}</div><section class="panel" aria-label="${tab}">${rows.map((r,i)=>isPR?pullRequestRow(w,r):`<button class="data-row" data-action="record" data-index="${i}" data-kind="tree">${icon('branch',18)}<span class="grow"><span class="row-main">${axEscape(r[0])}</span><span class="row-info mono">${axEscape(r[1])}</span></span><span class="chip ${r[2]==='Clean'?'clean':''}">${r[2]}</span>${icon('chevron',14)}</button>`).join('')||`<p class="empty">No ${isPR?'pull requests':'worktrees'} in this workspace.</p>`}</section>`;
+}
+function render(){
+  drawNav();
+  const catalog = page === 'Repositories';
+  main.classList.toggle('catalog-page',catalog);
+  main.tabIndex = catalog ? -1 : 0;
+  main.setAttribute('aria-label',page === 'Detail' ? byId(selected).name : page);
+  main.innerHTML=page==='Workspaces'?home():page==='Detail'?detail():auxiliaryPage(page);
+}
+function openModal(title,html){document.querySelector('#modal-title').textContent=title;document.querySelector('#modal-body').innerHTML=html;if(!modal.open)modal.showModal()}
+function closeModal(){if(modal.open)modal.close()}
+function showRecord(kind,i){
+  const w=byId(selected),isPR=kind==='pr',r=(isPR?w.prs:w.trees)[i];
+  const entries=isPR?[['Repository',r[2]],['Pull request',r[0]],['Source branch',r[4]],['Target branch',r[5]],['Status',r[3]]]:[['Branch',r[1]],['Status',r[2]],['Checkout folder',w.folder+'\\'+r[0]]];
+  openModal(isPR?r[1]:r[0],entries.map(([k,v])=>`<div class="data-row"><span class="grow subtle">${k}</span><span class="mono">${axEscape(v)}</span></div>`).join(''));
+}
+function availableRepos(){
+  const w=byId(selected);
+  return atlasAux.repositories.filter(repo=>!w.trees.some(tree=>tree[0]===repo.name));
+}
+function branchInUse(repo,branch){
+  return workspaces.some(w=>w.trees.some(tree=>tree[0]===repo.name && tree[1]===branch));
+}
+function addWorktree(){
+  const repos=availableRepos();
+  if(!repos.length){openModal('Add worktree','<p>Every managed repository already has a worktree in this workspace.</p>');return}
+  const options=repos.map(repo=>`<option value="${axEscape(repo.name)}">${axEscape(repo.name)}</option>`).join('');
+  const fields=`<label>Managed repository<select id="tree-repo">${options}</select></label>
+    <label>Branch<input id="tree-branch" spellcheck="false" autocomplete="off" placeholder="feature/my-change"></label>
+    <p class="subtle">Use an existing branch or enter a new name to create a local branch from the bare repository’s current commit (HEAD).</p>`;
+  openModal('Add worktree',axForm(fields,'review-tree','Review worktree'));
+}
+function reviewWorktree(){
+  const repo=availableRepos().find(r=>r.name===document.querySelector('#tree-repo').value);
+  const branch=document.querySelector('#tree-branch').value;
+  if(!repo)return;
+  if(!branch || branch.trim()!==branch || /\s/.test(branch)){axFeedback('Enter a branch name without spaces.');return}
+  if(branchInUse(repo,branch)){axFeedback('This branch is already checked out in a workspace. Choose another branch.');return}
+  const head=repo.branch==='develop'?'develop':'main';
+  let source='Create a new branch from local HEAD ('+head+')';
+  if(branch===head)source='Use the existing local branch';
+  else if(['main','develop','release'].includes(branch))source='Create a local branch from origin/'+branch;
+  const entries=[['Repository',repo.name],['Branch',branch],['Branch source',source],['Sample commit','74a8c92'],['Checkout folder',byId(selected).folder+'\\'+repo.name]];
+  const summary=entries.map(([key,value])=>`<div class="data-row"><span class="grow subtle">${key}</span><span class="mono">${axEscape(value)}</span></div>`).join('');
+  openModal('Review worktree',axForm(summary,'save-tree','Add worktree'));
+  const confirm=modal.querySelector('[data-action="save-tree"]');
+  confirm.dataset.repository=repo.name;
+  confirm.dataset.branch=branch;
+}
+function saveWorktree(button){
+  const repo=availableRepos().find(r=>r.name===button.dataset.repository);
+  const branch=button.dataset.branch;
+  if(!repo || branchInUse(repo,branch)){axFeedback('The checkout changed. Review the worktree again.');return}
+  byId(selected).trees.push([repo.name,branch,'Clean']);
+  closeModal();render();
+}
+function chooseFolder(){
+  openModal('Add workspace',`<p class="subtle">Choose a sample folder to create or reopen a workspace.</p><label>Folder<select id="demo-folder"><option value="empty">D:\\Work\\summit-lab</option>${workspaces.filter(w=>w.id!=='summit').map(w=>`<option value="${w.id}">${w.folder}</option>`).join('')}<option value="clone">D:\\Downloads\\ordinary-clone</option></select></label><div class="modal-foot"><button class="btn" data-action="close">Cancel</button><button class="btn primary" data-action="review-folder">Continue</button></div>`);
+}
+function reviewFolder(){
+  const value=document.querySelector('#demo-folder').value;
+  if(value==='clone'){openModal('Folder contains files','<p>Choose an empty folder for your workspace. Bearforge adds worktrees from its managed bare repositories.</p><button class="btn" data-action="add">Choose another folder</button>');return}
+  if(value==='empty'&&!byId('summit')){openModal('Create Summit Lab?',`<p>The sample folder <span class="mono">D:\\Work\\summit-lab</span> is empty.</p><div class="modal-foot"><button class="btn" data-action="close">Cancel</button><button class="btn primary" data-action="create">Create workspace</button></div>`);return}
+  closeModal();openWorkspace(value==='empty'?'summit':value);
+}
+function start(){
+  for(const w of workspaces){
+    for(const [name] of w.trees){
+      if(!atlasAux.repositories.some(repo=>repo.name===name))atlasAux.repositories.push({name,remote:'github.com/northstar/'+name,branch:'main'});
+    }
+  }
+  document.querySelector('#search-icon').innerHTML=icon('search',17);
+  document.querySelector('#settings').innerHTML=icon('settings',18);
+  document.addEventListener('click',event=>{
+    const target=event.target.closest('[data-action]');if(!target)return;
+    const {action,id,kind,index}=target.dataset;
+    if(auxiliaryAction(action,target))return;
+    switch(action){
+      case 'nav':navigate(target.dataset.page);break;
+      case 'open':openWorkspace(id);break;
+      case 'layout':layout=target.dataset.mode;render();break;
+      case 'tab':tab=target.dataset.tab;render();break;
+      case 'inspect':openWorkspace(id,kind==='pr'?'Pull requests':'Worktrees');showRecord(kind,Number(index));break;
+      case 'record':showRecord(kind,Number(index));break;
+      case 'add':chooseFolder();break;
+      case 'add-tree':addWorktree();break;
+      case 'review-tree':reviewWorktree();break;
+      case 'save-tree':saveWorktree(target);break;
+      case 'review-folder':reviewFolder();break;
+      case 'create':workspaces.push({id:'summit',name:'Summit Lab',folder:'D:\\Work\\summit-lab',trees:[],prs:[]});closeModal();openWorkspace('summit');break;
+      case 'close':closeModal();break;
+    }
+  });
+  search.addEventListener('input',()=>{page='Workspaces';query=search.value;render();main.scrollTop=0});
+  document.addEventListener('keydown',event=>{if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'&&!modal.open){event.preventDefault();search.focus();search.select()}});
+  render();
+}
+
+// All entries are disposable fixtures for the interactive design preview.
+const atlasAux = {
+  storage: 'D:\\Git\\Bare',
+  setting: 'Storage',
+  provider: 'GitHub',
+  repositoryNotice: null,
+  repositories: [
+    { name: 'atlas-api', remote: 'github.com/northstar/atlas-api', branch: 'main' },
+    { name: 'web-console', remote: 'github.com/northstar/web-console', branch: 'main' },
+    { name: 'docs-site', remote: 'bitbucket.org/studio/docs-site', branch: 'develop' }
+  ],
+  connections: [{ name: 'Northstar', provider: 'GitHub', host: 'github.com' }],
+  operations: []
+};
+
+function axEscape(value) {
+  return String(value).replace(/[&<>"']/g, char => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[char]);
+}
+
+const axCss = `<style>
+.ax-import .ax-results{display:grid;gap:0;border-block:1px solid var(--edge);max-height:240px;overflow:auto}.ax-form .ax-choice{display:flex;gap:12px;align-items:center;margin:0;padding:11px 2px;cursor:pointer}.ax-import .ax-choice+.ax-choice,.ax-import .ax-review-row+.ax-review-row{border-top:1px solid var(--edge)}.ax-form .ax-choice input{appearance:auto;width:16px;height:16px;flex:none;margin:0;accent-color:var(--hot)}.ax-choice span,.ax-review-row{min-width:0;overflow-wrap:anywhere}.ax-choice strong,.ax-choice small,.ax-review-row code{display:block}.ax-choice small,.ax-review-row code{font-size:12px;color:var(--muted-ink);margin-top:3px}.ax-choice:has(input:disabled){cursor:default}.ax-choice:has(input:disabled) strong{color:var(--muted-ink)}.ax-review-row{padding:10px 0}.ax-import .btn:disabled{opacity:.48;cursor:default}.ax-import .ax-empty{padding:14px 0;margin:0}.ax-import .ax-field{margin:0}
+.ax-notice{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border:1px solid var(--edge);border-radius:8px;color:var(--success);background:var(--surface)}.ax-notice output{min-width:0;overflow-wrap:anywhere}.ax-notice button{flex:none;color:var(--text)}
+.ax-page{display:flex;flex-direction:column;min-height:0;gap:22px;min-width:0}.ax-page h1,.ax-page h2,.ax-page h3,.ax-page p,.ax-form p{margin:0}.ax-page h1{font-size:clamp(28px,3vw,42px);line-height:1.12;letter-spacing:-.04em}.ax-page h2{font-size:17px;letter-spacing:-.02em}.ax-page .section-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px}.ax-stack,.ax-form,.ax-field{display:grid;gap:10px}.ax-cap{font:inherit;font-size:.77rem;letter-spacing:.02em;opacity:.72}.ax-stack{gap:6px}.ax-page .panel{padding:0;overflow:hidden}.ax-page .data-row,.ax-panelhead,.ax-body{padding:17px 20px}.ax-page .data-row,.ax-panelhead{display:flex;align-items:center;justify-content:space-between;gap:16px}.ax-panelhead,.ax-page .data-row+.data-row{border-bottom:0;border-top:1px solid color-mix(in srgb,currentColor 12%,transparent)}.ax-panelhead:first-child{border-top:0;border-bottom:1px solid color-mix(in srgb,currentColor 12%,transparent)}.ax-page .row-main{min-width:0}.ax-page .row-main strong,.ax-page .row-main small{display:block;overflow-wrap:anywhere}.ax-page .row-main strong{font-size:14px}.ax-page .row-main small{font-size:12px;margin-top:5px}.ax-page .row-info{font-size:12px}.ax-body{display:grid;gap:12px}.ax-body .btn{justify-self:start}.ax-form{gap:17px}.ax-field{gap:6px;font-size:13px}.ax-field input,.ax-field select{color:inherit;font:inherit;padding:10px 12px;border:1px solid color-mix(in srgb,currentColor 24%,transparent);border-radius:8px;background:color-mix(in srgb,currentColor 6%,transparent);width:100%;min-width:0}.ax-actions,.ax-options{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.ax-options{padding:0;border:0;margin:0}.ax-options legend{padding-bottom:8px;font-size:13px}.ax-form .btn,.ax-page .btn{cursor:pointer}.ax-options [aria-pressed=true],.ax-nav [aria-pressed=true]{box-shadow:inset 0 0 0 1px currentColor}.ax-form output{font-size:13px}.ax-note{font-size:12px;opacity:.78;line-height:1.5}.ax-page code{overflow-wrap:anywhere}.ax-nav{display:flex;flex-wrap:wrap;gap:6px}.ax-page .row-info{flex-shrink:0}
+@media(max-width:600px){.ax-page{gap:16px}.ax-page .data-row,.ax-panelhead,.ax-body{padding:14px}.ax-page .data-row{flex-wrap:wrap;gap:8px}.ax-options .btn,.ax-nav .btn{padding-inline:9px}.ax-page .section-head{gap:12px}}
+</style>`;
+
+function axButton(action, label, primary = false) {
+  return `<button class="btn${primary ? ' primary' : ''}" type="button" data-action="${action}">${label}</button>`;
+}
+
+function axRow(title, detail, aside) {
+  return `<div class="data-row"><div class="row-main"><strong>${axEscape(title)}</strong><small class="subtle mono">${axEscape(detail)}</small></div><span class="row-info chip">${axEscape(aside)}</span></div>`;
+}
+
+function axPanel(title, rows, note = '', scrollable = false) {
+  const listAttributes = scrollable ? ` class="scroll-region" role="region" aria-label="${axEscape(title)}" tabindex="0"` : '';
+  return `<section class="panel"><div class="ax-panelhead"><h2>${title}</h2>${note ? `<span class="ax-cap">${note}</span>` : ''}</div><div${listAttributes}>${rows}</div></section>`;
+}
+
+function auxiliaryPage(page) {
+  let contents = '';
+  let primary = '';
+  if (page === 'Repositories') {
+    primary = `<div class="ax-actions">${axButton('ax-import', 'Import repositories')}${axButton('ax-clone', 'Clone repository', true)}</div>`;
+    const notice = atlasAux.repositoryNotice;
+    contents = `<div class="ax-notice" ${notice ? '' : 'hidden'}><output role="status">${axEscape(notice?.message || '')}</output><button class="iconbtn" type="button" data-action="ax-dismiss-notice" aria-label="Dismiss notification" title="Dismiss notification">✕</button></div>` + axPanel('Bare repositories', atlasAux.repositories.map(repo =>
+      axRow(repo.name, repo.remote, repo.branch)).join(''), String(atlasAux.repositories.length), true);
+  } else if (page === 'Connections') {
+    primary = axButton('ax-add-connection', 'Add connection', true);
+    contents = axPanel('Saved connections', atlasAux.connections.map(connection =>
+      axRow(connection.name, connection.host, connection.provider)).join(''), String(atlasAux.connections.length));
+  } else if (page === 'Settings') {
+    const tabs = ['Storage', 'Operations & recovery', 'Diagnostics'];
+    contents = `<div class="ax-nav" role="group" aria-label="Settings sections">${tabs.map(section =>
+      `<button type="button" class="btn" aria-pressed="${atlasAux.setting === section}" data-action="ax-setting" data-setting="${axEscape(section)}">${axEscape(section)}</button>`
+    ).join('')}</div>${axSettingPanel()}`;
+  } else {
+    return '';
+  }
+  return `${axCss}<div class="ax-page"><div class="section-head"><h1>${page}</h1>${primary}</div>${contents}</div>`;
+}
+
+function axSettingPanel() {
+  if (atlasAux.setting === 'Storage') {
+    const path = atlasAux.storage ? `<code class="mono">${axEscape(atlasAux.storage)}</code>` : 'Choose a local folder for managed bare clones.';
+    return axPanel('Bare repository location', `<div class="ax-body"><p>${path}</p>${axButton('ax-storage', atlasAux.storage ? 'Change location' : 'Choose location')}</div>`);
+  }
+  if (atlasAux.setting === 'Diagnostics') {
+    return axPanel('Local environment', [
+      axRow('Git executable', 'git version 2.47.0.windows.2', 'Available'),
+      axRow('Workspace registry', 'App-local workspace metadata', 'Readable'),
+      axRow('Bare storage', atlasAux.storage || 'No local folder selected', atlasAux.storage ? 'Configured' : 'Choose folder')
+    ].join(''));
+  }
+  const history = atlasAux.operations.length ? atlasAux.operations.map(name => axRow(name, 'This preview session', 'Completed')).join('') : '<div class="ax-body subtle">No recent operations.</div>';
+  return axPanel('Recovery', '<div class="ax-body">No interrupted operations.</div>') + axPanel('Recent operations', history);
+}
+
+function axFeedback(message) {
+  const output = document.querySelector('#ax-feedback');
+  if (output) output.textContent = message;
+}
+
+function axForm(fields, action, label) {
+  return `<div class="ax-form">${fields}<output id="ax-feedback" role="status"></output><div class="ax-actions">${axButton(action, label, true)}${axButton('ax-cancel', 'Cancel')}</div></div>`;
+}
+
+function axField(id, caption, value, placeholder = '') {
+  return `<label class="ax-field"><span>${caption}</span><input id="${id}" value="${axEscape(value)}" placeholder="${axEscape(placeholder)}" autocomplete="off"></label>`;
+}
+
+function axConnectionForm(existing = {}) {
+  const provider = atlasAux.provider;
+  const providers = ['GitHub', 'Bitbucket Cloud', 'Bitbucket Data Center'];
+  const providerButtons = providers.map(name => `<button type="button" class="btn" data-action="ax-provider" data-provider="${name}" aria-pressed="${name === provider}">${name}</button>`).join('');
+  let fields = `<fieldset class="ax-options"><legend>Provider</legend>${providerButtons}</fieldset>`;
+  fields += axField('ax-name', 'Connection name', existing.name || '', 'Engineering');
+  if (provider === 'GitHub') fields += axField('ax-host', 'GitHub host', 'github.com');
+  if (provider === 'Bitbucket Cloud') fields += axField('ax-host', 'Workspace slug', '', 'engineering');
+  if (provider === 'Bitbucket Data Center') fields += axField('ax-host', 'Installation URL', '', 'https://git.example.org/bitbucket');
+  fields += '<p class="ax-note">This preview uses a sample credential.</p>';
+  openModal('Add connection', axForm(fields, 'ax-save-connection', 'Add connection'));
+}
+
+// The catalog below stands in for a provider response in this offline mockup.
+const axCatalogs = {
+  'GitHub': [['atlas-api','main'], ['web-console','main'], ['build-tools','main'], ['deploy-agent','main'], ['event-stream','develop'], ['release-notes','main']],
+  'Bitbucket Cloud': [['docs-site','develop'], ['component-kit','main'], ['mobile-shell','develop'], ['quality-tools','main']],
+  'Bitbucket Data Center': [['build-pipeline','main'], ['service-catalog','main'], ['platform-gateway','develop'], ['release-config','main']]
+};
+let axImport = null;
+
+function axImportStart() {
+  if (!atlasAux.storage) {
+    openModal('Choose storage first', `<p>Choose a local folder for imported bare repositories.</p>${axButton('ax-go-storage', 'Open storage settings', true)}`);
+    return;
+  }
+  if (!atlasAux.connections.length) {
+    openModal('Connect a provider', `<p>Add a connection to discover its repositories.</p>${axButton('ax-go-connections', 'Open connections', true)}`);
+    return;
+  }
+  axImport = null;
+  const options = atlasAux.connections.map((c,i) => `<option value="${i}">${axEscape(c.name)} · ${axEscape(c.provider)}</option>`).join('');
+  const picker = `<label class="ax-field">Saved connection<select id="ax-import-connection">${options}</select></label>`;
+  openModal('Import repositories', axForm(picker, 'ax-discover', 'Discover repositories'));
+}
+
+function axDiscover() {
+  const connection = atlasAux.connections[Number(document.querySelector('#ax-import-connection').value)];
+  if (!connection) { axImportStart(); return; }
+  const host = connection.host.replace(/^https?:\/\//i,'').replace(/\/+$/,'');
+  const remoteBase = connection.provider === 'Bitbucket Cloud' ? 'bitbucket.org/' + host
+    : connection.provider === 'Bitbucket Data Center' ? host + '/scm/platform'
+    : host + '/northstar';
+  const repos = axCatalogs[connection.provider].map(([name,branch]) => ({name, branch, remote:remoteBase + '/' + name}));
+  axImport = {connection, repos, selected:new Set(), query:''};
+  axImportPicker();
+}
+
+function axLocalStatus(repo) {
+  if (atlasAux.repositories.some(saved => saved.remote.toLowerCase() === repo.remote.toLowerCase())) return 'Already cloned';
+  if (atlasAux.repositories.some(saved => saved.name.toLowerCase() === repo.name.toLowerCase())) return 'Storage name in use';
+  return '';
+}
+
+function axMatchingRepos() {
+  const q = axImport.query.trim().toLowerCase();
+  return axImport.repos.filter(repo => (repo.name + ' ' + repo.remote).toLowerCase().includes(q));
+}
+
+function axUpdateImportCount() {
+  const count = axImport.selected.size;
+  document.querySelector('#ax-count').textContent = count + ' selected';
+  document.querySelector('[data-action="ax-review-import"]').disabled = count === 0;
+  document.querySelector('[data-action="ax-select-matches"]').disabled =
+    !axMatchingRepos().some(r => !axLocalStatus(r) && !axImport.selected.has(r.name));
+}
+
+function axFilterImport() {
+  const list = axMatchingRepos();
+  document.querySelector('#ax-import-results').innerHTML = list.map(repo => {
+    const status = axLocalStatus(repo);
+    return `<label class="ax-choice"><input type="checkbox" value="${axEscape(repo.name)}" ${status ? 'disabled' : ''} ${axImport.selected.has(repo.name) ? 'checked' : ''}><span><strong>${axEscape(repo.name)}</strong><small>${axEscape(status || repo.remote)}</small></span></label>`;
+  }).join('') || '<p class="ax-empty subtle">No repositories match this search.</p>';
+  axUpdateImportCount();
+}
+
+function axImportPicker() {
+  if (!axImport) return;
+  openModal('Select repositories', `<div class="ax-form ax-import"><p class="subtle">${axEscape(axImport.connection.name)} · ${axEscape(axImport.connection.provider)}</p>
+    <label class="ax-field">Search repositories<input type="search" id="ax-filter" autocomplete="off" value="${axEscape(axImport.query)}"></label>
+    <div class="ax-actions">${axButton('ax-select-matches','Select all matches')}<output id="ax-count" aria-live="polite"></output></div>
+    <div class="ax-results" id="ax-import-results" role="group" aria-label="Discovered repositories"></div>
+    <div class="ax-actions">${axButton('ax-review-import','Review import',true)}${axButton('ax-import','Change connection')}${axButton('ax-cancel','Cancel')}</div></div>`);
+  const search = document.querySelector('#ax-filter');
+  search.addEventListener('input', () => {
+    axImport.query = search.value;
+    axFilterImport();
+  });
+  document.querySelector('#ax-import-results').addEventListener('change', event => {
+    const checkbox = event.target;
+    if (!checkbox.matches('input[type=checkbox]:enabled')) return;
+    if (checkbox.checked) axImport.selected.add(checkbox.value);
+    else axImport.selected.delete(checkbox.value);
+    axUpdateImportCount();
+  });
+  axFilterImport();
+  search.focus();
+}
+
+function axImportChosen() {
+  return axImport.repos.filter(repo => axImport.selected.has(repo.name) && !axLocalStatus(repo));
+}
+
+function axReviewImport() {
+  if (!axImport) return;
+  const chosen = axImportChosen();
+  if (!atlasAux.storage || !chosen.length) { axImportStart(); return; }
+  const root = atlasAux.storage.replace(/[\\/]+$/,'');
+  const separator = atlasAux.storage.startsWith('/') ? '/' : '\\';
+  const rows = chosen.map(repo => `<div class="ax-review-row"><strong>${axEscape(repo.name)}</strong><code class="mono">${axEscape(root + separator + repo.name + '.git')}</code></div>`).join('');
+  const count = chosen.length + (chosen.length === 1 ? ' repository' : ' repositories');
+  const label = 'Clone ' + count;
+  openModal('Review import', `<div class="ax-form ax-import"><p>${count} from ${axEscape(axImport.connection.name)}</p><div class="ax-results">${rows}</div>
+    <div class="ax-actions">${axButton('ax-confirm-import',label,true)}${axButton('ax-back-to-results','Back')}${axButton('ax-cancel','Cancel')}</div></div>`);
+  document.querySelector('[data-action="ax-confirm-import"]').focus();
+}
+
+function axFinishRepositoryAction(action, message) {
+  closeModal();
+  atlasAux.repositoryNotice = {action, message};
+  render();
+  document.querySelector(`[data-action="${action}"]`).focus();
+}
+
+function axConfirmImport() {
+  if (!axImport) return;
+  const chosen = axImportChosen();
+  if (!atlasAux.storage || !chosen.length) { axImportStart(); return; }
+  atlasAux.repositories.push(...chosen);
+  for (const repo of chosen) atlasAux.operations.unshift('Import ' + repo.name);
+  const count = chosen.length + (chosen.length === 1 ? ' repository' : ' repositories');
+  axImport = null;
+  axFinishRepositoryAction('ax-import', `Added ${count} to bare storage.`);
+}
+
+function auxiliaryAction(action, target) {
+  const read = selector => document.querySelector(selector)?.value.trim() || '';
+  if (action === 'ax-cancel') closeModal();
+  else if (action === 'ax-dismiss-notice') {
+    const originAction = atlasAux.repositoryNotice.action;
+    atlasAux.repositoryNotice = null;
+    document.querySelector(`[data-action="${originAction}"]`).focus();
+    target.closest('.ax-notice').hidden = true;
+  }
+  else if (action === 'ax-import') axImportStart();
+  else if (action === 'ax-discover') axDiscover();
+  else if (action === 'ax-back-to-results') axImportPicker();
+  else if (action === 'ax-select-matches') {
+    for (const repo of axMatchingRepos()) if (!axLocalStatus(repo)) axImport.selected.add(repo.name);
+    axFilterImport();
+  } else if (action === 'ax-review-import') axReviewImport();
+  else if (action === 'ax-confirm-import') axConfirmImport();
+  else if (action === 'ax-go-connections') {
+    closeModal();
+    navigate('Connections');
+  }
+  else if (action === 'ax-setting') {
+    atlasAux.setting = target.dataset.setting;
+    render();
+  } else if (action === 'ax-storage') {
+    openModal('Bare repository location', axForm(axField('ax-path', 'Absolute local folder', atlasAux.storage, 'D:\\Git\\Bare'), 'ax-save-storage', 'Save location'));
+  } else if (action === 'ax-save-storage') {
+    const path = read('#ax-path');
+    if (!/^(?:[A-Za-z]:[\\/]|\/(?!\/))/.test(path) || path.split(/[\\/]/).includes('..')) {
+      axFeedback('Enter an absolute local folder, such as D:\\Git\\Bare.');
+      return true;
+    }
+    atlasAux.storage = path;
+    closeModal();
+    render();
+  } else if (action === 'ax-clone') {
+    if (!atlasAux.storage) {
+      openModal('Choose storage first', `<p>Choose a local folder for bare repositories before cloning.</p>${axButton('ax-go-storage', 'Open storage settings', true)}`);
+    } else {
+      const fields = axField('ax-source', 'Repository URL', '', 'https://github.com/northstar/docs.git') +
+        `<p class="ax-note">Bare clone destination<br><code>${axEscape(atlasAux.storage)}</code></p>`;
+      openModal('Clone repository', axForm(fields, 'ax-submit-clone', 'Clone'));
+    }
+  } else if (action === 'ax-go-storage') {
+    closeModal();
+    atlasAux.setting = 'Storage';
+    navigate('Settings');
+  } else if (action === 'ax-submit-clone') {
+    let remote;
+    try {
+      remote = new URL(read('#ax-source'));
+      if (remote.protocol !== 'https:' || remote.username || remote.password || remote.search || remote.hash || remote.pathname.split('/').filter(Boolean).length < 2) throw new Error();
+    } catch {
+      axFeedback('Enter an HTTPS repository URL, such as https://github.com/northstar/docs.git.');
+      return true;
+    }
+    const path = remote.pathname.replace(/\/$/, '').replace(/\.git$/i, '');
+    const name = path.split('/').pop();
+    if (!name || atlasAux.repositories.some(repo => repo.name === name)) {
+      axFeedback('Choose a repository with a new storage name.');
+      return true;
+    }
+    atlasAux.repositories.push({name, remote: remote.host + path, branch: 'Preview'});
+    atlasAux.operations.unshift('Clone ' + name);
+    axFinishRepositoryAction('ax-clone', `Cloned ${name} into bare storage.`);
+  } else if (action === 'ax-add-connection') {
+    atlasAux.provider = 'GitHub';
+    axConnectionForm();
+  } else if (action === 'ax-provider') {
+    atlasAux.provider = target.dataset.provider;
+    axConnectionForm({name: read('#ax-name')});
+  } else if (action === 'ax-save-connection') {
+    const name = read('#ax-name');
+    const host = read('#ax-host');
+    if (!name || !host) {
+      axFeedback('Enter a connection name and provider details.');
+      return true;
+    }
+    if (atlasAux.connections.some(entry => entry.name.toLowerCase() === name.toLowerCase())) {
+      axFeedback('A saved connection already uses that name.');
+      return true;
+    }
+    atlasAux.connections.push({name, host, provider: atlasAux.provider});
+    closeModal();
+    render();
+  } else return false;
+  return true;
+}
+
+start();
+const samplePullRequest = /^#pr\/([\w-]+)\/(\d+)$/.exec(location.hash);
+if(samplePullRequest){
+  const w = byId(samplePullRequest[1]);
+  const index = w?.prs.findIndex(([number]) => number === '#' + samplePullRequest[2]);
+  if(index >= 0){openWorkspace(w.id,'Pull requests');showRecord('pr',index)}
+}
+</script></body></html>

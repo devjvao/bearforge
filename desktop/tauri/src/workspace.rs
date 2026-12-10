@@ -1,0 +1,321 @@
+use std::{
+    collections::BTreeMap,
+    fmt, fs, io,
+    path::{Path, PathBuf},
+};
+
+use serde::Serialize;
+
+use crate::{
+    state::{Registry, WorkspaceRecord},
+    storage,
+};
+
+pub struct WorkspaceStore {
+    data_dir: PathBuf,
+}
+
+#[derive(Debug)]
+pub enum FolderInspection {
+    Empty(FolderReview),
+    Managed(WorkspaceSummary),
+    UnmanagedNonempty,
+}
+
+#[derive(Debug)]
+pub struct FolderReview {
+    folder: PathBuf,
+    identity: storage::DirectoryIdentity,
+}
+
+impl FolderReview {
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceSummary {
+    pub id: String,
+    pub name: String,
+    pub folder: PathBuf,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceListEntry {
+    #[serde(flatten)]
+    pub workspace: WorkspaceSummary,
+    pub worktree_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryListEntry {
+    pub id: String,
+    pub workspace_count: usize,
+}
+
+pub struct WorkspaceMember {
+    pub repository: String,
+    pub branch: String,
+}
+
+#[derive(Debug)]
+pub struct WorkspaceError {
+    code: &'static str,
+    message: String,
+}
+
+impl WorkspaceError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn code(&self) -> &str {
+        self.code
+    }
+}
+
+impl fmt::Display for WorkspaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for WorkspaceError {}
+
+impl WorkspaceStore {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self { data_dir }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn list_repositories(&self) -> Result<Vec<RepositoryListEntry>, WorkspaceError> {
+        let registry = Registry::read(&self.data_dir)?;
+        let mut counts = BTreeMap::new();
+        for workspace in registry.workspaces.values() {
+            for id in workspace.members.keys() {
+                *counts.entry(id).or_default() += 1;
+            }
+        }
+        Ok(registry
+            .repository_ids()
+            .map(|id| RepositoryListEntry {
+                id: id.clone(),
+                workspace_count: counts.get(id).copied().unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceListEntry>, WorkspaceError> {
+        let registry = Registry::read(&self.data_dir)?;
+        let mut entries: Vec<_> = registry
+            .workspaces
+            .iter()
+            .map(|(id, record)| WorkspaceListEntry {
+                workspace: summary(id, record),
+                worktree_count: record.members.len(),
+            })
+            .collect();
+        entries.sort_unstable_by(|left, right| {
+            (&left.workspace.name, &left.workspace.id)
+                .cmp(&(&right.workspace.name, &right.workspace.id))
+        });
+        Ok(entries)
+    }
+
+    pub fn inspect_folder(&self, folder: &Path) -> Result<FolderInspection, WorkspaceError> {
+        let directory = storage::open_directory(folder).map_err(folder_error)?;
+        let registry = Registry::read(&self.data_dir)?;
+        crate::bare_storage::check_workspace_location(&registry, &directory)?;
+        for (id, known) in &registry.workspaces {
+            let same_path = storage::paths_equal(&known.folder, &directory.path);
+            let same_identity = known.identity == directory.identity;
+            if same_path && same_identity {
+                return Ok(FolderInspection::Managed(summary(id, known)));
+            }
+            if same_path || same_identity {
+                return Err(workspace_changed());
+            }
+        }
+        if !is_empty(&directory.path)? {
+            return Ok(FolderInspection::UnmanagedNonempty);
+        }
+        Ok(FolderInspection::Empty(FolderReview {
+            folder: directory.path,
+            identity: directory.identity,
+        }))
+    }
+
+    pub fn create_workspace(
+        &self,
+        reviewed: FolderReview,
+    ) -> Result<WorkspaceSummary, WorkspaceError> {
+        let directory = verify_empty(&reviewed)?;
+        let data_dir = physical_location(&self.data_dir).map_err(folder_error)?;
+        // Application state must stay outside the user's workspace.
+        if overlaps(&directory.path, &data_dir) {
+            return Err(WorkspaceError::new(
+                "reserved_folder",
+                "Choose a folder outside Bearforge's application storage.",
+            ));
+        }
+        let _lock = Registry::lock(&data_dir)?;
+        crate::bare_storage::check_pending_operations(&data_dir)?;
+        let mut registry = Registry::read(&data_dir)?;
+        crate::bare_storage::check_workspace_location(&registry, &directory)?;
+        for known in registry.workspaces.values() {
+            let same_path = storage::paths_equal(&known.folder, &directory.path);
+            let same_identity = known.identity == directory.identity;
+            if same_path && same_identity {
+                return Err(WorkspaceError::new(
+                    "already_registered",
+                    "This workspace already exists. Open it again.",
+                ));
+            }
+            if same_path || same_identity {
+                return Err(workspace_changed());
+            }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let record = WorkspaceRecord {
+            folder: directory.path.clone(),
+            identity: directory.identity.clone(),
+            members: BTreeMap::new(),
+        };
+        let result = summary(&id, &record);
+        registry.workspaces.insert(id, record);
+        registry.publish(&data_dir, || verify_empty(&reviewed).map(|_| ()))?;
+        Ok(result)
+    }
+
+    pub fn open_workspace(&self, id: &str) -> Result<WorkspaceSummary, WorkspaceError> {
+        let registry = Registry::read(&self.data_dir)?;
+        let record = verify_registered_workspace(&registry, id)?;
+        Ok(summary(id, record))
+    }
+
+    pub fn workspace_with_members(
+        &self,
+        id: &str,
+    ) -> Result<(WorkspaceSummary, Vec<WorkspaceMember>), WorkspaceError> {
+        let registry = Registry::read(&self.data_dir)?;
+        Self::members_in_registry(&registry, id)
+    }
+
+    pub(crate) fn members_in_registry(
+        registry: &Registry,
+        id: &str,
+    ) -> Result<(WorkspaceSummary, Vec<WorkspaceMember>), WorkspaceError> {
+        let record = verify_registered_workspace(registry, id)?;
+        let members = record
+            .members
+            .iter()
+            .map(|(repository, member)| WorkspaceMember {
+                repository: repository.clone(),
+                branch: member.branch.clone(),
+            })
+            .collect();
+        Ok((summary(id, record), members))
+    }
+}
+
+pub(crate) fn is_empty(folder: &Path) -> Result<bool, WorkspaceError> {
+    Ok(fs::read_dir(folder)
+        .map_err(folder_error)?
+        .next()
+        .transpose()
+        .map_err(folder_error)?
+        .is_none())
+}
+
+fn verify_empty(reviewed: &FolderReview) -> Result<storage::OpenDirectory, WorkspaceError> {
+    let directory = storage::open_directory(&reviewed.folder).map_err(folder_error)?;
+    if directory.identity != reviewed.identity
+        || !storage::paths_equal(&directory.path, &reviewed.folder)
+    {
+        return Err(workspace_changed());
+    }
+    if !is_empty(&directory.path)? {
+        return Err(WorkspaceError::new(
+            "not_empty",
+            "This folder is no longer empty. Choose an empty folder for your workspace.",
+        ));
+    }
+    Ok(directory)
+}
+
+fn verify_registered_workspace<'a>(
+    registry: &'a Registry,
+    id: &str,
+) -> Result<&'a WorkspaceRecord, WorkspaceError> {
+    let record = registry.workspaces.get(id).ok_or_else(|| {
+        WorkspaceError::new("not_registered", "This workspace is no longer registered.")
+    })?;
+    let directory = storage::open_directory(&record.folder).map_err(folder_error)?;
+    if directory.identity != record.identity
+        || !storage::paths_equal(&directory.path, &record.folder)
+    {
+        return Err(workspace_changed());
+    }
+    Ok(record)
+}
+
+fn summary(id: &str, record: &WorkspaceRecord) -> WorkspaceSummary {
+    let display_name = record
+        .folder
+        .file_name()
+        .unwrap_or_else(|| record.folder.as_os_str());
+    WorkspaceSummary {
+        id: id.to_owned(),
+        name: display_name.to_string_lossy().into_owned(),
+        folder: record.folder.clone(),
+    }
+}
+
+pub(crate) fn physical_location(path: &Path) -> io::Result<PathBuf> {
+    match storage::open_directory(path) {
+        Ok(directory) => Ok(directory.path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or(error)?;
+            let name = path.file_name().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid application data folder",
+                )
+            })?;
+            Ok(physical_location(parent)?.join(name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn overlaps(first: &Path, second: &Path) -> bool {
+    first
+        .ancestors()
+        .any(|ancestor| storage::paths_equal(ancestor, second))
+        || second
+            .ancestors()
+            .any(|ancestor| storage::paths_equal(ancestor, first))
+}
+
+fn workspace_changed() -> WorkspaceError {
+    WorkspaceError::new(
+        "workspace_changed",
+        "The folder no longer matches the reviewed or registered workspace. Choose the folder again.",
+    )
+}
+
+fn folder_error(error: io::Error) -> WorkspaceError {
+    WorkspaceError::new(
+        "invalid_folder",
+        format!("Could not inspect the folder ({error})."),
+    )
+}

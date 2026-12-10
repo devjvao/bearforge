@@ -1,0 +1,147 @@
+import { displayFolder } from './workspace-session.mjs';
+
+function recoveryRow(kind, record, workspaceName) {
+  const add = kind === 'add';
+  const row = document.createElement('article');
+  row.className = 'recovery-row';
+  row.setAttribute('role', 'listitem');
+  const title = document.createElement('strong');
+  title.textContent = record.repositoryId
+    ? (add ? 'Add worktree · ' : 'Clone · ') + record.repositoryId : 'Unrecognized operation';
+  const paths = document.createElement('dl');
+  const fields = add
+    ? [['Workspace', workspaceName(record.workspaceId)], ['Branch', record.branch], ['Checkout folder', displayFolder(record.destination ?? '')]]
+    : [['Source', record.sourceKind === 'remote' ? record.source : displayFolder(record.source ?? '')], ['Bare destination', displayFolder(record.destination ?? '')]];
+  for (const [label, value] of [...fields, ['Operation ID', record.id]]) {
+    if (!value) continue;
+    const pair = document.createElement('div');
+    const term = document.createElement('dt');
+    term.textContent = label;
+    const description = document.createElement('dd');
+    description.className = 'mono';
+    description.textContent = value;
+    pair.append(term, description);
+    paths.append(pair);
+  }
+  const detail = document.createElement('p');
+  detail.textContent = record.detail || '';
+  row.append(title, paths, detail);
+  if (kind === 'import') {
+    title.textContent = 'Import repositories';
+    detail.append(...(record.rows || []).map(item => {
+      const line = document.createElement('span');
+      line.className = 'import-progress';
+      line.textContent = item.repositoryId + ' · ' + item.status + (item.error ? ' · ' + item.error : '');
+      return line;
+    }));
+  }
+  if (record.canResume ?? (kind === 'import' && record.rows?.some(row => row.status !== 'completed'))) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'button';
+    button.dataset.resumeId = record.id;
+    button.dataset.workflow = kind;
+    button.textContent = kind === 'import' ? 'Resume import' : add ? 'Resume adding worktree' : 'Resume clone';
+    row.append(button);
+  }
+  return row;
+}
+
+export function bindRecoveryView(elements, clones, additions, imports, workspaceSession) {
+  const list = elements['operation-list'];
+  const sessions = { clone: clones, add: additions, import: imports };
+  const all = Object.values(sessions);
+  let displayedRecords = [], displayedWorkspaces;
+  const load = () => Promise.all(all.map(session => session.loadOperations()));
+  const active = () => all.find(session => session.state.requestId);
+  const mostRecent = () => active() || all.reduce((latest, session) =>
+    session.state.started > latest.state.started ? session : latest);
+  const busy = () => !!active() || all.some(({state}) =>
+    state.operationsLoading || state.operationsError || state.operations.length);
+
+  elements['stop-clone'].addEventListener('click', clones.pause);
+  elements['stop-import'].addEventListener('click', imports.pause);
+  elements['stop-add'].addEventListener('click', additions.pause);
+  elements['stop-recovery'].addEventListener('click', () => void active()?.pause());
+  const actions = { clone: 'clone-repository', import: 'import-repositories', add: 'add-worktree' };
+  for (const [kind, session] of Object.entries(sessions)) {
+    elements['dismiss-' + kind].addEventListener('click', () => {
+      session.dismissFeedback();
+      const recovery = elements['open-' + kind + '-recovery'];
+      const action = elements[actions[kind]];
+      const heading = elements[kind === 'add' ? 'workspace-title' : 'repositories-title'];
+      (recovery.hidden ? (action.disabled ? heading : action) : recovery).focus({preventScroll:true});
+    });
+  }
+  elements['dismiss-recovery'].addEventListener('click', () => {
+    mostRecent().dismissFeedback();
+    elements['settings-operations'].focus({preventScroll:true});
+  });
+  elements['refresh-operations'].addEventListener('click', load);
+  list.addEventListener('click', event => {
+    const button = event.target.closest('button[data-resume-id]');
+    if (button && !button.disabled && !active()) {
+      void sessions[button.dataset.workflow].resume(button.dataset.resumeId);
+      elements['recovery-feedback'].focus();
+    }
+  });
+
+  function render() {
+    const states = all.map(session => session.state);
+    const running = active()?.state;
+    const pending = states.some(state => state.operations.length);
+    const issue = states.find(state => state.operationsError)?.operationsError;
+    const loading = states.some(state => state.operationsLoading);
+    const showRecovery = !running && (pending || !!issue);
+    const pauseNote = running
+      ? 'Pausing keeps unfinished work in Operations and recovery.'
+      : pending ? 'Resolve the pending operation before making other changes.' : '';
+    for (const id of ['clone-pause-note', 'recovery-pause-note']) {
+      elements[id].textContent = pauseNote;
+      elements[id].hidden = !pauseNote;
+    }
+
+    const showImport = imports.state.operations.length > 0 ||
+      (!clones.state.operations.length && imports.state.started > clones.state.started);
+    for (const [kind, {state}] of Object.entries(sessions)) {
+      const sameWorkspace = kind !== 'add' || state.affectedWorkspaceId === workspaceSession.state.workspace?.id;
+      const feedback = issue || (sameWorkspace && (state.failed || state.requestId) ? state.feedback : '')
+        || (pending ? 'An unfinished operation needs attention.' : sameWorkspace ? state.feedback : '');
+      // Repositories shares one recovery link for clone and import.
+      const visible = kind === 'add' || kind === (showImport ? 'import' : 'clone');
+      elements[kind + '-result'].hidden = !visible || (!feedback && !showRecovery);
+      elements[kind + '-feedback'].textContent = feedback;
+      elements[kind + '-feedback'].toggleAttribute('data-error', (sameWorkspace && state.failed && !!state.feedback) || !!issue);
+      elements['dismiss-' + kind].hidden = !sameWorkspace || !!state.requestId || !state.feedback || feedback !== state.feedback;
+      elements['open-' + kind + '-recovery'].hidden = !showRecovery;
+      elements['stop-' + kind].hidden = !state.requestId || !sameWorkspace;
+      elements['stop-' + kind].disabled = state.pausing;
+    }
+
+    const recent = mostRecent().state;
+    elements['dismiss-recovery'].hidden = !recent.feedback || !!running;
+    elements['recovery-feedback'].textContent = recent.feedback;
+    elements['recovery-feedback'].hidden = !recent.feedback;
+    elements['recovery-feedback'].toggleAttribute('data-error', recent.failed);
+    elements['stop-recovery'].hidden = !running;
+    elements['stop-recovery'].disabled = !!running?.pausing;
+    elements['stop-recovery'].textContent = additions.state.requestId ? 'Pause worktree addition' : imports.state.requestId ? 'Pause import' : 'Pause clone';
+    const status = elements['operations-status'];
+    status.textContent = issue || (loading ? 'Checking for unfinished operations…'
+      : pending ? '' : 'No unfinished operations.');
+    status.hidden = !status.textContent;
+    status.toggleAttribute('data-error', !!issue);
+    list.setAttribute('aria-busy', String(loading));
+    elements['refresh-operations'].disabled = loading;
+    const workspaces = workspaceSession.state.workspaces;
+    if (states.some((state, index) => displayedRecords[index] !== state.operations) || displayedWorkspaces !== workspaces) {
+      const workspaceName = id => workspaces.find(w => w.id === id)?.name || id;
+      list.replaceChildren(...Object.entries(sessions).flatMap(([kind, session]) =>
+        session.state.operations.map(record => recoveryRow(kind, record, workspaceName))));
+      displayedRecords = states.map(state => state.operations);
+      displayedWorkspaces = workspaces;
+    }
+    for (const button of list.querySelectorAll('button')) button.disabled = !!running || loading || !!issue;
+  }
+  return { load, busy, render };
+}

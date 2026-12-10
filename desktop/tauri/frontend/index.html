@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Bearforge</title>
+    <link rel="stylesheet" href="./styles.css">
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <div hidden>
+      <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <symbol id="icon-layers" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/></symbol>
+        <symbol id="icon-box" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5v9l-9 5-9-5V8zM3 8l9 5 9-5M12 13v9"/></symbol>
+        <symbol id="icon-connect" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m10 14 4-4m-6 2-2 2a3.5 3.5 0 0 0 5 5l3-3m2-4 2-2a3.5 3.5 0 0 0-5-5l-3 3"/></symbol>
+        <symbol id="icon-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></symbol>
+        <symbol id="icon-settings" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 1-2h4l1 2 2 1 2-.1 2 3-1.2 2v2l1.2 2-2 3-2-.1-2 1-1 2h-4l-1-2-2-1-2 .1-2-3 1.2-2v-2L3 9l2-3 2 .1z"/><circle cx="12" cy="12" r="3"/></symbol>
+        <symbol id="icon-list" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"/></symbol>
+        <symbol id="icon-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+        <symbol id="icon-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></symbol>
+        <symbol id="icon-branch" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10m0-2c0-5 12 0 12-6"/></symbol>
+        <symbol id="icon-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+        <symbol id="icon-out" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M7 6h11v11"/></symbol>
+        <symbol id="icon-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></symbol>
+        <symbol id="icon-back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m15 6-6 6 6 6"/></symbol>
+        <symbol id="icon-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></symbol>
+        <symbol id="icon-activity" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M2 13h5l3-8 4 14 3-7h5"/></symbol>
+      </svg>
+    </div>
+    <div class="atlas">
+      <aside class="rail">
+        <button type="button" id="brand" class="brand" aria-label="Bearforge workspaces">
+          <img src="./assets/bearforge-curled-logo-dark.svg" width="818" height="188" alt="">
+        </button>
+        <nav class="nav" aria-label="Bearforge">
+          <button type="button" class="nav-action" id="show-workspaces" data-view="workspaces" aria-label="Workspaces" title="Workspaces" aria-current="page">
+            <svg class="i" width="18" height="18" aria-hidden="true"><use href="#icon-layers"></use></svg><span class="nav-label">Workspaces</span>
+          </button>
+          <button type="button" class="nav-action" id="show-repositories" data-view="repositories" aria-label="Repositories" title="Repositories">
+            <svg class="i" width="18" height="18" aria-hidden="true"><use href="#icon-box"></use></svg><span class="nav-label">Repositories</span>
+          </button>
+          <button type="button" class="nav-action" id="show-connections" data-view="connections" aria-label="Connections" title="Connections">
+            <svg class="i" width="18" height="18" aria-hidden="true"><use href="#icon-connect"></use></svg><span class="nav-label">Connections</span>
+          </button>
+        </nav>
+      </aside>
+      <div class="workspace-shell">
+        <header class="topbar">
+          <label class="searchbox" for="workspace-search">
+            <svg class="i" width="17" height="17" aria-hidden="true"><use href="#icon-search"></use></svg>
+            <input type="search" id="workspace-search" placeholder="Search workspaces" aria-label="Search workspaces">
+            <kbd aria-hidden="true">Ctrl K</kbd>
+          </label>
+          <wa-button id="show-settings" class="icon-button iconbtn" appearance="outlined" title="Settings" aria-label="Settings">
+            <svg class="i" width="18" height="18" aria-hidden="true"><use href="#icon-settings"></use></svg><span class="sr-only">Settings</span>
+          </wa-button>
+        </header>
+        <main id="page-content" class="content" tabindex="0">
+          <div class="notification-line notice">
+            <p id="notice" role="alert" hidden></p>
+            <button type="button" class="notice-dismiss" id="dismiss-notice" aria-label="Dismiss workspace notification" title="Dismiss workspace notification" hidden>×</button>
+          </div>
+          <section id="workspaces-view" aria-labelledby="workspaces-title">
+            <header class="pagehead">
+              <div><h1 id="workspaces-title" tabindex="-1">Workspaces</h1><p id="workspace-summary" class="subtle"></p></div>
+              <wa-button id="choose-folder" class="btn primary" appearance="filled"><svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-plus"></use></svg> Add workspace</wa-button>
+            </header>
+            <div class="feature-grid" id="workspace-feature" hidden>
+              <section class="hero" id="last-opened" aria-labelledby="last-opened-name" hidden>
+                <span class="hero-tag"><svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-clock"></use></svg> Last opened</span>
+                <div><h2 id="last-opened-name"></h2><p id="last-opened-path" class="hero-path mono"></p></div>
+                <div class="hero-bottom">
+                  <span class="facts"><svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-branch"></use></svg> <span id="last-opened-count"></span></span>
+                  <wa-button id="open-last-workspace" appearance="filled">Open workspace <svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-arrow"></use></svg></wa-button>
+                </div>
+              </section>
+              <aside class="attention" id="workspace-attention" aria-labelledby="attention-title" hidden>
+                <h2 id="attention-title"><svg class="i" width="18" height="18" aria-hidden="true"><use href="#icon-activity"></use></svg> Needs attention</h2>
+                <div id="workspace-attention-list" class="attention-list"></div>
+              </aside>
+            </div>
+            <section class="shelf" aria-labelledby="workspace-library-title">
+              <header class="shelf-head">
+                <div class="shelf-title"><h2 id="workspace-library-title">Workspace library</h2><span class="total" id="workspace-library-count" aria-hidden="true"></span></div>
+                <div class="switcher" role="group" aria-label="Workspace layout">
+                  <button type="button" id="layout-grid" aria-label="Grid view" title="Grid view" aria-pressed="true"><svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-layers"></use></svg></button>
+                  <button type="button" id="layout-list" aria-label="List view" title="List view" aria-pressed="false"><svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-list"></use></svg></button>
+                </div>
+              </header>
+              <div id="workspace-list" class="cardgrid" role="region" aria-labelledby="workspace-library-title" hidden></div>
+              <p id="workspace-list-state" class="empty-state" role="status" hidden></p>
+              <div id="workspace-list-error" class="panel-content" hidden>
+                <p id="workspace-list-error-message" class="notice" role="alert"></p>
+                <wa-button id="retry-workspaces" appearance="outlined">Retry</wa-button>
+              </div>
+            </section>
+          </section>
+          <section id="detail-view" aria-labelledby="workspace-title" hidden>
+            <button id="workspace-back" class="back" type="button"><svg class="i" width="14" height="14" aria-hidden="true"><use href="#icon-back"></use></svg> Workspaces</button>
+            <header class="hero detail-hero">
+              <span class="hero-tag"><svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-folder"></use></svg> Workspace</span>
+              <div class="workspace-identity"><h1 id="workspace-title" tabindex="-1"></h1><p id="workspace-path" class="hero-path mono"></p></div>
+              <div class="hero-bottom">
+                <span id="workspace-detail-count" class="facts"></span>
+                <wa-button id="refresh" appearance="outlined">Refresh status</wa-button>
+              </div>
+            </header>
+            <div class="filters workspace-tabs" role="group" aria-label="Workspace sections">
+              <button id="worktrees-tab" type="button" aria-controls="worktrees-panel" aria-pressed="true">Worktrees</button>
+              <button id="pr-tab" type="button" aria-controls="pr-panel" aria-pressed="false">Pull requests</button>
+            </div>
+            <div id="worktrees-panel">
+            <p id="status-warning" class="notice" role="alert" hidden></p>
+            <ul id="warnings" class="warnings" aria-label="Workspace warnings" hidden></ul>
+
+            <div id="add-result" class="operation-result" hidden>
+              <div class="notification-line">
+                <p id="add-feedback" role="status" tabindex="-1"></p>
+                <button type="button" class="notice-dismiss" id="dismiss-add" aria-label="Dismiss worktree notification" title="Dismiss worktree notification" hidden>×</button>
+              </div>
+              <div class="page-actions">
+                <button id="stop-add" class="button" type="button" hidden>Pause</button>
+                <button id="open-add-recovery" class="button" type="button" hidden>Open operations and recovery</button>
+              </div>
+            </div>
+            <div class="worktree-grid">
+              <section class="panel" aria-labelledby="worktrees-title">
+                <header class="panel-heading">
+                  <div class="panel-title"><h2 id="worktrees-title">Worktrees</h2><span id="worktree-count" aria-hidden="true"></span></div>
+                  <div class="page-actions">
+                    <div id="filters" class="filters" aria-label="Filter worktrees" hidden>
+                      <button id="show-all" type="button" aria-pressed="true">All</button>
+                      <button id="show-attention" type="button" aria-pressed="false">Needs attention</button>
+                    </div>
+                    <wa-button id="add-worktree" appearance="filled" class="btn primary">Add worktree</wa-button>
+                  </div>
+                </header>
+                <div id="worktree-list" class="table-wrap" role="region" aria-labelledby="worktrees-title" hidden>
+                  <table role="table" aria-labelledby="worktrees-title">
+                    <thead role="rowgroup"><tr role="row">
+                      <th role="columnheader" scope="col">Repository</th>
+                      <th role="columnheader" scope="col">Branch</th>
+                      <th role="columnheader" scope="col">Status</th>
+                    </tr></thead>
+                    <tbody id="repository-rows" role="rowgroup"></tbody>
+                  </table>
+                </div>
+                <p id="empty-title" class="panel-content" role="status" hidden></p>
+              </section>
+
+              <aside id="repository-details" class="panel details" aria-label="Worktree details" hidden>
+                <h2 id="detail-title"></h2>
+                <wa-badge id="detail-status"></wa-badge>
+                <dl>
+                  <div><dt>Branch</dt><dd id="detail-branch"></dd></div>
+                  <div><dt>Commit</dt><dd id="detail-head"></dd></div>
+                  <div><dt>Checkout folder</dt><dd id="detail-folder"></dd></div>
+                </dl>
+                <p id="detail-description" hidden></p>
+              </aside>
+            </div>
+            </div>
+            <section id="pr-panel" class="panel" aria-labelledby="pr-title" hidden>
+              <header class="panel-heading"><h2 id="pr-title">Pull requests</h2></header>
+              <div class="panel-content pr-content">
+                <div class="pr-actions">
+                  <label class="operation-fields" for="pr-connection">Connection<select id="pr-connection"></select></label>
+                  <button type="button" id="pr-inspect" class="button button-primary">Inspect pull requests</button>
+                  <button type="button" id="pr-open-connections" class="button" hidden>Open connections</button>
+                </div>
+                <p id="pr-status" role="status" class="subtle"></p>
+                <p id="pr-error" role="alert" class="notice" hidden></p>
+                <div id="pr-rows" role="region" aria-labelledby="pr-title"></div>
+              </div>
+            </section>
+          </section>
+          <section id="repositories-view" aria-labelledby="repositories-title" hidden>
+            <header class="pagehead">
+              <h1 id="repositories-title" tabindex="-1">Repositories</h1>
+              <div class="page-actions">
+                <wa-button id="import-repositories" disabled appearance="outlined" aria-describedby="repository-availability">Import</wa-button>
+                <wa-button id="clone-repository" disabled appearance="filled" class="btn primary" aria-describedby="repository-availability">Clone repository</wa-button>
+              </div>
+            </header>
+            <p class="page-note" id="repository-availability">Checking the storage location…</p>
+            <div id="clone-result" class="operation-result" hidden>
+              <div class="notification-line">
+                <p id="clone-feedback" role="status" tabindex="-1"></p>
+                <button type="button" class="notice-dismiss" id="dismiss-clone" aria-label="Dismiss clone notification" title="Dismiss clone notification" hidden>×</button>
+              </div>
+              <p id="clone-pause-note" class="subtle" hidden></p>
+              <div class="page-actions">
+                <button id="stop-clone" class="button" type="button" hidden>Pause clone</button>
+                <button id="open-clone-recovery" class="button" type="button" hidden>Open operations and recovery</button>
+              </div>
+            </div>
+            <div id="import-result" class="operation-result" hidden>
+              <div class="notification-line">
+                <p id="import-feedback" role="status" tabindex="-1"></p>
+                <button type="button" class="notice-dismiss" id="dismiss-import" aria-label="Dismiss import notification" title="Dismiss import notification" hidden>×</button>
+              </div>
+              <div id="import-outcomes" class="import-list"></div>
+              <div class="page-actions">
+                <button id="stop-import" class="button" type="button" hidden>Pause import</button>
+                <button id="open-import-recovery" class="button" type="button" hidden>Open operations and recovery</button>
+              </div>
+            </div>
+            <section class="panel" aria-labelledby="repository-library-heading">
+              <header class="panel-heading"><h2 id="repository-library-heading">Bare repositories</h2><span class="total" id="repository-count" hidden></span></header>
+              <div id="catalog-rows" tabindex="0" role="list" aria-labelledby="repository-library-heading"></div>
+              <p id="catalog-state" class="panel-content" role="status"></p>
+              <div id="catalog-error" class="panel-content" hidden>
+                <p id="catalog-error-message" role="alert" class="notice"></p>
+                <wa-button id="retry-repositories" appearance="outlined">Retry</wa-button>
+              </div>
+            </section>
+          </section>
+          <section id="connections-view" aria-labelledby="connections-title" hidden>
+            <header class="pagehead">
+              <h1 id="connections-title" tabindex="-1">Connections</h1>
+              <wa-button id="add-connection" appearance="filled" class="btn primary">Add connection</wa-button>
+            </header>
+            <section class="panel" aria-labelledby="saved-connections-title">
+              <header class="panel-heading"><h2 id="saved-connections-title">Saved connections</h2></header>
+              <p id="connection-availability" class="panel-content" role="status">Reading saved connections…</p>
+              <button id="retry-connections" class="button" type="button" hidden>Retry</button>
+              <div id="connection-rows" role="list" aria-label="Connections"></div>
+              <div class="notification-line panel-content">
+                <p id="connection-result" role="status" hidden></p>
+                <button type="button" class="notice-dismiss" id="dismiss-connection" aria-label="Dismiss connection notification" title="Dismiss connection notification" hidden>×</button>
+              </div>
+            </section>
+          </section>
+          <section id="settings-view" aria-labelledby="settings-title" hidden>
+            <header class="pagehead"><h1 id="settings-title" tabindex="-1">Settings</h1></header>
+            <div class="filters settings-sections" role="group" aria-label="Settings sections">
+              <button id="settings-storage" type="button" aria-pressed="true" aria-controls="storage-panel">Storage</button>
+              <button id="settings-operations" type="button" aria-pressed="false" aria-controls="operations-panel">Operations and recovery</button>
+            </div>
+            <section id="storage-panel" class="panel" aria-labelledby="storage-title">
+              <header class="panel-heading"><h2 id="storage-title">Bare repository location</h2></header>
+              <div class="panel-content storage-content">
+                <div class="storage-details">
+                  <div role="status">
+                    <p id="storage-description"></p>
+                    <p id="storage-folder" class="path mono" hidden></p>
+                    <p id="storage-detail" hidden></p>
+                  </div>
+                  <p id="storage-error" class="notice" role="alert" hidden></p>
+                </div>
+                <div class="page-actions">
+                  <wa-button id="choose-storage" class="btn primary" appearance="filled" disabled>Choose location</wa-button>
+                  <wa-button id="recheck-storage" appearance="outlined" hidden>Check again</wa-button>
+                </div>
+              </div>
+            </section>
+            <section id="operations-panel" class="panel" aria-labelledby="operations-title" hidden>
+              <header class="panel-heading"><h2 id="operations-title">Pending operations</h2><button class="button" id="refresh-operations" type="button">Refresh</button></header>
+              <div class="panel-content recovery-content">
+                <p id="operations-status" role="status"></p>
+                <div class="notification-line">
+                  <p id="recovery-feedback" role="status" tabindex="-1" hidden></p>
+                  <button type="button" class="notice-dismiss" id="dismiss-recovery" aria-label="Dismiss operation notification" title="Dismiss operation notification" hidden>×</button>
+                </div>
+                <p id="recovery-pause-note" class="subtle" hidden></p>
+                <button class="button" id="stop-recovery" type="button" hidden>Pause clone</button>
+                <div id="operation-list" role="list" aria-labelledby="operations-title"></div>
+              </div>
+            </section>
+          </section>
+        </main>
+      </div>
+      <dialog id="add-dialog" aria-labelledby="add-title">
+        <h2 id="add-title">Add worktree</h2>
+        <form id="add-form">
+          <div id="add-inputs" class="operation-fields">
+            <label for="add-repository">Managed repository</label>
+            <select id="add-repository" required></select>
+            <label for="add-branch">Branch</label>
+            <input id="add-branch" type="text" placeholder="feature/my-change" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="add-branch-hint" required>
+            <p id="add-branch-hint" class="subtle">Enter a branch name. If it’s missing locally and on origin, Bearforge creates it from the bare repository’s current commit (HEAD).</p>
+          </div>
+          <p id="add-catalog-status" role="status" class="subtle" hidden></p>
+          <dl id="add-summary" class="operation-summary" hidden>
+            <div><dt>Workspace</dt><dd id="add-review-workspace" class="mono"></dd></div>
+            <div><dt>Repository</dt><dd id="add-review-repository"></dd></div>
+            <div><dt>Branch</dt><dd id="add-review-branch" class="mono"></dd></div>
+            <div><dt>Branch source</dt><dd id="add-review-source"></dd></div>
+            <div><dt>Reviewed commit</dt><dd id="add-review-commit" class="mono"></dd></div>
+            <div><dt>Checkout folder</dt><dd id="add-review-destination" class="mono"></dd></div>
+          </dl>
+          <p id="add-form-error" class="notice" role="alert" hidden></p>
+          <div class="dialog-actions">
+            <button id="cancel-add" class="button" type="button">Cancel</button>
+            <button id="retry-add-catalog" class="button" type="button" hidden>Retry</button>
+            <button id="add-open-repositories" class="button" type="button" hidden>Open repositories</button>
+            <button id="review-add" class="button button-primary" type="submit" hidden>Review worktree</button>
+            <button id="confirm-add" class="button button-primary" type="button" hidden>Add worktree</button>
+          </div>
+        </form>
+      </dialog>
+      <dialog id="import-dialog" aria-labelledby="import-title">
+        <h2 id="import-title">Import repositories</h2>
+        <p id="import-status" role="status" hidden></p>
+        <div id="import-picker" class="operation-fields">
+          <label for="import-connection">Connection</label>
+          <select id="import-connection"></select>
+          <button type="button" class="button" id="discover-repositories">Discover repositories</button>
+        </div>
+        <div id="import-selection" class="operation-fields" hidden>
+          <label for="import-query">Find repositories</label>
+          <input id="import-query" type="search" placeholder="Search by name or owner">
+          <div class="import-toolbar"><span id="import-count" role="status"></span><button id="select-import-matches" class="button" type="button">Select all matches</button></div>
+          <div id="import-rows" class="import-list"></div>
+          <p id="import-empty" role="status" hidden></p>
+        </div>
+        <div id="import-review" hidden>
+          <p id="import-review-caption"></p>
+          <div id="import-destinations" class="import-list"></div>
+        </div>
+        <p id="import-error" class="notice" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button id="cancel-import" type="button" class="button">Cancel</button>
+          <button id="import-open-connections" type="button" class="button button-primary" hidden>Open connections</button>
+          <button id="back-import" type="button" class="button" hidden>Back</button>
+          <button id="review-import" type="button" class="button button-primary" hidden>Review selection</button>
+          <button id="confirm-import" type="button" class="button button-primary" hidden>Clone repositories</button>
+        </div>
+      </dialog>
+      <dialog id="connection-dialog" aria-labelledby="connection-title">
+        <h2 id="connection-title">Add connection</h2>
+        <form id="connection-form" autocomplete="off">
+          <fieldset id="connection-inputs" class="operation-fields provider-fields">
+            <label for="connection-name">Connection name</label>
+            <input id="connection-name" placeholder="Engineering" maxlength="80" required autofocus>
+            <label for="connection-provider">Provider</label>
+            <select id="connection-provider"><option value="github">GitHub</option><option value="bitbucket-cloud">Bitbucket Cloud</option><option value="bitbucket-server">Bitbucket Server / Data Center</option></select>
+            <label id="connection-installation-field">Installation URL<input id="connection-installation" type="url" value="https://github.com" spellcheck="false" required></label>
+            <label id="connection-workspace-field" hidden>Workspace slug<input id="connection-workspace" spellcheck="false" required disabled></label>
+            <label id="connection-username-field" hidden><span id="connection-username-caption">Git username</span><input id="connection-username" required disabled></label>
+            <label for="connection-token" id="connection-token-caption">Personal access token</label>
+            <input id="connection-token" type="password" autocomplete="new-password" spellcheck="false" required>
+            <p class="subtle">The token is saved in your system credential store. Grant Git access separately for each repository.</p>
+          </fieldset>
+          <p id="connection-error" class="notice" role="alert" hidden></p>
+          <div class="dialog-actions"><button type="button" id="cancel-connection" class="button">Cancel</button><button type="submit" id="connection-submit" class="button button-primary">Verify and save</button></div>
+        </form>
+      </dialog>
+      <dialog id="git-access-dialog" aria-labelledby="git-access-title">
+        <h2 id="git-access-title">Repository Git access</h2>
+        <p id="git-access-name" class="subtle"></p>
+        <p id="git-access-empty" class="subtle">No repositories authorized.</p>
+        <ul id="git-access-list" class="grant-list"></ul>
+        <form id="git-access-form" class="operation-fields">
+          <label for="git-access-url">HTTPS clone URL</label>
+          <input id="git-access-url" type="url" placeholder="https://host/owner/repo.git" spellcheck="false" autocomplete="off" required>
+          <p id="git-access-error" class="notice" role="alert" hidden></p>
+          <div class="notification-line">
+            <p id="git-access-result" role="status" hidden></p>
+            <button type="button" class="notice-dismiss" id="dismiss-git-access" aria-label="Dismiss Git access notification" title="Dismiss Git access notification" hidden>×</button>
+          </div>
+          <div class="dialog-actions"><button type="button" class="button" id="close-git-access">Close</button><button type="submit" class="button button-primary" id="git-access-submit">Verify and grant</button></div>
+        </form>
+      </dialog>
+      <dialog id="remove-connection-dialog" aria-labelledby="remove-connection-title">
+        <h2 id="remove-connection-title">Remove connection?</h2>
+        <p>Remove <strong id="remove-connection-name"></strong> and its saved Git grants.</p>
+        <p id="remove-connection-error" class="notice" role="alert" hidden></p>
+        <div class="dialog-actions"><button type="button" id="cancel-remove-connection" class="button">Cancel</button><button type="button" id="confirm-remove-connection" class="button button-primary">Remove connection</button></div>
+      </dialog>
+      <dialog id="clone-dialog" aria-labelledby="clone-title">
+        <h2 id="clone-title">Clone repository</h2>
+        <form id="clone-form">
+          <div id="clone-inputs" class="operation-fields">
+            <div class="filters" role="group" aria-label="Clone source">
+              <button id="clone-kind-remote" type="button" aria-pressed="true">Remote URL</button>
+              <button id="clone-kind-local" type="button" aria-pressed="false">Local folder</button>
+            </div>
+            <label id="clone-source-label" for="clone-source">Repository URL</label>
+            <div class="clone-source-picker">
+              <input id="clone-source" type="text" placeholder="https://github.com/owner/repo.git" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="clone-source-hint" required autofocus>
+              <button id="browse-clone-source" class="button" type="button" hidden>Browse…</button>
+            </div>
+            <p id="clone-source-hint" class="subtle">Use an HTTPS or SSH clone URL.</p>
+            <label for="clone-id">Repository ID</label>
+            <input id="clone-id" type="text" placeholder="api-gateway" aria-describedby="clone-id-hint" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="64" required>
+            <p id="clone-id-hint" class="subtle">Used for the bare folder name. Use lowercase letters, digits, dots, dashes, or underscores.</p>
+          </div>
+          <dl id="clone-destination-preview" class="operation-summary" hidden>
+            <div><dt>Bare destination</dt><dd id="clone-planned-destination" class="mono"></dd></div>
+          </dl>
+          <div id="clone-account-fields" class="operation-fields" hidden>
+            <p id="clone-account-message" class="subtle" role="status"></p>
+            <label for="clone-connection" id="clone-connection-label">Connection</label>
+            <select id="clone-connection" hidden aria-describedby="clone-account-message"></select>
+            <div class="filters">
+              <button type="button" id="clone-add-connection" class="button">Add connection</button>
+              <button type="button" id="clone-edit-source" class="button">Edit repository URL</button>
+            </div>
+          </div>
+          <p id="clone-progress" class="subtle" role="status" hidden></p>
+          <dl id="clone-summary" class="operation-summary" hidden>
+            <div><dt>Repository ID</dt><dd id="clone-review-id"></dd></div>
+            <div><dt>Source</dt><dd id="clone-review-source" class="mono"></dd></div>
+            <div><dt>Bare destination</dt><dd id="clone-review-destination" class="mono"></dd></div>
+          </dl>
+          <p id="clone-form-error" class="notice" role="alert" hidden></p>
+          <div class="dialog-actions">
+            <button id="cancel-clone" class="button" type="button">Cancel</button>
+            <button id="review-clone" class="button button-primary" type="submit">Review clone</button>
+            <button id="confirm-clone" class="button button-primary" type="button" hidden>Clone repository</button>
+          </div>
+        </form>
+      </dialog>
+      <dialog id="storage-confirmation" aria-labelledby="storage-review-title" aria-describedby="storage-review-path">
+        <h2 id="storage-review-title">Use this folder for bare repositories?</h2>
+        <p id="storage-review-path" class="path mono"></p>
+        <div class="dialog-actions">
+          <button type="button" id="cancel-storage" class="button" autofocus>Cancel</button>
+          <button type="button" id="confirm-storage" class="button button-primary">Save location</button>
+        </div>
+      </dialog>
+      <dialog id="workspace-confirmation" aria-labelledby="create-title" aria-describedby="create-path">
+        <h2 id="create-title">Create an empty workspace?</h2>
+        <p id="create-path" class="path"></p>
+        <div class="dialog-actions">
+          <button type="button" id="cancel-create" class="button" autofocus>Cancel</button>
+          <button type="button" id="create-workspace" class="button button-primary">Create workspace</button>
+        </div>
+      </dialog>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,111 @@
+# Bearforge desktop
+
+The Tauri desktop app opens on **Workspaces**. Search by name or path, switch between cards and a list, or reopen the last workspace you used. Select **Add workspace** to choose an empty folder and confirm **Create workspace**. The folder picker can also reopen a registered workspace. Other nonempty folders show a warning, including folders with ordinary Git clones or Go Bearforge data.
+
+An empty workspace is registered in Windows app-local data, under `com.bearforge.desktop`. Its folder stays empty until worktrees are added. **Repositories** reads the Rust catalog and displays each bare repository’s workspace count. Clone a repository from its HTTPS or SSH URL, or choose a local Git folder as the source. Use **Import** to discover and clone several repositories through a saved connection. Inside a workspace, **Pull requests** inspects its checked-out branches on demand. Use the header Settings gear to configure bare storage or resume an interrupted operation.
+
+## Set up bare repository storage
+
+Open the Settings gear, select **Storage**, and choose a dedicated, empty folder on a local drive. Confirm its absolute path. Bearforge records the folder in app-local data and checks its identity when reading worktree status. You can create or reopen an empty workspace before choosing storage.
+
+If the folder moves or is replaced, Settings shows the saved path and the affected worktrees remain visible as unavailable. Restore the original folder at that path and recheck storage. The app allows switching to another empty folder while the store has no managed repositories or pending operations.
+
+## Connect a provider account
+
+Open **Connections → Add connection** and give the connection a name that distinguishes the account and installation. Select a provider and enter credentials with read access to the account and repositories you intend to use.
+
+| Provider | Fields |
+| --- | --- |
+| GitHub | Installation URL and personal access token. Use `https://github.com` for GitHub.com or the web installation URL for GitHub Enterprise Server. |
+| Bitbucket Cloud | Workspace slug, Atlassian account email and Atlassian API token. Discovery uses the specified workspace. |
+| Bitbucket Server / Data Center | HTTPS installation URL, including any context path, Git username and personal access token. |
+
+Choose **Verify and save**. Bearforge checks the provider identity before saving the connection. **Verify API** repeats the check. On Windows the token lives in Windows Credential Manager and the connection metadata lives in the desktop app’s local data. Windows is the platform with native credential storage implemented for the Rust app.
+
+For GitHub, **Verify API** recognizes the same account after a username change and updates its displayed login. Older connections stored only the login. Verify an older connection while its original login still matches to record the account ID. If the login has already changed, use **Add connection** to verify the renamed account.
+
+Provider API access supports discovery and pull-request inspection. Clone can use the same account when an HTTPS repository requires authentication. The connection’s **Git access** lists the authorized repository URLs. Choose **Revoke** to withdraw access to one repository or **Verify and grant** to authorize a URL manually. **Remove** removes the connection from the desktop app.
+
+## Clone a repository
+
+Open **Repositories → Clone repository**. **Remote URL** accepts an HTTPS URL such as `https://github.com/owner/api.git`, an SSH address such as `git@github.com:owner/api.git`, or an SSH URL such as `ssh://git@host.example:2222/team/api.git`. Check the suggested repository ID and the absolute destination, such as `D:\Bearforge\repositories\api.git`. For HTTPS, select **Clone**. Bearforge contacts the host and registers the verified bare clone with the pasted URL as its `origin`.
+
+Bearforge checks HTTPS read access anonymously first. Public repositories clone without a token. If the host asks for authentication or hides the repository, Bearforge uses a matching saved connection and verifies access to that exact URL. If several accounts match, choose one in the clone dialog. If none match, choose **Add connection** there. Once Bearforge verifies the account’s read access, it saves the authorization for later Git reads, even if the subsequent transfer fails. A previously revoked repository requires an explicit account choice before Bearforge authorizes it again. If the account cannot read the repository, check both the URL and the account’s read access. Network, TLS, and rate-limit errors appear directly.
+
+SSH uses an existing key or agent and a host key already trusted by OpenSSH. Review and confirm the SSH source and destination before transfer.
+
+Choose **Local folder** for an offline repository or one with unpublished commits. Select the root of a working tree or a bare repository. The new bare clone has the selected folder as its `origin` and contains committed Git history. Working files and uncommitted edits stay in the original checkout. For future operations against the upstream server, choose its URL.
+
+If Git refuses a remote URL or denies access and leaves an empty stage, open **Clone repository** again to correct the URL or use SSH.
+
+To stop an active clone, choose **Pause clone**. After a pause or interruption, open **Settings → Operations and recovery**. **Resume clone** checks the recorded operation and completes any remaining work. If publication already succeeded, Bearforge verifies the clone before finishing registration. An occupied destination is preserved. Bearforge checks the 2 MiB catalog limit before starting a clone. If an older version paused at that limit, choose **Resume clone**. Bearforge reports the path of any repository or staging data it preserves and releases the operation so you can continue using the app.
+
+Windows is the verified desktop platform for this workflow. On Linux or macOS, an abrupt app exit during the Git transfer can leave a hidden staging folder in bare storage. Recovery uses a fresh folder if the previous Git process may still be writing.
+
+## Import several repositories
+
+1. In **Repositories**, select **Import**. Set up storage in **Settings → Storage** and add a provider connection in **Connections** if prompted.
+2. Choose the account and select **Discover repositories**. Search by owner or repository name. Check individual repositories or choose **Select all matches** to add every eligible result for that search. The count includes selections hidden by the filter. Already-managed repositories and conflicting storage names show why they cannot be selected.
+3. Select **Review selection** to see each repository and its absolute bare destination. **Back** keeps the search and selections. If the selection exceeds the import size limit, uncheck some repositories and review again. Your search and selections stay available. Closing Import or switching connections stops further discovery pages. Choosing another connection starts a new selection.
+4. Confirm with **Clone … repositories** to save Git access for each reviewed repository as its import begins. These grants remain on the connection after the import, including when a later Git transfer fails. You can retry a failed transfer from **Clone repository** using the grant for its exact HTTPS URL. To remove a grant, use **Connections → Git access → Revoke**. Bearforge reports the outcome for each clone. Completed repositories appear in the library, including when another clone in the batch fails.
+
+Use **Pause import** to stop between steps. Open **Settings → Operations and recovery → Resume import** to continue interrupted work. To check out one of the imported repositories, add it to a workspace.
+
+## Add a repository to a workspace
+
+Open a workspace, select **Worktrees → Add worktree**, choose a repository from bare storage, and enter the exact branch name, such as `feature/invoices`. If the repository is missing from the list, clone it from **Repositories** first. Each workspace can contain one checkout of a given managed repository.
+
+Bearforge uses the existing local branch when available. Otherwise it checks the exact name on `origin`. If the remote branch exists, Bearforge uses its tip. If the remote confirms the branch is missing, Bearforge creates a local branch from the managed bare repository’s `HEAD`. Review shows the checkout path and the exact starting commit.
+
+A new branch needs a starting commit. It stays local with no upstream. If Bearforge cannot check `origin` for a branch that is missing locally, it reports the lookup error so you can retry. An occupied folder or a branch already in use stops the add. If the reviewed commit changes before confirmation, review again. Bearforge also checks for filename collisions on case-insensitive volumes and external Git content filters.
+
+Confirm to create `<workspace>/<repository-id>` as a linked Git worktree. It shares history with the managed bare clone and has its own working files. The member appears in **Worktrees** with its branch and Git status. A pause requested while Git writes the checkout takes effect after that step finishes. After an interruption, open **Settings → Operations and recovery** and resume the Add. Bearforge verifies the checkout before completing registration. If Git fails before registering a checkout and the reserved folder is gone, you can review another branch immediately. On Windows, Bearforge also releases an empty folder it can verify it created. On Linux and macOS, if that folder remains, the recovery message shows which empty folder to move aside before choosing Resume. For a failure saved by an older version, choose **Resume adding worktree** to run the same check. A replaced folder or partial checkout stays available for inspection.
+
+Refreshing worktree status verifies the managed bare repository and linked checkout against their saved identity and Git registration. It reports staged submodule revision changes from the parent index and keeps refresh local. If inspecting a tracked file would require an external clean filter, such as Git LFS, the affected worktree shows an inspection error.
+
+## Inspect workspace pull requests
+
+Bearforge lists open pull requests whose source branch and destination both belong to the managed repository.
+
+Open a workspace and select **Pull requests**. Leave the connection set to **Match repository origins** to use the connection associated with a repository or a single matching account. If several accounts match, choose the intended account. The connection must match the hosting installation for each repository it inspects.
+
+Choose **Inspect pull requests**. Bearforge verifies each registered checkout and reads its current branch, then looks up open pull requests originating from that repository and branch. Each row shows its observation time, the matches, or the reason it could not be inspected. Each match shows the checked-out branch, its target branch, and its state. Choose **Open** next to the pull request title to view it in your default browser. A workspace built using **Clone repository** and **Add worktree** can be inspected this way.
+
+**Refresh pull requests** runs a new lookup. Switching workspaces or connections during an inspection stops subsequent requests for the previous selection. **Refresh status** reads local Git state and leaves the timestamped provider observations in place.
+
+## Build on Windows
+
+Run these commands in PowerShell from the repository root.
+
+Install stable Rust and the [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/), including WebView2. Cloning, adding worktrees and inspecting member status require Git 2.40 or later on `PATH`.
+
+```powershell
+cargo build --locked --release --manifest-path desktop/tauri/Cargo.toml --target-dir bin/tauri
+.\bin\tauri\release\bearforge-tauri.exe
+```
+
+With the Windows GNU Rust target, keep the generated `WebView2Loader.dll` alongside `bearforge-tauri.exe`. The GNU linker can warn about multiple Windows manifests. The verified GNU build retains Tauri's default application manifest for WebView2 startup.
+
+## Automated checks
+
+The repository CI runs Clippy, the native Rust tests, and a build of the Tauri application on Windows, macOS, and Linux. Linux also checks Rust formatting. A separate Windows job runs the JavaScript unit tests and exercises the rendered workflows in headless Edge at 1280×800 and 320×480. The browser tests use fixture responses and disposable profiles. [CI workflow](../.github/workflows/ci.yml)
+
+## Verify the Rust workspace flow
+
+On Windows, choose a disposable empty folder, cancel the first confirmation, and then choose it again and create the workspace. Restart the app, open the workspace from the saved list, and return to the list. Reopen the same folder from the picker. Try a second folder with a hidden file or an ordinary Git clone and check that the app refuses it. Add a file to another empty folder after picking it and before confirming to verify that creation rechecks the folder.
+
+In Settings, choose a separate empty storage folder and cancel the review. Select it again, confirm, then restart and verify the saved path. Rename the disposable storage folder and recheck its availability. Restore its name and recheck.
+
+Check that the dark interface remains legible at narrow window widths and that the window icon shows the curled bear. Run the focused tests from the repository root with Cargo and Node.js.
+
+```powershell
+cargo test --locked --no-default-features --manifest-path desktop/tauri/Cargo.toml --target-dir bin/tauri
+cargo test --locked --manifest-path desktop/tauri/Cargo.toml --target-dir bin/tauri --bin bearforge-tauri
+node --test (Get-ChildItem desktop/tauri/tests/*.mjs).FullName
+```
+
+Run the following command from the repository root to exercise the rendered Connections, Import, recovery and Pull requests screens in a narrow Edge window. The test launches a headless browser with a temporary profile and supplies fixture responses at the Tauri command boundary. It requires Node.js and an installed Chromium-based browser. On Windows it locates Edge in its default installation folder. To use another browser, pass its executable path as the final argument.
+
+```powershell
+node desktop/tauri/tests/browser/provider-smoke.mjs
+```

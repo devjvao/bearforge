@@ -1,0 +1,675 @@
+mod checkout_paths;
+mod origin;
+mod ref_case;
+use super::{
+    Git, RemoteUrl,
+    local_clone::{CLONE_TIMEOUT, git_path, run_clone_with_hint},
+    strip_line_end,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReviewedOriginBranch<'a> {
+    pub origin: &'a str,
+    pub name: &'a str,
+    pub commit: &'a str,
+}
+
+impl Git {
+    pub(crate) fn validate_add_branch(&self, branch: &str) -> Result<(), String> {
+        let invalid = "Enter an exact Git branch name, such as main or feature/api.";
+        if branch.is_empty()
+            || branch.starts_with(['-', '/'])
+            || branch.starts_with("refs/")
+            || matches!(branch, "HEAD" | "@")
+            || branch.contains("@{")
+            || branch.chars().any(char::is_control)
+        {
+            return Err(invalid.into());
+        }
+        // Validate the full ref to avoid Git interpreting checkout shorthand.
+        let mut cmd = self.isolated_command();
+        cmd.args(["check-ref-format", &format!("refs/heads/{branch}")]);
+        Self::read_command(cmd, "check-ref-format").map_err(|_| invalid.to_owned())?;
+        Ok(())
+    }
+
+    pub(crate) fn verify_managed_origin(&self, bare: &Path, origin: &str) -> Result<(), String> {
+        if Path::new(origin).is_absolute() {
+            self.verify_bare_clone(bare, Path::new(origin))
+        } else {
+            self.verify_remote_bare(bare, &RemoteUrl::parse(origin)?)
+        }
+    }
+
+    pub(crate) fn local_branch_tip(
+        &self,
+        bare: &Path,
+        branch: &str,
+    ) -> Result<Option<String>, String> {
+        self.validate_add_branch(branch)?;
+        let data = self.inspect_clone(
+            bare,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)",
+                "refs/heads/",
+            ],
+        )?;
+        let name = format!("refs/heads/{branch}");
+        let mut conflict = false;
+        let mut ref_format = None;
+        for line in data.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
+            let fields: Vec<_> = line.trim_ascii_end().split(|b| *b == 0).collect();
+            if fields.len() != 4 {
+                return Err("Git returned an incomplete branch record.".into());
+            }
+            if fields[0] == name.as_bytes() {
+                if fields[2] != b"commit" || !fields[3].is_empty() {
+                    return Err(
+                        "The local branch is indirect or does not point to a commit.".into(),
+                    );
+                }
+                return Ok(Some(parse_oid(fields[1])?));
+            }
+            if !conflict && let Ok(other) = std::str::from_utf8(fields[0]) {
+                conflict = self.branch_name_conflicts(bare, &name, other, &mut ref_format)?;
+            }
+        }
+        if conflict {
+            return Err("The requested branch conflicts with the spelling or namespace of an existing branch.".into());
+        }
+        self.reject_indirect_ref(bare, &name)?;
+        Ok(None)
+    }
+
+    // for-each-ref omits dangling symbolic refs. Git's no-deref create can
+    // replace one, so distinguish one from an available new branch name.
+    fn reject_indirect_ref(&self, bare: &Path, name: &str) -> Result<(), String> {
+        let mut cmd = self.isolated_command();
+        cmd.arg("-C")
+            .arg(bare)
+            .args(["symbolic-ref", "--no-recurse", "--quiet", name]);
+        let out = Self::read_command_output(cmd, "symbolic-ref")?;
+        if out.status.success() {
+            return Err("An indirect ref already occupies the requested name.".into());
+        }
+        Ok(())
+    }
+
+    fn registrations(&self, bare: &Path) -> Result<Vec<Registration>, String> {
+        let data = self.inspect_clone(bare, &["worktree", "list", "--porcelain", "-z"])?;
+        let mut records = Vec::new();
+        let mut current: Option<Registration> = None;
+        for token in data.split(|b| *b == 0) {
+            if token.is_empty() {
+                if let Some(record) = current.take() {
+                    records.push(record);
+                }
+            } else if let Some(path) = token.strip_prefix(b"worktree ") {
+                if current.is_some() {
+                    return Err("Invalid Git worktree registration.".into());
+                }
+                current = Some(Registration {
+                    path: PathBuf::from(
+                        std::str::from_utf8(path)
+                            .map_err(|_| "Git returned a non-text worktree path.")?,
+                    ),
+                    ..Default::default()
+                });
+            } else {
+                let record = current.as_mut().ok_or("Missing Git worktree path.")?;
+                if let Some(name) = token.strip_prefix(b"branch ") {
+                    record.branch = name.to_vec();
+                }
+                if let Some(oid) = token.strip_prefix(b"HEAD ") {
+                    // An unborn worktree still reserves its symbolic branch.
+                    if !matches!(oid.len(), 40 | 64) || !oid.iter().all(|b| *b == b'0') {
+                        record.head = parse_oid(oid)?;
+                    }
+                }
+                if token == b"bare" {
+                    record.bare = true;
+                }
+                if token.starts_with(b"prunable") || token == b"locked initializing" {
+                    record.incomplete = true;
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    pub(crate) fn worktree_registered_at(&self, bare: &Path, path: &Path) -> Result<bool, String> {
+        for record in self.registrations(bare)? {
+            if equal_path(&record.path, path)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn require_branch_available(
+        &self,
+        bare: &Path,
+        branch: &str,
+        destination: &Path,
+    ) -> Result<(), String> {
+        let name = format!("refs/heads/{branch}");
+        let mut detached = false;
+        for record in self.registrations(bare)? {
+            if record.bare {
+                continue;
+            }
+            detached |= record.branch.is_empty();
+            if equal_path(&record.path, destination)? {
+                return Err("A worktree is already registered at this checkout path.".into());
+            }
+            if record.branch == name.as_bytes() {
+                return Err("This branch is already checked out in another worktree.".into());
+            }
+        }
+        if detached && operation_reserves_branch(bare, branch)? {
+            return Err("This branch is in use by a rebase or bisect in another worktree.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn new_branch_base(&self, bare: &Path, branch: &str) -> Result<String, String> {
+        // Git can retain per-branch settings independently of the ref. A new
+        // branch must not silently pick up an old upstream or erase its config.
+        let mut cmd = self.isolated_command();
+        cmd.arg("-C").arg(bare).args([
+            "config",
+            "--includes",
+            "--get-all",
+            &format!("branch.{branch}.merge"),
+        ]);
+        let settings = Self::read_command_output(cmd, "config")?;
+        match settings.status.code() {
+            Some(1) => self.local_head_commit(bare),
+            Some(0) => Err("Git already has upstream settings for this branch name. Choose another name or review the repository's branch configuration.".into()),
+            _ => Err("Could not inspect the repository's branch configuration.".into()),
+        }
+    }
+
+    fn local_head_commit(&self, bare: &Path) -> Result<String, String> {
+        let commit = self
+            .inspect_clone(bare, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            .map_err(
+                |_| "The managed repository needs a local HEAD commit to start a new branch.",
+            )?;
+        parse_oid(commit.trim_ascii_end())
+    }
+
+    pub(crate) fn prepare_local_branch(
+        &self,
+        bare: &Path,
+        workspace: &Path,
+        branch: &str,
+        oid: &str,
+        operation_id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        parse_oid(oid.as_bytes())?;
+        let (proof, _) = operation_refs(operation_id)?;
+        if self.add_branch_prepared(bare, branch, oid, &proof)? {
+            return Ok(());
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("Add worktree canceled.".into());
+        }
+        if self.new_branch_base(bare, branch)? != oid {
+            return Err("The local HEAD commit changed. Review the new branch again.".into());
+        }
+        if let Some(conflict) = self.checkout_path_conflict(bare, workspace, oid, true)? {
+            return Err(conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("Add worktree canceled.".into());
+        }
+        // Verify HEAD with dereferencing enabled to lock the base branch as
+        // well as HEAD. Create the new branch and its proof as direct refs.
+        self.ref_transaction(
+            bare,
+            &[],
+            &format!("verify HEAD {oid}\noption no-deref\ncreate refs/heads/{branch} {oid}\noption no-deref\ncreate {proof} {oid}\n"),
+        )
+    }
+
+    /// A matching branch and private ref prove this operation already created
+    /// the branch. An existing branch alone is never proof of ownership.
+    fn add_branch_prepared(
+        &self,
+        bare: &Path,
+        branch: &str,
+        oid: &str,
+        proof: &str,
+    ) -> Result<bool, String> {
+        let existing = self.local_branch_tip(bare, branch)?;
+        let owned = self.private_ref(bare, proof)?;
+        match (existing.as_deref(), owned.as_deref()) {
+            (None, None) => Ok(false),
+            (Some(tip), Some(marker)) if tip == oid && marker == oid => Ok(true),
+            _ => Err(
+                "The branch or operation reference changed outside this Add worktree operation."
+                    .into(),
+            ),
+        }
+    }
+
+    pub(crate) fn prepare_origin_branch(
+        &self,
+        bare: &Path,
+        workspace: &Path,
+        target: ReviewedOriginBranch<'_>,
+        operation_id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let ReviewedOriginBranch {
+            origin,
+            name: branch,
+            commit: oid,
+        } = target;
+        self.validate_add_branch(branch)?;
+        parse_oid(oid.as_bytes())?;
+        let (proof, fetched) = operation_refs(operation_id)?;
+        self.verify_managed_origin(bare, origin)?;
+        if self.add_branch_prepared(bare, branch, oid, &proof)? {
+            return Ok(());
+        }
+        let mut fetch_tip = self.private_ref(bare, &fetched)?;
+        if fetch_tip.as_deref().is_some_and(|tip| tip != oid) {
+            return Err("The private fetch reference changed.".into());
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("Add worktree canceled.".into());
+        }
+        if self.origin_branch_tip(origin, branch)?.as_deref() != Some(oid) {
+            return Err("The origin branch moved or disappeared. Review the branch again.".into());
+        }
+        let commit_oid = format!("{oid}^{{commit}}");
+        if self
+            .inspect_clone(bare, &["rev-parse", "--verify", "--quiet", &commit_oid])
+            .ok()
+            .is_none_or(|data| data.trim_ascii_end() != oid.as_bytes())
+        {
+            if fetch_tip.is_some() {
+                return Err("The fetched commit is no longer available.".into());
+            }
+            self.fetch_add_commit(bare, origin, branch, oid, &fetched, cancel)?;
+            self.ref_transaction(bare, &["--no-deref"], &format!("create {fetched} {oid}\n"))?;
+            fetch_tip = Some(oid.to_owned());
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("Add worktree canceled.".into());
+        }
+        // A remote-only commit first becomes inspectable here. Refuse an
+        // unrepresentable tree before creating the local branch or checkout.
+        if let Some(conflict) = self.checkout_path_conflict(bare, workspace, oid, true)? {
+            return Err(conflict);
+        }
+        let mut transaction = format!("create refs/heads/{branch} {oid}\ncreate {proof} {oid}\n");
+        if fetch_tip.is_some() {
+            transaction.push_str(&format!("verify {fetched} {oid}\n"));
+        }
+        self.ref_transaction(bare, &["--no-deref"], &transaction)
+    }
+
+    pub(crate) fn release_unapplied_add(
+        &self,
+        bare: &Path,
+        operation_id: &str,
+        oid: &str,
+    ) -> Result<bool, String> {
+        parse_oid(oid.as_bytes())?;
+        let (proof, fetched) = operation_refs(operation_id)?;
+        if self.private_ref(bare, &proof)?.is_some() {
+            return Ok(false);
+        }
+        match self.private_ref(bare, &fetched)? {
+            None => Ok(true),
+            Some(value) if value == oid => {
+                self.ref_transaction(
+                    bare,
+                    &["--no-deref"],
+                    &format!("verify {proof}\ndelete {fetched} {oid}\n"),
+                )?;
+                Ok(true)
+            }
+            Some(_) => Ok(false),
+        }
+    }
+
+    pub(crate) fn release_unapplied_local_add(
+        &self,
+        bare: &Path,
+        operation_id: &str,
+        oid: &str,
+    ) -> Result<bool, String> {
+        parse_oid(oid.as_bytes())?;
+        let (proof, _) = operation_refs(operation_id)?;
+        Ok(self.private_ref(bare, &proof)?.is_none())
+    }
+
+    pub(crate) fn finish_local_add_ref(
+        &self,
+        bare: &Path,
+        operation_id: &str,
+        oid: &str,
+        pinned_branch: Option<&str>,
+    ) -> Result<(), String> {
+        let (proof, _) = operation_refs(operation_id)?;
+        self.finish_add_refs(bare, [proof], oid, pinned_branch)
+    }
+
+    pub(crate) fn finish_add_ref(
+        &self,
+        bare: &Path,
+        operation_id: &str,
+        oid: &str,
+        pinned_branch: Option<&str>,
+    ) -> Result<(), String> {
+        let (proof, fetched) = operation_refs(operation_id)?;
+        self.finish_add_refs(bare, [proof, fetched], oid, pinned_branch)
+    }
+
+    fn finish_add_refs(
+        &self,
+        bare: &Path,
+        refs: impl IntoIterator<Item = String>,
+        oid: &str,
+        pinned_branch: Option<&str>,
+    ) -> Result<(), String> {
+        parse_oid(oid.as_bytes())?;
+        let mut transaction = String::new();
+        if let Some(branch) = pinned_branch {
+            self.validate_add_branch(branch)?;
+            // A failed checkout has no verified membership keeping its branch.
+            // Hold the reviewed tip stable while removing its recovery refs.
+            transaction.push_str(&format!("verify refs/heads/{branch} {oid}\n"));
+        }
+        for name in refs {
+            if let Some(value) = self.private_ref(bare, &name)? {
+                if value != oid {
+                    return Err(
+                        "An operation reference changed. Its contents were preserved.".into(),
+                    );
+                }
+                transaction.push_str(&format!("delete {name} {oid}\n"));
+            }
+        }
+        if !transaction.is_empty() {
+            self.ref_transaction(bare, &["--no-deref"], &transaction)?;
+        }
+        Ok(())
+    }
+
+    fn private_ref(&self, bare: &Path, name: &str) -> Result<Option<String>, String> {
+        let data = self.inspect_clone(
+            bare,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)%00%(symref)",
+                name,
+            ],
+        )?;
+        if data.is_empty() {
+            self.reject_indirect_ref(bare, name)?;
+            return Ok(None);
+        }
+        let fields: Vec<_> = data.trim_ascii_end().split(|b| *b == 0).collect();
+        if fields.len() != 3 || fields[0] != name.as_bytes() || !fields[2].is_empty() {
+            return Err("An operation reference conflicts with another ref.".into());
+        }
+        Ok(Some(parse_oid(fields[1])?))
+    }
+
+    fn ref_transaction(&self, bare: &Path, options: &[&str], updates: &str) -> Result<(), String> {
+        let mut cmd = self.isolated_command();
+        cmd.arg("-C")
+            .arg(bare)
+            .args(["update-ref", "--stdin"])
+            .args(options);
+        let output = Self::read_command_input(cmd, "update-ref", Some(updates.as_bytes()))?;
+        if !output.status.success() {
+            return Err("Git could not safely update the reviewed refs. Check for a conflicting branch or operation.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_checkout_config(&self, bare: &Path) -> Result<(), String> {
+        // The user or another Git program can configure a filter after cloning.
+        // Checkout could invoke it via committed .gitattributes. Refuse such a
+        // repository rather than creating a checkout with transformed contents.
+        let config = self.inspect_clone(
+            bare,
+            &["config", "--null", "--name-only", "--includes", "--list"],
+        )?;
+        if config.split(|b| *b == 0).any(|s| {
+            s.starts_with(b"filter.")
+                && [b".smudge".as_slice(), b".process", b".clean"]
+                    .iter()
+                    .any(|suffix| s.ends_with(suffix))
+        }) {
+            return Err("This repository configures an external content filter. Add worktree cannot run that filter.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn add_linked_worktree(
+        &self,
+        bare: &Path,
+        destination: &Path,
+        branch: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.validate_add_branch(branch)?;
+        self.require_branch_available(bare, branch, destination)?;
+        self.validate_checkout_config(bare)?;
+        let mut cmd = self.isolated_command();
+        cmd.arg("-C")
+            .arg(bare)
+            .args([
+                "-c",
+                "submodule.recurse=false",
+                "worktree",
+                "add",
+                "--no-guess-remote",
+                "--",
+                &git_path(destination)?,
+                branch,
+            ])
+            .stdout(Stdio::null());
+        run_clone_with_hint(
+            cmd,
+            cancel,
+            CLONE_TIMEOUT,
+            "Git could not attach the requested branch to the checkout",
+        )
+    }
+
+    pub fn verify_worktree(&self, checkout: &Path, bare: &Path) -> Result<(), String> {
+        self.checkout_registration(bare, checkout).map(|_| ())
+    }
+
+    fn checkout_registration(
+        &self,
+        bare: &Path,
+        destination: &Path,
+    ) -> Result<Registration, String> {
+        self.verify_worktree_paths(destination, bare)?;
+        let mut found = None;
+        for record in self.registrations(bare)? {
+            if !equal_path(&record.path, destination)? {
+                continue;
+            }
+            if found.is_some() || record.bare || record.incomplete {
+                return Err("The checkout registration is incomplete or ambiguous.".into());
+            }
+            found = Some(record);
+        }
+        let registration = found.ok_or("Git has no completed registration for this checkout.")?;
+        let gitfile = destination.join(".git");
+        crate::storage::require_regular_file(
+            &fs::symlink_metadata(&gitfile).map_err(|_| "The checkout gitfile is missing.")?,
+        )
+        .map_err(|_| "The checkout gitfile was replaced.")?;
+        let admin = self.inspect_clone(destination, &["rev-parse", "--absolute-git-dir"])?;
+        let admin = Path::new(
+            std::str::from_utf8(admin.trim_ascii_end())
+                .map_err(|_| "Invalid Git metadata path.")?,
+        );
+        let admin = crate::storage::open_directory(admin)
+            .map_err(|_| "The linked checkout metadata is unavailable.")?;
+        if !admin
+            .path
+            .parent()
+            .is_some_and(|p| equal_path(p, &bare.join("worktrees")).unwrap_or(false))
+        {
+            return Err("The checkout metadata is outside the managed bare repository.".into());
+        }
+        let backlink_path = admin.path.join("gitdir");
+        crate::storage::require_regular_file(
+            &fs::symlink_metadata(&backlink_path)
+                .map_err(|_| "The checkout registration backlink is missing.")?,
+        )
+        .map_err(|_| "The checkout registration backlink is not a regular file.")?;
+        let backlink = fs::read_to_string(&backlink_path)
+            .map_err(|_| "The checkout is missing its Git registration backlink.")?;
+        let backlink = admin.path.join(strip_line_end(&backlink));
+        if !super::same_directory(&backlink, &gitfile)? {
+            return Err("The Git registration points to another checkout.".into());
+        }
+        let index = fs::symlink_metadata(admin.path.join("index"))
+            .map_err(|_| "The checkout index is missing; checkout initialization is incomplete.")?;
+        crate::storage::require_regular_file(&index)
+            .map_err(|_| "The checkout index is not a regular file.")?;
+        Ok(registration)
+    }
+
+    pub(crate) fn verify_added_worktree(
+        &self,
+        bare: &Path,
+        destination: &Path,
+        branch: &str,
+    ) -> Result<String, String> {
+        let expected = format!("refs/heads/{branch}");
+        let registration = self.checkout_registration(bare, destination)?;
+        if registration.branch != expected.as_bytes() {
+            return Err("The checkout registration uses a different branch.".into());
+        }
+        let head = registration.head;
+        for (args, value) in [
+            (
+                &["symbolic-ref", "--no-recurse", "HEAD"][..],
+                expected.as_str(),
+            ),
+            (
+                &["rev-parse", "--verify", "HEAD^{commit}"][..],
+                head.as_str(),
+            ),
+        ] {
+            if self.inspect_clone(destination, args)?.trim_ascii_end() != value.as_bytes() {
+                return Err("The checkout branch or commit changed during verification.".into());
+            }
+        }
+        Ok(head)
+    }
+}
+
+// Detached HEAD during rebase or bisect still reserves the original
+// branch. Git's worktree list omits it, although worktree add enforces it.
+fn operation_reserves_branch(bare: &Path, branch: &str) -> Result<bool, String> {
+    use std::io::{ErrorKind, Read};
+    let name = format!("refs/heads/{branch}");
+    let unreadable = "Could not verify branch reservations in another worktree.";
+    let directory =
+        crate::storage::open_directory(&bare.join("worktrees")).map_err(|_| unreadable)?;
+    for entry in fs::read_dir(&directory.path).map_err(|_| unreadable)? {
+        let path = entry.map_err(|_| unreadable)?.path();
+        let admin = crate::storage::open_directory(&path).map_err(|_| unreadable)?;
+        for file in [
+            "rebase-merge/head-name",
+            "rebase-apply/head-name",
+            "rebase-merge/update-refs",
+            "BISECT_START",
+        ] {
+            let path = admin.path.join(file);
+            let parent = path.parent().expect("worktree state has a parent");
+            let read = || -> std::io::Result<Vec<u8>> {
+                crate::storage::check_directory_chain(parent)?;
+                crate::storage::require_regular_file(&fs::symlink_metadata(&path)?)?;
+                let mut options = fs::OpenOptions::new();
+                options.read(true);
+                crate::storage::protect_against_reparse(&mut options);
+                let input = options.open(&path)?;
+                crate::storage::require_regular_file(&input.metadata()?)?;
+                let mut bytes = Vec::new();
+                input
+                    .take(super::OUTPUT_LIMIT + 1)
+                    .read_to_end(&mut bytes)?;
+                Ok(bytes)
+            };
+            let bytes = match read() {
+                Ok(bytes) if bytes.len() as u64 <= super::OUTPUT_LIMIT => bytes,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                _ => return Err(unreadable.into()),
+            };
+            if bytes.split(|b| *b == b'\n').any(|line| {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                line == name.as_bytes() || (file == "BISECT_START" && line == branch.as_bytes())
+            }) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Default)]
+struct Registration {
+    path: PathBuf,
+    branch: Vec<u8>,
+    head: String,
+    bare: bool,
+    incomplete: bool,
+}
+
+fn equal_path(a: &Path, b: &Path) -> Result<bool, String> {
+    Ok(crate::storage::paths_equal(
+        Path::new(&git_path(a)?),
+        Path::new(&git_path(b)?),
+    ))
+}
+
+fn parse_oid(data: &[u8]) -> Result<String, String> {
+    if !matches!(data.len(), 40 | 64)
+        || !data
+            .iter()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        || data.iter().all(|b| *b == b'0')
+    {
+        return Err("Git returned an invalid commit ID.".into());
+    }
+    Ok(String::from_utf8(data.to_vec()).expect("hexadecimal is UTF-8"))
+}
+
+fn operation_refs(id: &str) -> Result<(String, String), String> {
+    if !Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
+        return Err("Invalid Add worktree operation ID.".into());
+    }
+    Ok((
+        format!("refs/bearforge/add/{id}/branch"),
+        format!("refs/bearforge/add/{id}/fetch"),
+    ))
+}
+
+#[cfg(test)]
+#[path = "worktree_tests.rs"]
+mod tests;

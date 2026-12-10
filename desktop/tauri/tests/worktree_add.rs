@@ -1,0 +1,764 @@
+use bearforge_tauri::{FolderInspection, RowStatus, WorkspaceStore};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+fn command(folder: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            command.env_remove(key);
+        }
+    }
+    command
+        .arg("-C")
+        .arg(folder)
+        .args([
+            "-c",
+            "user.name=M5 Test",
+            "-c",
+            "user.email=m5@example.invalid",
+            "-c",
+            "core.autocrlf=false",
+        ])
+        .args(args)
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap()
+}
+
+fn git(folder: &Path, args: &[&str]) -> String {
+    let out = command(folder, args);
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn register_folder(store: &WorkspaceStore, path: &Path) -> String {
+    fs::create_dir(path).unwrap();
+    let FolderInspection::Empty(review) = store.inspect_folder(path).unwrap() else {
+        panic!("expected an empty workspace")
+    };
+    store.create_workspace(review).unwrap().id
+}
+
+struct Setup {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    seed: PathBuf,
+    bare: PathBuf,
+    workspace: PathBuf,
+    id: String,
+    store: WorkspaceStore,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        git(&root, &["init", "-q", "--initial-branch=main", "seed"]);
+        let seed = root.join("seed");
+        fs::write(seed.join("tracked.txt"), "seed").unwrap();
+        git(&seed, &["add", "tracked.txt"]);
+        git(&seed, &["commit", "-qm", "seed"]);
+        let store = WorkspaceStore::new(root.join("app-data"));
+        let workspace = root.join("Example workspace");
+        let id = register_folder(&store, &workspace);
+        let storage = root.join("Bare storage");
+        fs::create_dir(&storage).unwrap();
+        store
+            .confirm_bare_storage(store.review_bare_storage(&storage).unwrap())
+            .unwrap();
+        let clone = store.review_clone(&seed, "api").unwrap();
+        store
+            .confirm_clone(clone, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        Self {
+            _temp: temp,
+            root,
+            seed,
+            bare: storage.join("api.git"),
+            workspace,
+            id,
+            store,
+        }
+    }
+
+    fn origin_branch(&self, branch: &str) -> String {
+        git(&self.seed, &["checkout", "-qb", branch]);
+        fs::write(self.seed.join("origin.txt"), "origin only").unwrap();
+        git(&self.seed, &["add", "origin.txt"]);
+        git(&self.seed, &["commit", "-qm", "new origin tip"]);
+        git(&self.seed, &["rev-parse", "HEAD"])
+    }
+
+    fn review(&self, branch: &str) -> bearforge_tauri::WorktreeAddReview {
+        self.store
+            .review_worktree_add(&self.id, "api", branch)
+            .unwrap()
+    }
+
+    fn confirm(&self, review: bearforge_tauri::WorktreeAddReview) {
+        self.store
+            .confirm_worktree_add(review, &AtomicBool::new(false), |_| {})
+            .unwrap();
+    }
+
+    fn registry(&self) -> Vec<u8> {
+        fs::read(self.store.data_dir().join("state.json")).unwrap()
+    }
+
+    fn pending(&self) -> Vec<bearforge_tauri::WorktreeAddOperation> {
+        self.store.list_worktree_add_operations().unwrap()
+    }
+
+    fn pause(&self, branch: &str, when: &str) -> String {
+        let stop = AtomicBool::new(false);
+        let result = self
+            .store
+            .confirm_worktree_add(self.review(branch), &stop, |phase| {
+                if phase == when {
+                    stop.store(true, Ordering::Release);
+                }
+            });
+        assert!(stop.load(Ordering::Acquire), "phase {when} never reported");
+        assert!(result.is_err());
+        let ops = self.pending();
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0].can_resume);
+        assert!(self.store.list_clone_operations().unwrap().is_empty());
+        ops[0].id.clone()
+    }
+}
+
+#[test]
+fn local_branch_attaches_offline_and_a_restart_reads_the_registered_worktree() {
+    let f = Setup::new();
+    fs::rename(&f.seed, f.root.join("offline")).unwrap();
+    let review = f.review("main");
+    assert_eq!(
+        serde_json::to_value(review.summary()).unwrap()["branchSource"],
+        "local"
+    );
+    assert_eq!(review.summary().destination, f.workspace.join("api"));
+    let oid = git(&f.bare, &["rev-parse", "refs/heads/main"]);
+    assert_eq!(review.summary().commit, oid);
+    f.confirm(review);
+    let fresh = WorkspaceStore::new(f.store.data_dir().into());
+    let rows = fresh.workspace_status(&f.id).unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, RowStatus::Clean);
+    assert_eq!(rows[0].branch, "main");
+    assert_eq!(git(&f.workspace.join("api"), &["rev-parse", "HEAD"]), oid);
+    assert_eq!(
+        fs::read(f.workspace.join("api/tracked.txt")).unwrap(),
+        b"seed"
+    );
+    assert_eq!(fresh.list_repositories().unwrap()[0].workspace_count, 1);
+    assert!(fresh.review_worktree_add(&f.id, "api", "main").is_err());
+}
+
+#[test]
+fn origin_preview_pins_without_fetching_and_confirmation_creates_just_the_named_branch() {
+    let f = Setup::new();
+    let expected = f.origin_branch("feature/exact");
+    git(&f.seed, &["branch", "feature/exact-more"]);
+    let before = f.registry();
+    let refs = git(&f.bare, &["show-ref"]);
+    let review = f.review("feature/exact");
+    assert_eq!(
+        serde_json::to_value(review.summary()).unwrap()["branchSource"],
+        "origin"
+    );
+    assert_eq!(review.summary().commit, expected);
+    assert_eq!(f.registry(), before);
+    assert_eq!(git(&f.bare, &["show-ref"]), refs);
+    assert!(
+        !command(&f.bare, &["cat-file", "-e", &expected])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_dir(&f.workspace).unwrap().count(), 0);
+    assert!(f.pending().is_empty());
+    f.confirm(review);
+    assert_eq!(
+        git(&f.workspace.join("api"), &["symbolic-ref", "HEAD"]),
+        "refs/heads/feature/exact"
+    );
+    assert_eq!(
+        git(&f.workspace.join("api"), &["rev-parse", "HEAD"]),
+        expected
+    );
+    assert_eq!(
+        fs::read(f.workspace.join("api/origin.txt")).unwrap(),
+        b"origin only"
+    );
+    assert_eq!(
+        git(&f.bare, &["for-each-ref", "--format=%(refname)"])
+            .lines()
+            .count(),
+        2
+    );
+    assert!(f.pending().is_empty());
+}
+
+#[test]
+fn unreachable_origin_and_invalid_inputs_never_start_an_operation() {
+    let f = Setup::new();
+    f.origin_branch("release-more");
+    let before = f.registry();
+    for branch in ["", "HEAD", "-f", "bad..ref", "main~1", "@{-1}"] {
+        assert!(
+            f.store.review_worktree_add(&f.id, "api", branch).is_err(),
+            "{branch}"
+        );
+    }
+    assert!(
+        f.store
+            .review_worktree_add(&f.id, "../api", "main")
+            .is_err()
+    );
+    assert!(
+        f.store
+            .review_worktree_add(&f.id, "unknown", "main")
+            .is_err()
+    );
+    fs::rename(&f.seed, f.root.join("offline")).unwrap();
+    assert!(
+        f.store
+            .review_worktree_add(&f.id, "api", "release")
+            .is_err()
+    );
+    assert_eq!(f.registry(), before);
+    assert!(f.pending().is_empty());
+    assert!(!f.workspace.join("api").exists());
+    assert_eq!(
+        git(&f.bare, &["for-each-ref", "--format=%(refname)"]),
+        "refs/heads/main"
+    );
+}
+
+#[test]
+fn changed_remote_tip_and_stale_registry_require_fresh_review() {
+    let f = Setup::new();
+    f.origin_branch("release");
+    let review = f.review("release");
+    git(&f.seed, &["commit", "--allow-empty", "-qm", "newer"]);
+    assert!(
+        f.store
+            .confirm_worktree_add(review, &AtomicBool::new(false), |_| {})
+            .is_err()
+    );
+    assert!(f.pending().is_empty());
+    assert!(
+        !command(&f.bare, &["show-ref", "--verify", "refs/heads/release"])
+            .status
+            .success()
+    );
+    let local = f.review("main");
+    register_folder(&f.store, &f.root.join("another"));
+    assert!(
+        f.store
+            .confirm_worktree_add(local, &AtomicBool::new(false), |_| {})
+            .is_err()
+    );
+    assert!(f.pending().is_empty());
+    assert!(!f.workspace.join("api").exists());
+}
+
+#[test]
+fn refuses_replaced_bare_repository_foreign_origin_and_newly_occupied_destination() {
+    let f = Setup::new();
+    let review = f.review("main");
+    let original = f.root.join("original.git");
+    fs::rename(&f.bare, &original).unwrap();
+    git(
+        &f.root,
+        &["clone", "--bare", "seed", "Bare storage/api.git"],
+    );
+    assert!(
+        f.store
+            .confirm_worktree_add(review, &AtomicBool::new(false), |_| {})
+            .is_err()
+    );
+    fs::rename(&f.bare, f.root.join("replacement.git")).unwrap();
+    fs::rename(original, &f.bare).unwrap();
+    let review = f.review("main");
+    let origin = git(&f.bare, &["config", "--get", "remote.origin.url"]);
+    git(
+        &f.bare,
+        &[
+            "config",
+            "remote.origin.url",
+            "https://example.invalid/foreign.git",
+        ],
+    );
+    assert!(
+        f.store
+            .confirm_worktree_add(review, &AtomicBool::new(false), |_| {})
+            .is_err()
+    );
+    assert!(f.pending().is_empty());
+    git(&f.bare, &["config", "remote.origin.url", &origin]);
+    let review = f.review("main");
+    let occupied = f.workspace.join("api");
+    fs::create_dir(&occupied).unwrap();
+    fs::write(occupied.join("keep"), "user data").unwrap();
+    assert!(
+        f.store
+            .confirm_worktree_add(review, &AtomicBool::new(false), |_| {})
+            .is_err()
+    );
+    assert_eq!(fs::read(occupied.join("keep")).unwrap(), b"user data");
+    assert!(f.pending().is_empty());
+}
+
+#[test]
+fn a_branch_registered_to_an_unmanaged_worktree_is_refused_even_if_folder_is_missing() {
+    let f = Setup::new();
+    let review = f.review("main");
+    let other = f.root.join("manual");
+    git(&f.bare, &["worktree", "add", "--", "../../manual", "main"]);
+    assert!(
+        f.store
+            .confirm_worktree_add(review, &AtomicBool::new(false), |_| {})
+            .is_err()
+    );
+    fs::rename(other, f.root.join("manual-moved")).unwrap();
+    assert!(f.store.review_worktree_add(&f.id, "api", "main").is_err());
+    assert!(!f.workspace.join("api").exists());
+    assert!(f.pending().is_empty());
+}
+
+#[test]
+fn resuming_an_add_verifies_each_effect_and_preserves_post_publication_commits() {
+    for phase in [
+        "Creating linked worktree",
+        "Registering workspace member",
+        "Finishing operation",
+    ] {
+        let f = Setup::new();
+        let expected = f.origin_branch("release");
+        let id = f.pause("release", phase);
+        let checkout = f.workspace.join("api");
+        let mut head = expected;
+        if phase == "Finishing operation" {
+            git(
+                &checkout,
+                &["commit", "--allow-empty", "-qm", "my subsequent commit"],
+            );
+            head = git(&checkout, &["rev-parse", "HEAD"]);
+            fs::write(checkout.join("mine.txt"), "keep").unwrap();
+        }
+        let fresh = WorkspaceStore::new(f.store.data_dir().into());
+        assert!(fresh.review_clone(&f.seed, "second").is_err());
+        fresh
+            .resume_worktree_add(&id, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), head);
+        if phase == "Finishing operation" {
+            assert_eq!(fs::read(checkout.join("mine.txt")).unwrap(), b"keep");
+        }
+        assert_eq!(fresh.workspace_status(&f.id).unwrap().rows.len(), 1);
+        assert!(fresh.list_worktree_add_operations().unwrap().is_empty());
+        assert_eq!(
+            git(&f.bare, &["for-each-ref", "--format=%(refname)"])
+                .lines()
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn a_branch_that_moves_during_confirmation_can_be_reviewed_again_without_losing_its_new_tip() {
+    for at_origin in [false, true] {
+        let f = Setup::new();
+        let branch = if at_origin {
+            f.origin_branch("remote-branch");
+            "remote-branch"
+        } else {
+            "main"
+        };
+        let review = f.review(branch);
+        let previous = review.summary().commit.clone();
+        let result = f
+            .store
+            .confirm_worktree_add(review, &AtomicBool::new(false), |phase| {
+                if phase == "Preparing branch" {
+                    git(
+                        &f.seed,
+                        &["commit", "--allow-empty", "-qm", "concurrent change"],
+                    );
+                    if !at_origin {
+                        git(
+                            &f.bare,
+                            &["fetch", "../../seed", "refs/heads/main:refs/heads/main"],
+                        );
+                    }
+                }
+            });
+        assert!(result.is_err());
+        assert!(
+            f.pending().is_empty(),
+            "A rejected, effect-free review blocked another review"
+        );
+        assert!(!f.workspace.join("api").exists());
+        let current = f.review(branch);
+        assert_ne!(previous, current.summary().commit);
+        f.confirm(current);
+    }
+}
+
+#[test]
+fn a_pruned_worktree_keeps_its_registered_workspace_branch_reservation() {
+    let f = Setup::new();
+    f.confirm(f.review("main"));
+    let second = register_folder(&f.store, &f.root.join("second"));
+    fs::rename(f.workspace.join("api"), f.root.join("saved-checkout")).unwrap();
+    git(&f.bare, &["worktree", "prune", "--expire", "now"]);
+    assert!(f.store.review_worktree_add(&second, "api", "main").is_err());
+    assert!(!f.root.join("second/api").exists());
+}
+
+#[test]
+fn cancel_before_confirmation_writes_nothing_and_recovery_refuses_a_replaced_checkout() {
+    let f = Setup::new();
+    let before = f.registry();
+    let review = f.review("main");
+    assert!(
+        f.store
+            .confirm_worktree_add(review, &AtomicBool::new(true), |_| {})
+            .is_err()
+    );
+    assert!(f.pending().is_empty());
+    assert_eq!(before, f.registry());
+    let id = f.pause("main", "Registering workspace member");
+    let registered = f.workspace.join("api");
+    let saved = f.root.join("user-checkout");
+    fs::rename(&registered, &saved).unwrap();
+    fs::create_dir(&registered).unwrap();
+    fs::write(registered.join("mine"), "keep").unwrap();
+    assert!(
+        f.store
+            .resume_worktree_add(&id, &AtomicBool::new(false), |_| {})
+            .is_err()
+    );
+    assert_eq!(fs::read(registered.join("mine")).unwrap(), b"keep");
+    assert_eq!(before, f.registry());
+    fs::rename(&registered, f.root.join("foreign")).unwrap();
+    fs::rename(saved, &registered).unwrap();
+    f.store
+        .resume_worktree_add(&id, &AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert!(f.pending().is_empty());
+}
+
+#[test]
+fn legacy_catalog_pins_the_verified_bare_directory_only_when_add_succeeds() {
+    let f = Setup::new();
+    let registry_path = f.store.data_dir().join("state.json");
+    let mut state: serde_json::Value = serde_json::from_slice(&f.registry()).unwrap();
+    let old_identity = state["repositories"]["api"]
+        .as_object_mut()
+        .unwrap()
+        .remove("identity")
+        .unwrap();
+    fs::write(&registry_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    let before = f.registry();
+    let review = f.review("main");
+    assert_eq!(f.registry(), before);
+    f.confirm(review);
+    let after: serde_json::Value = serde_json::from_slice(&f.registry()).unwrap();
+    assert_eq!(after["repositories"]["api"]["identity"], old_identity);
+    assert_eq!(
+        after["workspaces"][&f.id]["members"]["api"]["branch"],
+        "main"
+    );
+}
+
+#[test]
+fn newly_registered_clone_cannot_be_replaced_with_another_copy_of_the_same_origin() {
+    let f = Setup::new();
+    let old_path = f.root.join("retained.git");
+    let origin = git(&f.bare, &["config", "--get", "remote.origin.url"]);
+    fs::rename(&f.bare, &old_path).unwrap();
+    git(
+        f.bare.parent().unwrap(),
+        &["clone", "--bare", "--no-local", &origin, "api.git"],
+    );
+    assert_eq!(
+        git(&f.bare, &["config", "--get", "remote.origin.url"]),
+        origin
+    );
+    let before = f.registry();
+    let failure = f
+        .store
+        .review_worktree_add(&f.id, "api", "main")
+        .unwrap_err();
+    assert_eq!(failure.code(), "repository_changed");
+    assert_eq!(f.registry(), before);
+    assert!(f.pending().is_empty());
+    assert_eq!(fs::read_dir(&f.workspace).unwrap().count(), 0);
+}
+
+#[test]
+fn unsupported_checkout_configuration_is_reported_during_read_only_review() {
+    let f = Setup::new();
+    git(&f.bare, &["config", "filter.example.process", "unused"]);
+    let before = f.registry();
+    let error = f
+        .store
+        .review_worktree_add(&f.id, "api", "main")
+        .unwrap_err();
+    assert!(error.to_string().to_lowercase().contains("filter"));
+    assert_eq!(f.registry(), before);
+    assert!(f.pending().is_empty());
+    assert_eq!(fs::read_dir(&f.workspace).unwrap().count(), 0);
+}
+
+#[test]
+fn pause_during_checkout_finishes_writing_files_and_resumes_without_rechecking_out() {
+    let f = Setup::new();
+    let id = f.pause("main", "Checking out files");
+    let tracked = f.workspace.join("api/tracked.txt");
+    assert_eq!(fs::read(&tracked).unwrap(), b"seed");
+    assert_eq!(f.store.workspace_with_members(&f.id).unwrap().1.len(), 0);
+    fs::write(&tracked, "edits made while paused").unwrap();
+    f.store
+        .resume_worktree_add(&id, &AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(fs::read(&tracked).unwrap(), b"edits made while paused");
+    assert_eq!(
+        f.store.workspace_status(&f.id).unwrap().rows[0].status,
+        RowStatus::Dirty
+    );
+}
+
+#[test]
+fn pull_request_inspection_uses_the_attached_branch_and_refuses_detached_or_foreign_checkouts() {
+    let setup = Setup::new();
+    setup.confirm(setup.review("main"));
+    let checkout = setup.workspace.join("api");
+    git(&checkout, &["switch", "-c", "feature/changed"]);
+    let inspect = || {
+        setup
+            .store
+            .inspect_workspace_pull_requests(&setup.id, None)
+            .unwrap()
+            .rows
+            .remove(0)
+    };
+    let observed = inspect();
+    assert_eq!(observed.branch.as_deref(), Some("feature/changed"));
+    assert!(observed.error.unwrap().contains("connection"));
+    assert!(observed.observed_at > 0);
+    git(&checkout, &["checkout", "--detach"]);
+    assert!(inspect().error.unwrap().contains("attached branch"));
+    git(&checkout, &["switch", "main"]);
+    git(
+        &setup.bare,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/foreign/repo.git",
+        ],
+    );
+    let foreign = inspect();
+    assert!(foreign.branch.is_none());
+    assert!(foreign.pull_requests.is_empty());
+    assert!(foreign.error.is_some());
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_windows_checkout_releases_the_reservation_and_another_add_succeeds() {
+    for interrupted in [false, true] {
+        let f = Setup::new();
+        // This tree is valid on Unix, but Windows cannot create its device filename.
+        let repo = if interrupted { &f.seed } else { &f.bare };
+        let blob = git(repo, &["rev-parse", "main:tracked.txt"]);
+        let mut tree = b"100644 CON.txt\0".to_vec();
+        for i in (0..blob.len()).step_by(2) {
+            tree.push(u8::from_str_radix(&blob[i..i + 2], 16).unwrap());
+        }
+        let tree_file = repo.join("test-tree");
+        fs::write(&tree_file, tree).unwrap();
+        let tree_oid = git(
+            repo,
+            &[
+                "hash-object",
+                "-w",
+                "-t",
+                "tree",
+                "--literally",
+                "test-tree",
+            ],
+        );
+        let commit = git(
+            repo,
+            &["commit-tree", &tree_oid, "-m", "uncheckoutable tree"],
+        );
+        git(repo, &["update-ref", "refs/heads/nonportable", &commit]);
+
+        let error = if interrupted {
+            // The attaching journal can outlive the window, including builds
+            // that left this same record behind after a failed checkout.
+            let id = f.pause("nonportable", "Checking out files");
+            let fresh = WorkspaceStore::new(f.store.data_dir().into());
+            fresh
+                .resume_worktree_add(&id, &AtomicBool::new(false), |_| {})
+                .unwrap_err()
+        } else {
+            f.store
+                .confirm_worktree_add(f.review("nonportable"), &AtomicBool::new(false), |_| {})
+                .unwrap_err()
+        };
+        assert!(error.to_string().contains("attach"), "{error}");
+        assert!(
+            f.pending().is_empty(),
+            "An ordinary Git checkout failure blocked future work"
+        );
+        assert!(!f.workspace.join("api").exists());
+        assert_eq!(
+            git(&f.bare, &["rev-parse", "refs/heads/nonportable"]),
+            commit
+        );
+        assert!(
+            git(
+                &f.bare,
+                &["for-each-ref", "--format=%(refname)", "refs/bearforge/"]
+            )
+            .is_empty()
+        );
+        f.confirm(f.review("main"));
+        assert_eq!(
+            fs::read(f.workspace.join("api/tracked.txt")).unwrap(),
+            b"seed"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_checkout_leaves_an_empty_unix_reservation_for_manual_recovery() {
+    let f = Setup::new();
+    let checkout = f.workspace.join("api");
+    let error = f
+        .store
+        .confirm_worktree_add(f.review("main"), &AtomicBool::new(false), |phase| {
+            if phase == "Checking out files" {
+                git(&f.bare, &["config", "filter.test.clean", "unused"]);
+            }
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("move the empty"), "{error}");
+    assert!(checkout.is_dir());
+    let operation = &f.pending()[0].id;
+    fs::rename(&checkout, f.root.join("saved reservation")).unwrap();
+    git(&f.bare, &["config", "--unset", "filter.test.clean"]);
+    assert!(
+        f.store
+            .resume_worktree_add(operation, &AtomicBool::new(false), |_| {})
+            .is_err()
+    );
+    assert!(f.pending().is_empty());
+    f.confirm(f.review("main"));
+}
+
+#[test]
+fn failed_checkout_preserves_a_nonempty_reservation_and_its_operation() {
+    let f = Setup::new();
+    let checkout = f.workspace.join("api");
+    let note = checkout.join("user-note.txt");
+    assert!(
+        f.store
+            .confirm_worktree_add(f.review("main"), &AtomicBool::new(false), |phase| {
+                if phase == "Checking out files" {
+                    fs::write(&note, b"keep").unwrap();
+                }
+            })
+            .is_err()
+    );
+    let operation = &f.pending()[0].id;
+    assert!(
+        f.store
+            .resume_worktree_add(operation, &AtomicBool::new(false), |_| {})
+            .is_err()
+    );
+    assert_eq!(fs::read(&note).unwrap(), b"keep");
+    assert_eq!(f.pending().len(), 1);
+}
+
+#[test]
+fn release_checks_git_for_a_surviving_registration_even_if_the_destination_is_missing() {
+    let f = Setup::new();
+    let cancel = AtomicBool::new(false);
+    let result = f
+        .store
+        .confirm_worktree_add(f.review("main"), &cancel, |phase| {
+            if phase == "Checking out files" {
+                // Interrupt after the reservation is journaled but before Git can attach.
+                git(&f.bare, &["config", "filter.test.clean", "unused"]);
+                cancel.store(true, Ordering::Release);
+            }
+        });
+    assert!(result.is_err());
+    git(&f.bare, &["config", "--unset", "filter.test.clean"]);
+    let operation = &f.pending()[0].id;
+    let checkout = f.workspace.join("api");
+    fs::remove_dir(&checkout).unwrap();
+    git(
+        &f.bare,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "manual",
+            "--",
+            "../../Example workspace/api",
+            "main",
+        ],
+    );
+    let moved = f.root.join("moved checkout");
+    fs::rename(&checkout, &moved).unwrap();
+
+    let resume = || {
+        f.store
+            .resume_worktree_add(operation, &AtomicBool::new(false), |_| {})
+    };
+    assert!(resume().is_err());
+    assert_eq!(f.pending().len(), 1);
+    assert_eq!(fs::read(moved.join("tracked.txt")).unwrap(), b"seed");
+
+    fs::rename(moved, &checkout).unwrap();
+    git(
+        &f.bare,
+        &["worktree", "remove", "../../Example workspace/api"],
+    );
+    assert!(resume().is_err());
+    assert!(f.pending().is_empty());
+    f.confirm(f.review("main"));
+}
+
+#[path = "worktree_add/inspection.rs"]
+mod inspection;
+
+#[path = "worktree_add/local_creation.rs"]
+mod local_creation;
