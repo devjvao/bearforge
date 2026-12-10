@@ -183,8 +183,9 @@ fn invalid_repository_configuration_is_not_reported_as_an_unmanaged_folder() {
 
 #[test]
 fn protected_trust_entries_match_only_the_selected_directory_after_resets() {
-    let root = tempfile::tempdir().unwrap();
-    let repo = root.path().canonicalize().unwrap().join("trusted");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = root.join("trusted");
     let repo_text = local_clone::git_path(&repo).unwrap();
     let entries = |items: &[(&str, &str)]| {
         items
@@ -211,7 +212,7 @@ fn protected_trust_entries_match_only_the_selected_directory_after_resets() {
         &entries(&[("global", &dotted)]),
         &repo
     ));
-    let tree = format!("{}/*", local_clone::git_path(root.path()).unwrap());
+    let tree = format!("{}/*", local_clone::git_path(&root).unwrap());
     assert!(local_clone::trusted_directory(
         &entries(&[("global", &tree)]),
         &repo
@@ -233,19 +234,59 @@ fn local_upload_pack_trust_is_scoped_to_one_checkout() {
         .upload_trust_file(&source, b"global\0*\0")
         .unwrap()
         .unwrap();
-    let upload = |path: &Path, trusted: &tempfile::TempPath| {
+    let command_with_trust = |trusted: &tempfile::TempPath| {
         let mut command = git.isolated_command();
         command
             .current_dir(&root)
             .env("GIT_CONFIG_GLOBAL", trusted.as_os_str())
             .env("GIT_ALLOW_PROTOCOL", "file")
-            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        command
+    };
+    let trusted_paths = |trusted: &tempfile::TempPath| {
+        let mut command = command_with_trust(trusted);
+        command.args([
+            "config",
+            "--global",
+            "--null",
+            "--get-all",
+            "safe.directory",
+        ]);
+        String::from_utf8(Git::read_command(command, "config").unwrap())
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let upload = |path: &Path, trusted: &tempfile::TempPath| {
+        let mut command = command_with_trust(trusted);
+        command
             .args(["ls-remote", "--refs", "--"])
             .arg(local_clone::git_path(path).unwrap());
         Git::read_command(command, "ls-remote")
     };
+    let common_path = local_clone::git_path(&source.join(".git")).unwrap();
+    assert_eq!(
+        trusted_paths(&trusted),
+        [local_clone::git_path(&source).unwrap(), common_path.clone()]
+    );
     assert!(upload(&source, &trusted).is_ok());
-    assert!(upload(&peer, &trusted).is_err());
+
+    // Some Git versions allow upload-pack from any owner. Repository
+    // discovery still checks safe.directory when inspecting a local source.
+    let inspect = |path: &Path| {
+        let mut command = command_with_trust(&trusted);
+        command
+            .arg("-C")
+            .arg(path)
+            .args(["rev-parse", "--show-toplevel"])
+            .stderr(Stdio::piped());
+        Git::read_command_output(command, "rev-parse").unwrap()
+    };
+    assert!(inspect(&source).status.success());
+    let peer_result = inspect(&peer);
+    assert!(!peer_result.status.success());
+    assert!(String::from_utf8_lossy(&peer_result.stderr).contains("dubious ownership"));
 
     fixture_git(
         &source,
@@ -274,13 +315,20 @@ fn local_upload_pack_trust_is_scoped_to_one_checkout() {
         .upload_trust_file(&linked, b"global\0*\0")
         .unwrap()
         .unwrap();
+    let linked_path = local_clone::git_path(&linked).unwrap();
+    assert_eq!(
+        trusted_paths(&linked_trust),
+        [
+            linked_path.clone(),
+            common_path,
+            local_clone::git_path(&linked.join(".git")).unwrap()
+        ]
+    );
     assert!(upload(&linked, &linked_trust).is_ok());
-    let only_root = format!("global\0{}\0", local_clone::git_path(&linked).unwrap());
+    let only_root = format!("global\0{linked_path}\0");
     let limited = git
         .upload_trust_file(&linked, only_root.as_bytes())
         .unwrap()
         .unwrap();
-    let contents = fs::read_to_string(&limited).unwrap();
-    assert!(!contents.contains(&local_clone::git_path(&source).unwrap()));
-    assert!(upload(&linked, &limited).is_err());
+    assert_eq!(trusted_paths(&limited), [linked_path]);
 }
