@@ -1,0 +1,415 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createStorageSession } from '../frontend/storage-session.mjs';
+import { createWorkspaceSession, displayFolder, workspaceLibrary } from '../frontend/workspace-session.mjs';
+
+const existing = { id: 'existing', name: 'Existing', folder: 'D:\\Existing' };
+const created = { id: 'created', name: 'New workspace', folder: 'D:\\New workspace' };
+const review = { kind: 'empty', selectionId: 'new-folder', folder: created.folder };
+const loaded = workspace => ({ kind: 'managed', workspace });
+const emptyStatus = { rows: [], warnings: [] };
+
+test('the workspace library searches displayed names and folders and retains registry totals', () => {
+  const first = { ...existing, folder: '\\\\?\\D:\\Projects\\Review', worktreeCount: 1 };
+  const second = { ...created, worktreeCount: 3 };
+  const workspaces = [first, second];
+  for (const query of ['  exIsTing  ', 'D:\\PROJECTS\\review']) {
+    const library = workspaceLibrary(workspaces, query, first.id);
+    assert.deepEqual(library.results, [first]);
+    assert.equal(library.workspaceCount, 2);
+    assert.equal(library.worktreeCount, 4);
+    assert.equal(library.recent, undefined);
+  }
+  assert.deepEqual(workspaceLibrary(workspaces, 'absent', first.id).results, []);
+  assert.equal(workspaceLibrary(workspaces, '', second.id).recent, second);
+  assert.equal(workspaceLibrary(workspaces, '', 'stale-id').recent, undefined);
+});
+
+test('the most recent verified open survives restart without automatically opening the workspace', async () => {
+  const preferences = new Map();
+  const storage = { getItem: key => preferences.get(key) ?? null, setItem: (key, value) => preferences.set(key, value) };
+  const calls = [];
+  const saved = { ...existing, worktreeCount: 0 };
+  const invoke = async (command, args) => {
+    calls.push(command);
+    if (command === 'list_workspaces') return [saved];
+    if (command === 'open_workspace') {
+      if (args.workspaceId === existing.id) return existing;
+      throw new Error('The registered folder changed.');
+    }
+    return emptyStatus;
+  };
+  const first = createWorkspaceSession(invoke, undefined, storage);
+  await first.openRegistered(existing.id);
+  await first.openRegistered(created.id);
+  assert.equal(first.state.lastOpenedId, existing.id);
+
+  calls.length = 0;
+  const restarted = createWorkspaceSession(invoke, undefined, storage);
+  await restarted.loadWorkspaces();
+  assert.equal(restarted.state.lastOpenedId, existing.id);
+  assert.equal(restarted.state.workspace, null);
+  assert.equal(workspaceLibrary(restarted.state.workspaces, '', restarted.state.lastOpenedId).recent, saved);
+  assert.deepEqual(calls, ['list_workspaces']);
+});
+
+test('a completed creation or verified folder pick is recent even if preference storage is unavailable', async () => {
+  const storage = {
+    getItem() { throw new Error('Storage blocked'); },
+    setItem() { throw new Error('Storage blocked'); },
+  };
+  const picks = [loaded(existing), review];
+  const session = createWorkspaceSession(async command => {
+    if (command === 'choose_workspace_folder') return picks.shift();
+    if (command === 'confirm_workspace_creation') return created;
+    return emptyStatus;
+  }, undefined, storage);
+  assert.equal(session.state.lastOpenedId, null);
+  await session.choose();
+  assert.equal(session.state.lastOpenedId, existing.id);
+  await session.choose();
+  assert.equal(session.state.lastOpenedId, existing.id);
+  await session.confirmCreation();
+  assert.equal(session.state.lastOpenedId, created.id);
+});
+
+test('the latest registry load controls the displayed library', async () => {
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const responses = [first.promise, second.promise];
+  const session = createWorkspaceSession(() => responses.shift());
+  const oldLoad = session.loadWorkspaces();
+  const newLoad = session.loadWorkspaces();
+  second.resolve([created]);
+  await newLoad;
+  first.reject(new Error('Old registry error'));
+  await oldLoad;
+  assert.deepEqual(session.state.workspaces, [created]);
+  assert.equal(session.state.listError, '');
+  assert.equal(session.state.listing, false);
+});
+
+test('recent attention contains only actual non-clean worktree observations', async () => {
+  const changed = { id: 'changed', status: 'dirty' };
+  const behind = { id: 'behind', status: 'clean', behind: 2 };
+  const responses = [
+    { rows: [{ id: 'healthy', status: 'clean', behind: 0 }, { id: 'future', status: 'unknown' }, changed, behind], warnings: [] },
+    new Error('Could not inspect workspace'),
+  ];
+  const session = createWorkspaceSession(async command => {
+    if (command === 'open_workspace') return existing;
+    const next = responses.shift();
+    if (next instanceof Error) throw next;
+    return next;
+  });
+  await session.openRegistered(existing.id);
+  assert.deepEqual(session.state.recentAttention, [changed, behind]);
+  session.closeWorkspace();
+  assert.deepEqual(session.state.recentAttention, [changed, behind]);
+  await session.openRegistered(existing.id);
+  assert.deepEqual(session.state.recentAttention, []);
+});
+
+test('a failed reopen removes attention observations for an unverified recent workspace', async () => {
+  const opens = [existing, new Error('The registered folder changed.')];
+  const session = createWorkspaceSession(async command => {
+    if (command !== 'open_workspace') return { rows: [{ id: 'checkout', status: 'dirty' }], warnings: [] };
+    const next = opens.shift();
+    if (next instanceof Error) throw next;
+    return next;
+  });
+  await session.openRegistered(existing.id);
+  assert.equal(session.state.recentAttention.length, 1);
+  session.closeWorkspace();
+  await session.openRegistered(existing.id);
+  assert.equal(session.state.lastOpenedId, existing.id);
+  assert.deepEqual(session.state.recentAttention, []);
+});
+
+test('saved workspaces load without inspecting worktrees and open by registered ID', async () => {
+  const calls = [];
+  const saved = { ...existing, worktreeCount: 1 };
+  const session = createWorkspaceSession(async (command, args) => {
+    calls.push([command, args]);
+    if (command === 'list_workspaces') return [saved];
+    if (command === 'open_workspace') return existing;
+    return emptyStatus;
+  });
+
+  await session.loadWorkspaces();
+  assert.deepEqual(session.state.workspaces, [saved]);
+  assert.deepEqual(calls, [['list_workspaces', undefined]]);
+
+  await session.openRegistered(existing.id);
+  assert.deepEqual(session.state.workspace, existing);
+  assert.deepEqual(calls.slice(1), [
+    ['open_workspace', { workspaceId: existing.id }],
+    ['workspace_status', { workspaceId: existing.id }],
+  ]);
+});
+
+test('returning to the workspace list discards an in-flight open', async () => {
+  let finishOpen;
+  const calls = [];
+  const session = createWorkspaceSession((command) => {
+    calls.push(command);
+    return new Promise(resolve => { finishOpen = resolve; });
+  });
+
+  const opening = session.openRegistered(existing.id);
+  session.closeWorkspace();
+  finishOpen(existing);
+  await opening;
+  assert.equal(session.state.workspace, null);
+  assert.equal(session.state.lastOpenedId, null);
+  assert.equal(session.state.openingId, null);
+  assert.deepEqual(calls, ['open_workspace']);
+});
+
+test('a workspace that fails identity verification remains in the list with an error', async () => {
+  const saved = { ...existing, worktreeCount: 0 };
+  const session = createWorkspaceSession(async (command) => {
+    if (command === 'list_workspaces') return [saved];
+    assert.equal(command, 'open_workspace');
+    throw new Error('The registered folder changed.');
+  });
+
+  await session.loadWorkspaces();
+  await session.openRegistered(existing.id);
+  assert.equal(session.state.workspace, null);
+  assert.deepEqual(session.state.workspaces, [saved]);
+  assert.equal(session.state.notice, 'The registered folder changed.');
+});
+
+test('workspace paths display standard drive and UNC spelling', () => {
+  assert.equal(displayFolder('\\\\?\\D:\\Projects\\Review'), 'D:\\Projects\\Review');
+  assert.equal(displayFolder('\\\\?\\UNC\\share\\workspace'), '\\\\share\\workspace');
+  assert.equal(displayFolder('D:\\Projects\\Review'), 'D:\\Projects\\Review');
+});
+
+test('choosing an empty folder asks for a separate creation confirmation', async () => {
+  const calls = [];
+  const session = createWorkspaceSession(async (command, args) => {
+    calls.push([command, args]);
+    if (command === 'choose_workspace_folder') return review;
+    if (command === 'confirm_workspace_creation') return created;
+    return emptyStatus;
+  });
+
+  await session.choose();
+  assert.equal(session.state.workspace, null);
+  assert.equal(session.state.review?.folder, created.folder);
+  assert.deepEqual(calls.map(([command]) => command), ['choose_workspace_folder']);
+
+  await session.confirmCreation();
+  assert.equal(session.state.review, null);
+  assert.deepEqual(session.state.workspace, created);
+  assert.deepEqual(calls.slice(1), [
+    ['confirm_workspace_creation', { selectionId: 'new-folder' }],
+    ['workspace_status', { workspaceId: 'created' }],
+  ]);
+});
+
+test('picker cancellation, refusal, and failure retain the open workspace', async () => {
+  const picks = [loaded(existing), { kind: 'cancelled' }, { kind: 'unmanagedNonempty' }, new Error('Access denied')];
+  const session = createWorkspaceSession(async command => {
+    if (command === 'workspace_status') return emptyStatus;
+    const next = picks.shift();
+    if (next instanceof Error) throw next;
+    return next;
+  });
+
+  await session.choose();
+  await session.choose();
+  assert.equal(session.state.workspace?.id, 'existing');
+
+  await session.choose();
+  assert.equal(session.state.workspace?.id, 'existing');
+  assert.match(session.state.notice, /Choose an empty folder/);
+  assert.equal(session.state.review, null);
+
+  await session.choose();
+  assert.equal(session.state.workspace?.id, 'existing');
+  assert.match(session.state.notice, /Access denied/);
+});
+
+test('canceling creation invalidates the pending review', async () => {
+  const calls = [];
+  const session = createWorkspaceSession(async (command, args) => {
+    calls.push([command, args]);
+    if (command === 'choose_workspace_folder') return review;
+  });
+
+  await session.choose();
+  await session.cancelCreation();
+  await session.confirmCreation();
+
+  assert.equal(session.state.review, null);
+  assert.equal(session.state.workspace, null);
+  assert.deepEqual(calls.slice(1), [['cancel_workspace_creation', { selectionId: 'new-folder' }]]);
+});
+
+test('a rejected confirmation leaves the current workspace available', async () => {
+  const picks = [loaded(existing), review];
+  const session = createWorkspaceSession(async command => {
+    if (command === 'choose_workspace_folder') return picks.shift();
+    if (command === 'confirm_workspace_creation') throw new Error('The folder is no longer empty');
+    return emptyStatus;
+  });
+
+  await session.choose();
+  await session.choose();
+  await session.confirmCreation();
+
+  assert.equal(session.state.workspace?.id, 'existing');
+  assert.match(session.state.notice, /no longer empty/);
+  assert.equal(session.state.review, null);
+});
+
+test('an earlier workspace status cannot replace the current workspace rows or warnings', async () => {
+  const picks = [loaded(existing), loaded(created)];
+  const oldStatus = Promise.withResolvers();
+  const session = createWorkspaceSession(async (command, args) => {
+    if (command === 'choose_workspace_folder') return picks.shift();
+    if (args.workspaceId === 'existing') return oldStatus.promise;
+    return { rows: [{ id: 'new-repository' }], warnings: [] };
+  });
+
+  await session.choose();
+  await session.choose();
+  oldStatus.resolve({ rows: [{ id: 'old-repository', status: 'dirty' }], warnings: ['Old warning'] });
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(session.state.workspace?.id, 'created');
+  assert.deepEqual(session.state.rows, [{ id: 'new-repository' }]);
+  assert.deepEqual(session.state.warnings, []);
+  assert.deepEqual(session.state.recentAttention, []);
+  assert.equal(session.state.loading, false);
+});
+
+const storageReview = { token: 'review-token', folder: 'D:\\Bare' };
+const configured = { kind: 'verified', folder: storageReview.folder };
+
+test('a folder selection needs explicit confirmation before it becomes the saved storage setting', async () => {
+  let saved = { kind: 'unconfigured' };
+  const confirmations = [];
+  const invoke = async (command, args) => {
+    if (command === 'get_bare_storage') return saved;
+    if (command === 'choose_bare_storage') return storageReview;
+    assert.equal(command, 'confirm_bare_storage');
+    confirmations.push(args);
+    saved = configured;
+    return saved;
+  };
+  const storage = createStorageSession(invoke);
+  await storage.load();
+  await storage.choose();
+  assert.deepEqual(storage.state.review, storageReview);
+  assert.deepEqual(storage.state.status, { kind: 'unconfigured' });
+  assert.deepEqual(confirmations, []);
+
+  await Promise.all([storage.confirm(), storage.confirm()]);
+  assert.deepEqual(confirmations, [{ token: storageReview.token }]);
+  assert.equal(storage.state.review, null);
+  const restarted = createStorageSession(invoke);
+  await restarted.load();
+  assert.deepEqual(restarted.state.status, configured);
+});
+
+test('canceling the picker or the review keeps the saved storage folder', async () => {
+  const selections = [null, storageReview];
+  const canceled = [];
+  const storage = createStorageSession(async (command, args) => {
+    if (command === 'get_bare_storage') return configured;
+    if (command === 'choose_bare_storage') return selections.shift();
+    assert.equal(command, 'cancel_bare_storage');
+    canceled.push(args);
+  });
+  await storage.load();
+  await storage.choose();
+  assert.equal(storage.state.review, null);
+  await storage.choose();
+  await storage.cancel();
+  await storage.confirm();
+  assert.deepEqual(canceled, [{ token: storageReview.token }]);
+  assert.deepEqual(storage.state.status, configured);
+  assert.equal(storage.state.review, null);
+});
+
+test('a rejected storage confirmation discards the review and shows the failure alongside the prior setting', async () => {
+  const failure = 'The selected directory has changed.';
+  const storage = createStorageSession(async command => {
+    if (command === 'get_bare_storage') return configured;
+    if (command === 'choose_bare_storage') return { token: 'other-folder', folder: 'E:\\New' };
+    assert.equal(command, 'confirm_bare_storage');
+    throw { code: 'replaced', message: failure };
+  });
+  await storage.load();
+  await storage.choose();
+  await storage.confirm();
+  assert.equal(storage.state.review, null);
+  assert.equal(storage.state.error, failure);
+  assert.deepEqual(storage.state.status, configured);
+});
+
+test('a later storage check remains authoritative after an older request or a retry', async () => {
+  const first = Promise.withResolvers();
+  const missing = { kind: 'unavailable', folder: 'D:\\Bare', detail: 'The saved folder is missing.' };
+  const reads = [() => first.promise, () => missing, () => { throw new Error('Registry is busy.'); }, () => configured];
+  const storage = createStorageSession(async command => {
+    assert.equal(command, 'get_bare_storage');
+    return reads.shift()();
+  });
+  const slow = storage.load();
+  await storage.load();
+  first.resolve(configured);
+  await slow;
+  assert.deepEqual(storage.state.status, missing);
+  await storage.load();
+  assert.equal(storage.state.status.folder, missing.folder);
+  assert.equal(storage.state.error, 'Registry is busy.');
+  await storage.load();
+  assert.deepEqual(storage.state.status, configured);
+  assert.equal(storage.state.error, '');
+});
+
+test('a stale confirmation shows the storage folder saved by another process and the confirmation error', async () => {
+  const failure = 'Storage changed after the folder review.';
+  const other = { kind: 'verified', folder: 'E:\\SavedElsewhere' };
+  let saved = configured;
+  const storage = createStorageSession(async command => {
+    if (command === 'get_bare_storage') return saved;
+    if (command === 'choose_bare_storage') return storageReview;
+    assert.equal(command, 'confirm_bare_storage');
+    throw new Error(failure);
+  });
+  await storage.load();
+  await storage.choose();
+  saved = other;
+  await storage.confirm();
+  assert.equal(storage.state.review, null);
+  assert.deepEqual(storage.state.status, other);
+  assert.equal(storage.state.error, failure);
+});
+
+test('when verification after a rejected save fails, both errors are visible and Check again can recover', async () => {
+  const recovered = { kind: 'unconfigured' };
+  const reads = [() => configured, () => { throw new Error('Registry temporarily unreadable.'); }, () => recovered];
+  const storage = createStorageSession(async command => {
+    if (command === 'get_bare_storage') return reads.shift()();
+    if (command === 'choose_bare_storage') return storageReview;
+    assert.equal(command, 'confirm_bare_storage');
+    throw new Error('Storage changed after the folder review.');
+  });
+  await storage.load();
+  await storage.choose();
+  await storage.confirm();
+  assert.equal(storage.state.readFailed, true);
+  assert.match(storage.state.error, /Storage changed after the folder review/);
+  assert.match(storage.state.error, /Registry temporarily unreadable/);
+  assert.deepEqual(storage.state.status, configured);
+  await storage.load();
+  assert.equal(storage.state.readFailed, false);
+  assert.equal(storage.state.error, '');
+  assert.deepEqual(storage.state.status, recovered);
+});

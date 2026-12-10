@@ -1,0 +1,377 @@
+mod https_probe;
+mod local_clone;
+mod remote_clone;
+mod worktree;
+use crate::connections::GitGrantBinding;
+pub(crate) use https_probe::{probe_anonymous_https, probe_authenticated_https};
+pub(crate) use remote_clone::{RemoteUrl, verify_https_access};
+pub(crate) use worktree::ReviewedOriginBranch;
+
+use std::{
+    ffi::OsStr,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+use wait_timeout::ChildExt;
+
+const OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(40);
+
+pub struct Git(PathBuf, Option<(PathBuf, GitGrantBinding)>);
+
+#[derive(Default)]
+pub struct Observation {
+    pub branch: String,
+    pub head: String,
+    pub detached: bool,
+    pub changes: usize,
+    pub ahead: Option<u32>,
+    pub behind: Option<u32>,
+}
+
+impl Git {
+    pub fn find() -> Option<Self> {
+        let name = if cfg!(windows) { "git.exe" } else { "git" };
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join(name))
+            .find(|candidate| candidate.is_file())
+            .map(|program| Self(program, None))
+    }
+
+    pub(crate) fn with_grant(&self, data: &Path, grant: Option<&GitGrantBinding>) -> Self {
+        Self(self.0.clone(), grant.map(|g| (data.to_owned(), g.clone())))
+    }
+
+    pub(crate) fn verify_worktree_paths(&self, checkout: &Path, bare: &Path) -> Result<(), String> {
+        let data = self.inspect_clone(
+            checkout,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                "--show-toplevel",
+            ],
+        )?;
+        let paths = std::str::from_utf8(&data)
+            .map_err(|_| "Git returned non-UTF-8 checkout paths.".to_owned())?;
+        let (common, top) = strip_line_end(paths)
+            .split_once('\n')
+            .filter(|(_, top)| !top.contains('\n'))
+            .ok_or_else(|| "Git did not return both managed checkout paths.".to_owned())?;
+        if !same_directory(Path::new(common.trim_end_matches('\r')), bare)? {
+            return Err("The checkout points to another bare repository.".to_owned());
+        }
+        if !same_directory(Path::new(top), checkout)? {
+            return Err("The mapped folder is not the root of this Git worktree.".to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn checked_out_branch_name(&self, checkout: &Path) -> Result<String, String> {
+        let output = self.inspect_clone(checkout, &["symbolic-ref", "--quiet", "HEAD"])
+            .map_err(|_| "The checkout has no attached branch. Check out a branch to inspect pull requests.")?;
+        let reference =
+            std::str::from_utf8(&output).map_err(|_| "Git returned an unreadable branch name.")?;
+        strip_line_end(reference)
+            .strip_prefix("refs/heads/")
+            .filter(|branch| !branch.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "HEAD does not point to a local branch.".into())
+    }
+
+    pub fn status(&self, checkout: &Path) -> Result<Observation, String> {
+        // Status may call clean/process drivers to compare modified files. Keep
+        // Git's attribute matching, but fail closed if conversion is needed.
+        let mut config = self.command();
+        config.arg("-C").arg(checkout).args([
+            "config",
+            "--null",
+            "--includes",
+            "--get-regexp",
+            r"^filter\..*\.(clean|process)$",
+        ]);
+        let configured = Self::read_command_output(config, "config")?;
+        if !configured.status.success() && configured.status.code() != Some(1) {
+            return Err("Could not verify Git filters for read-only status.".into());
+        }
+        // Git reads configs in precedence order. A later empty command disables
+        // that driver even when an inherited configuration defined an executable.
+        let mut drivers = std::collections::BTreeMap::<&str, (bool, bool)>::new();
+        for entry in configured
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            let mut fields = entry.splitn(2, |&byte| byte == b'\n');
+            let (driver, setting) = fields
+                .next()
+                .and_then(|key| std::str::from_utf8(key).ok())
+                .and_then(|key| key.rsplit_once('.'))
+                .filter(|(driver, _)| driver.starts_with("filter.") && !driver.contains('='))
+                .ok_or("Could not safely disable a configured Git filter.")?;
+            let enabled = fields.next().is_some_and(|command| !command.is_empty());
+            let (clean, process) = drivers.entry(driver).or_default();
+            match setting {
+                "clean" => *clean = enabled,
+                "process" => *process = enabled,
+                _ => return Err("Could not safely disable a configured Git filter.".into()),
+            }
+        }
+
+        let mut command = self.command();
+        command.arg("-C").arg(checkout);
+        for (driver, (clean, process)) in drivers {
+            if !clean && !process {
+                continue;
+            }
+            for setting in ["clean=", "process=", "required=true"] {
+                command.arg("-c").arg(format!("{driver}.{setting}"));
+            }
+        }
+        command
+            .args([
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--branch",
+                "--no-renames",
+                "--untracked-files=normal",
+                // Report parent index changes to gitlinks without scanning nested working files.
+                "--ignore-submodules=dirty",
+            ])
+            .stderr(Stdio::piped());
+        let output = Self::read_command_output(command, "status")?;
+        if !output.status.success() {
+            if output
+                .stderr
+                .windows(b"clean filter '".len())
+                .any(|s| s == b"clean filter '")
+            {
+                return Err(
+                    "Read-only status requires an external Git content filter for this checkout."
+                        .into(),
+                );
+            }
+            return Err(format!("Git status failed ({}).", output.status));
+        }
+        parse_status(&output.stdout)
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.0);
+        command.args([
+            "--no-pager",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+            command.args(["-c", "core.longpaths=true"]);
+        }
+        for (key, _) in std::env::vars_os() {
+            if is_git_environment(&key) {
+                command.env_remove(key);
+            }
+        }
+        command
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            // Git errors can contain configuration and remote details.
+            .stderr(Stdio::null());
+
+        command
+    }
+
+    fn read_command(command: Command, operation: &str) -> Result<Vec<u8>, String> {
+        let output = Self::read_command_output(command, operation)?;
+        if !output.status.success() {
+            return Err(format!("Git {operation} failed ({}).", output.status));
+        }
+        Ok(output.stdout)
+    }
+
+    fn read_command_output(command: Command, operation: &str) -> Result<GitOutput, String> {
+        Self::read_command_input(command, operation, None)
+    }
+
+    fn read_command_input(
+        command: Command,
+        operation: &str,
+        input: Option<&[u8]>,
+    ) -> Result<GitOutput, String> {
+        let (status, stdout, stderr) =
+            Self::read_command_with(command, operation, input, |reader| {
+                read_output(reader, OUTPUT_LIMIT + 1)
+            })?;
+        if stdout.len() as u64 > OUTPUT_LIMIT {
+            return Err(format!(
+                "Git {operation} output exceeds the inspection limit."
+            ));
+        }
+        Ok(GitOutput {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    fn read_command_with<T: Send + 'static>(
+        mut command: Command,
+        operation: &str,
+        input: Option<&[u8]>,
+        read_stdout: impl FnOnce(std::process::ChildStdout) -> io::Result<T> + Send + 'static,
+    ) -> Result<(std::process::ExitStatus, T, Vec<u8>), String> {
+        if input.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        let (mut child, group) = local_clone::spawn_group(&mut command)
+            .map_err(|error| format!("Could not start Git: {error}"))?;
+        if let Some(bytes) = input {
+            // Callers supply a bounded ref transaction before Git writes any output.
+            if child
+                .stdin
+                .take()
+                .expect("stdin pipe was requested")
+                .write_all(bytes)
+                .is_err()
+            {
+                drop(group);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Could not send Git {operation} input."));
+            }
+        }
+        let reader = child.stdout.take().expect("stdout pipe was requested");
+        let output = std::thread::spawn(move || read_stdout(reader));
+        let diagnostic = child
+            .stderr
+            .take()
+            .map(|reader| std::thread::spawn(move || read_output(reader, 1024)));
+        let status = match child.wait_timeout(GIT_TIMEOUT) {
+            Ok(Some(status)) => status,
+            response => {
+                drop(group);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match response {
+                    Ok(None) => format!("Git {operation} timed out."),
+                    Err(error) => format!("Could not wait for Git {operation}: {error}"),
+                    Ok(Some(_)) => unreachable!(),
+                });
+            }
+        };
+        // A helper can inherit stdout/stderr from an exited Git launcher.
+        // Close the group before joining the pipe readers.
+        drop(group);
+        let bytes = output
+            .join()
+            .map_err(|_| "Git output reader stopped.".to_owned())?
+            .map_err(|error| format!("Could not read Git {operation} output: {error}"))?;
+        let stderr = match diagnostic {
+            Some(reader) => reader
+                .join()
+                .map_err(|_| "Git error reader stopped.".to_owned())?
+                .map_err(|_| "Could not read Git diagnostics.".to_owned())?,
+            None => Vec::new(),
+        };
+        Ok((status, bytes, stderr))
+    }
+}
+
+fn is_git_environment(key: &OsStr) -> bool {
+    let key = key.to_string_lossy();
+    key.get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_"))
+}
+
+struct GitOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    // Read only for classifying known Git errors. Never send raw diagnostics to the UI.
+    stderr: Vec<u8>,
+}
+
+fn read_output(mut reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.by_ref().take(limit).read_to_end(&mut bytes)?;
+    io::copy(&mut reader, &mut io::sink())?;
+    Ok(bytes)
+}
+
+fn same_directory(actual: &Path, expected: &Path) -> Result<bool, String> {
+    if !actual.is_absolute() {
+        return Ok(false);
+    }
+    let real = |path: &Path| {
+        path.canonicalize()
+            .map_err(|error| format!("Could not resolve {}: {error}", path.display()))
+    };
+    Ok(real(actual)? == real(expected)?)
+}
+
+fn strip_line_end(value: &str) -> &str {
+    value
+        .strip_suffix("\r\n")
+        .or_else(|| value.strip_suffix('\n'))
+        .unwrap_or(value)
+}
+
+fn parse_status(output: &[u8]) -> Result<Observation, String> {
+    let mut observation = Observation::default();
+    let mut branch_seen = false;
+    let mut head_seen = false;
+    let mut records = output.split(|&byte| byte == 0);
+    while let Some(record) = records.next() {
+        if let Some(value) = record.strip_prefix(b"# branch.head ") {
+            branch_seen = true;
+            observation.detached = value == b"(detached)";
+            if !observation.detached {
+                observation.branch = String::from_utf8_lossy(value).into_owned();
+            }
+        } else if let Some(value) = record.strip_prefix(b"# branch.oid ") {
+            head_seen = true;
+            if value != b"(initial)" {
+                observation.head = String::from_utf8_lossy(value).into_owned();
+            }
+        } else if let Some(value) = record.strip_prefix(b"# branch.ab ") {
+            let counts = String::from_utf8_lossy(value);
+            if let Some((ahead, behind)) = counts.split_once(' ') {
+                observation.ahead = ahead.strip_prefix('+').and_then(|count| count.parse().ok());
+                observation.behind = behind
+                    .strip_prefix('-')
+                    .and_then(|count| count.parse().ok());
+            }
+        } else if record.starts_with(b"2 ") {
+            observation.changes += 1;
+            // Rename records store the original path in a second NUL field.
+            records.next();
+        } else if [b"1 ", b"u ", b"? "]
+            .iter()
+            .any(|prefix| record.starts_with(*prefix))
+        {
+            observation.changes += 1;
+        }
+    }
+    if !branch_seen || !head_seen {
+        return Err("Git status did not return a checkout branch and object ID.".to_owned());
+    }
+    Ok(observation)
+}
+
+#[cfg(test)]
+mod clone_tests;

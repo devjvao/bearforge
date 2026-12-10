@@ -1,0 +1,394 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    bare_storage::StorageBinding,
+    storage,
+    workspace::{WorkspaceError, overlaps},
+};
+
+const SCHEMA_VERSION: u32 = 1;
+const MAX_STATE: u64 = 2 * 1024 * 1024;
+const STATE_FILE: &str = "state.json";
+
+pub(crate) struct RegistryLock(File);
+
+impl Drop for RegistryLock {
+    fn drop(&mut self) {
+        // On Unix a concurrent fork can retain the same open file description
+        // until exec. End the mutation's lock even if that duplicate is open.
+        let _ = self.0.unlock();
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Registry {
+    schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bare_storage: Option<StorageBinding>,
+    pub workspaces: BTreeMap<String, WorkspaceRecord>,
+    repositories: BTreeMap<String, RepositoryRecord>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceRecord {
+    pub folder: PathBuf,
+    pub identity: storage::DirectoryIdentity,
+    pub members: BTreeMap<String, MemberRecord>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MemberRecord {
+    pub branch: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RepositoryRecord {
+    origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<storage::DirectoryIdentity>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            bare_storage: None,
+            workspaces: BTreeMap::new(),
+            repositories: BTreeMap::new(),
+        }
+    }
+}
+
+impl Registry {
+    pub fn repository_ids(&self) -> impl Iterator<Item = &String> {
+        self.repositories.keys()
+    }
+
+    pub fn repository_origin(&self, id: &str) -> Option<&str> {
+        self.repositories
+            .get(id)
+            .map(|record| record.origin.as_str())
+    }
+
+    pub fn repository_connection_id(&self, id: &str) -> Option<&str> {
+        self.repositories.get(id)?.connection_id.as_deref()
+    }
+
+    pub fn verify_repository_identity(
+        &self,
+        id: &str,
+        observed: &storage::DirectoryIdentity,
+    ) -> Result<(), WorkspaceError> {
+        let record = self
+            .repositories
+            .get(id)
+            .ok_or_else(|| invalid_state("This repository is no longer registered."))?;
+        if record
+            .identity
+            .as_ref()
+            .is_some_and(|saved| saved != observed)
+        {
+            return Err(WorkspaceError::new(
+                "repository_changed",
+                "The managed bare repository was replaced. Restore its registered folder before continuing.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn register_repository(
+        &mut self,
+        id: String,
+        origin: String,
+        identity: storage::DirectoryIdentity,
+        connection_id: Option<String>,
+    ) {
+        self.repositories.insert(
+            id,
+            RepositoryRecord {
+                origin,
+                connection_id,
+                identity: Some(identity),
+            },
+        );
+    }
+
+    /// Budget the entire selection before cloning allocates directory identities.
+    pub(crate) fn check_clone_capacity<'a>(
+        &self,
+        rows: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a str>)>,
+    ) -> Result<(), WorkspaceError> {
+        let mut projected = self.clone();
+        let largest_identity = storage::DirectoryIdentity {
+            volume: u64::MAX,
+            file: u64::MAX,
+            created: u64::MAX,
+        };
+        for (id, origin, connection) in rows {
+            projected.register_repository(
+                id.into(),
+                origin.into(),
+                largest_identity.clone(),
+                connection.map(str::to_owned),
+            );
+        }
+        projected.encoded().map(drop)
+    }
+
+    pub(crate) fn encoded(&self) -> Result<Vec<u8>, WorkspaceError> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|error| {
+            invalid_state(format!(
+                "The workspace registry could not be saved ({error})."
+            ))
+        })?;
+        if bytes.len() as u64 > MAX_STATE {
+            return Err(WorkspaceError::new(
+                "registry_capacity",
+                "The workspace registry has insufficient space within its 2 MiB limit.",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    pub fn read(data_dir: &Path) -> Result<Self, WorkspaceError> {
+        Self::read_with_revision(data_dir).map(|(registry, _)| registry)
+    }
+
+    pub fn read_with_revision(data_dir: &Path) -> Result<(Self, Vec<u8>), WorkspaceError> {
+        let read = || -> io::Result<Option<Vec<u8>>> {
+            match storage::check_directory_chain(data_dir) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            }
+            let path = data_dir.join(STATE_FILE);
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            storage::require_regular_file(&metadata)?;
+            let mut options = OpenOptions::new();
+            options.read(true);
+            storage::protect_against_reparse(&mut options);
+            let file = options.open(&path)?;
+            storage::require_regular_file(&file.metadata()?)?;
+            let mut bytes = Vec::new();
+            file.take(MAX_STATE + 1).read_to_end(&mut bytes)?;
+            Ok(Some(bytes))
+        };
+        let Some(bytes) = read().map_err(storage_error)? else {
+            return Ok((Self::default(), Vec::new()));
+        };
+        if bytes.len() as u64 > MAX_STATE {
+            return Err(invalid_state("The workspace registry exceeds 2 MiB."));
+        }
+        let registry: Self = serde_json::from_slice(&bytes).map_err(|error| {
+            invalid_state(format!(
+                "The workspace registry could not be read ({error})."
+            ))
+        })?;
+        registry.validate()?;
+        Ok((registry, bytes))
+    }
+
+    fn validate(&self) -> Result<(), WorkspaceError> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(invalid_state(
+                "The workspace registry has an unsupported schema.",
+            ));
+        }
+        if let Some(storage) = &self.bare_storage
+            && (!storage.folder.is_absolute()
+                || storage
+                    .folder
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                || self.workspaces.values().any(|workspace| {
+                    workspace.identity == storage.identity
+                        || overlaps(&workspace.folder, &storage.folder)
+                }))
+        {
+            return Err(invalid_state(
+                "The workspace registry contains an invalid bare storage folder.",
+            ));
+        }
+        let mut folders = BTreeSet::new();
+        let mut identities = BTreeSet::new();
+        for workspace in self.workspaces.values() {
+            let folder = workspace.folder.as_os_str();
+            #[cfg(windows)]
+            let folder = folder.to_ascii_lowercase();
+            if !workspace.folder.is_absolute()
+                || workspace
+                    .folder
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                || !folders.insert(folder)
+                || !identities.insert(&workspace.identity)
+            {
+                return Err(invalid_state(
+                    "The workspace registry contains an invalid or duplicate folder claim.",
+                ));
+            }
+            if workspace.members.iter().any(|(repository, member)| {
+                !self.repositories.contains_key(repository) || member.branch.is_empty()
+            }) {
+                return Err(invalid_state(
+                    "The workspace registry contains an invalid repository membership.",
+                ));
+            }
+        }
+        if self.repositories.iter().any(|(id, repository)| {
+            !valid_repository_id(id)
+                || repository.origin.is_empty()
+                || repository.connection_id.as_ref().is_some_and(|id| {
+                    !valid_uuid(id)
+                        || !crate::git::RemoteUrl::parse(&repository.origin)
+                            .is_ok_and(|u| u.is_https())
+                })
+        }) {
+            return Err(invalid_state(
+                "The workspace registry contains an invalid repository record.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn lock(data_dir: &Path) -> Result<RegistryLock, WorkspaceError> {
+        storage::ensure_state_directory(data_dir).map_err(storage_error)?;
+        let path = data_dir.join("mutation.lock");
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => storage::require_regular_file(&metadata).map_err(storage_error)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(storage_error(error)),
+        }
+        let file = storage::lock_options().open(&path).map_err(storage_error)?;
+        storage::require_regular_file(&file.metadata().map_err(storage_error)?)
+            .map_err(storage_error)?;
+        match file.try_lock() {
+            Ok(()) => Ok(RegistryLock(file)),
+            Err(TryLockError::WouldBlock) => Err(WorkspaceError::new(
+                "registry_busy",
+                "Another Bearforge window is updating the workspace registry. Try again.",
+            )),
+            Err(TryLockError::Error(error)) => Err(storage_error(error)),
+        }
+    }
+
+    pub fn publish(
+        &self,
+        data_dir: &Path,
+        verify_folder: impl FnOnce() -> Result<(), WorkspaceError>,
+    ) -> Result<(), WorkspaceError> {
+        self.publish_with_sync(data_dir, verify_folder, storage::sync_directory)
+    }
+
+    fn publish_with_sync(
+        &self,
+        data_dir: &Path,
+        verify_folder: impl FnOnce() -> Result<(), WorkspaceError>,
+        sync: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(), WorkspaceError> {
+        let bytes = self.encoded()?;
+        let mut file = tempfile::NamedTempFile::new_in(data_dir).map_err(storage_error)?;
+        file.write_all(&bytes).map_err(storage_error)?;
+        file.as_file().sync_all().map_err(storage_error)?;
+        verify_folder()?;
+        file.persist(data_dir.join(STATE_FILE))
+            .map_err(|error| storage_error(error.error))?;
+        sync(data_dir).map_err(storage_error)
+    }
+}
+
+pub(crate) fn valid_uuid(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id)
+}
+
+pub(crate) fn valid_repository_id(id: &str) -> bool {
+    let is_lower_or_digit = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let base = id.split('.').next().unwrap_or_default();
+    let reserved = matches!(base, "con" | "prn" | "aux" | "nul" | "repos")
+        || ((base.starts_with("com") || base.starts_with("lpt"))
+            && base.len() == 4
+            && base.as_bytes()[3].is_ascii_digit());
+    !reserved
+        && id.len() <= 64
+        && !id.ends_with('.')
+        && id.bytes().next().is_some_and(is_lower_or_digit)
+        && id
+            .bytes()
+            .all(|byte| is_lower_or_digit(byte) || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn invalid_state(message: impl Into<String>) -> WorkspaceError {
+    WorkspaceError::new("invalid_registry", message)
+}
+
+fn storage_error(error: io::Error) -> WorkspaceError {
+    WorkspaceError::new(
+        "registry_io",
+        format!("Could not access the workspace registry ({error})."),
+    )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_lock_releases_while_a_fork_holds_the_old_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = Registry::lock(dir.path()).unwrap();
+        // dup and fork both retain the same open file description until
+        // the child executes Git and its close-on-exec descriptors close.
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(Registry::lock(dir.path()).is_err());
+        drop(lock);
+        let next =
+            Registry::lock(dir.path()).expect("the completed mutation must release the lock");
+        drop(inherited);
+        assert!(
+            Registry::lock(dir.path()).is_err(),
+            "the new writer still owns its lock"
+        );
+        drop(next);
+        assert!(Registry::lock(dir.path()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn registry_publication_reports_a_failed_directory_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let err = Registry::default()
+            .publish_with_sync(
+                &data,
+                || Ok(()),
+                |dir| {
+                    assert_eq!(dir, data);
+                    assert!(dir.join(STATE_FILE).is_file());
+                    Err(io::Error::other("injected registry directory sync failure"))
+                },
+            )
+            .expect_err("a visible rename can still fail durability");
+        assert!(err.to_string().contains("injected registry"));
+    }
+}

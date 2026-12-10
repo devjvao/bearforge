@@ -1,8 +1,5 @@
 <h1 id="bearforge">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/bearforge-curled-logo-dark.svg">
-    <img src="docs/brand/bearforge-curled-logo.svg" width="316" alt="Bearforge">
-  </picture>
+  <img src="docs/design/brand/bearforge-curled-logo-dark.svg" width="329" alt="Bearforge">
 </h1>
 
 Manage related Git repositories in named workspaces, with a CLI and terminal

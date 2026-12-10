@@ -1,0 +1,216 @@
+const nonemptyWarning = 'This folder contains files and could not be opened as a Bearforge workspace. Choose an empty folder for your workspace. Use Bearforge to clone your repositories into its managed storage, then add them to the workspace.';
+const recentKey = 'bearforge.lastOpenedWorkspace';
+const attentionStatuses = new Set(['dirty', 'missing', 'drift', 'error', 'unavailable']);
+
+export function displayFolder(path) {
+  return path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i, '');
+}
+
+export function workspaceLibrary(workspaces, query, lastOpenedId) {
+  const term = query.trim().toLowerCase();
+  return {
+    results: term ? workspaces.filter(({ name, folder }) =>
+      name.toLowerCase().includes(term) || displayFolder(folder).toLowerCase().includes(term)) : workspaces,
+    workspaceCount: workspaces.length,
+    worktreeCount: workspaces.reduce((total, workspace) => total + workspace.worktreeCount, 0),
+    recent: term ? undefined : workspaces.find(({ id }) => id === lastOpenedId),
+  };
+}
+
+export function needsAttention(row) {
+  return attentionStatuses.has(row.status) || row.behind > 0;
+}
+
+function readRecent(storage) {
+  try { return storage?.getItem(recentKey) || null; }
+  catch { return null; }
+}
+
+export function messageFor(error, fallback) {
+  if (typeof error === 'string' && error) return error;
+  if (typeof error?.message === 'string' && error.message) return error.message;
+  return fallback;
+}
+
+export function createWorkspaceSession(invoke, onChange = () => {}, storage) {
+  const state = {
+    workspaces: [],
+    lastOpenedId: readRecent(storage),
+    recentAttention: [],
+    listing: false,
+    listError: '',
+    openingId: null,
+    workspace: null,
+    review: null,
+    notice: '',
+    choosing: false,
+    creating: false,
+    loading: false,
+    statusError: '',
+    rows: [],
+    warnings: [],
+  };
+  let listRequest = 0;
+  let openRequest = 0;
+  let statusRequest = 0;
+
+  async function loadWorkspaces() {
+    const request = ++listRequest;
+    state.listing = true;
+    state.listError = '';
+    onChange();
+    try {
+      const workspaces = await invoke('list_workspaces');
+      if (request === listRequest) state.workspaces = workspaces;
+    } catch (error) {
+      if (request === listRequest) state.listError = messageFor(error, 'Could not read saved workspaces.');
+    } finally {
+      if (request === listRequest) {
+        state.listing = false;
+        onChange();
+      }
+    }
+  }
+
+  async function refresh() {
+    if (!state.workspace) return;
+    const request = ++statusRequest;
+    const workspaceId = state.workspace.id;
+    state.loading = true;
+    state.statusError = '';
+    onChange();
+    try {
+      const result = await invoke('workspace_status', { workspaceId });
+      if (request !== statusRequest) return;
+      state.rows = result.rows;
+      state.warnings = result.warnings;
+      state.recentAttention = result.rows.filter(needsAttention);
+    } catch (error) {
+      if (request !== statusRequest) return;
+      state.statusError = messageFor(error, 'Refresh to try again.');
+      state.recentAttention = [];
+    } finally {
+      if (request === statusRequest) {
+        state.loading = false;
+        onChange();
+      }
+    }
+  }
+
+  function open(workspace) {
+    state.workspace = workspace;
+    state.lastOpenedId = workspace.id;
+    state.recentAttention = [];
+    try { storage?.setItem(recentKey, workspace.id); }
+    catch { /* Preserve the recent workspace for this session. */ }
+    state.rows = [];
+    state.warnings = [];
+    state.notice = '';
+    void refresh();
+  }
+
+  async function openRegistered(workspaceId) {
+    if (state.choosing || state.creating || state.review) return;
+    const request = ++openRequest;
+    state.openingId = workspaceId;
+    state.notice = '';
+    onChange();
+    try {
+      const workspace = await invoke('open_workspace', { workspaceId });
+      if (request === openRequest) open(workspace);
+    } catch (error) {
+      if (request === openRequest) {
+        state.notice = messageFor(error, 'Could not open this workspace.');
+        if (workspaceId === state.lastOpenedId) state.recentAttention = [];
+      }
+    } finally {
+      if (request === openRequest) {
+        state.openingId = null;
+        onChange();
+      }
+    }
+  }
+
+  function closeWorkspace() {
+    ++openRequest;
+    ++statusRequest;
+    state.openingId = null;
+    state.workspace = null;
+    state.loading = false;
+    state.statusError = '';
+    state.rows = [];
+    state.warnings = [];
+    state.notice = '';
+    onChange();
+  }
+
+  async function choose() {
+    if (state.choosing || state.creating || state.review || state.openingId) return;
+    state.choosing = true;
+    onChange();
+    try {
+      const selection = await invoke('choose_workspace_folder');
+      switch (selection.kind) {
+        case 'cancelled':
+          break;
+        case 'managed':
+          open(selection.workspace);
+          break;
+        case 'empty':
+          state.notice = '';
+          state.review = selection;
+          break;
+        case 'unmanagedNonempty':
+          state.notice = nonemptyWarning;
+          break;
+        default:
+          state.notice = 'Could not inspect this folder. Choose it again.';
+      }
+    } catch (error) {
+      state.notice = messageFor(error, 'Could not inspect this folder. Choose it again.');
+    } finally {
+      state.choosing = false;
+      onChange();
+    }
+  }
+
+  async function confirmCreation() {
+    if (!state.review || state.creating) return;
+    const { selectionId } = state.review;
+    state.creating = true;
+    onChange();
+    try {
+      const workspace = await invoke('confirm_workspace_creation', { selectionId });
+      open(workspace);
+    } catch (error) {
+      state.notice = messageFor(error, 'Could not create a workspace. Choose the folder again.');
+    } finally {
+      state.creating = false;
+      state.review = null;
+      onChange();
+    }
+  }
+
+  async function cancelCreation() {
+    if (!state.review || state.creating) return;
+    const { selectionId } = state.review;
+    state.review = null;
+    state.choosing = true;
+    onChange();
+    try {
+      await invoke('cancel_workspace_creation', { selectionId });
+    } catch (error) {
+      state.notice = messageFor(error, 'Choose a folder to start a new review.');
+    } finally {
+      state.choosing = false;
+      onChange();
+    }
+  }
+
+  function dismissNotice() {
+    state.notice = '';
+    onChange();
+  }
+
+  return { state, dismissNotice, loadWorkspaces, openRegistered, closeWorkspace, choose, confirmCreation, cancelCreation, refresh };
+}
