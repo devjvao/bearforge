@@ -2,7 +2,7 @@
 
 The Tauri desktop app opens on **Workspaces**. Search by name or path, switch between cards and a list, or reopen the last workspace you used. Select **Add workspace** to choose an empty folder and confirm **Create workspace**. The folder picker can also reopen a registered workspace. Other nonempty folders show a warning, including folders with ordinary Git clones or Go Bearforge data.
 
-An empty workspace is registered in Windows app-local data, under `com.bearforge.desktop`. Its folder stays empty until worktrees are added. **Repositories** reads the Rust catalog and displays each bare repository’s workspace count. Clone a repository from its HTTPS or SSH URL, or choose a local Git folder as the source. Use **Import** to discover and clone several repositories through a saved connection. Inside a workspace, **Pull requests** inspects its checked-out branches on demand. Use the header Settings gear to configure bare storage or resume an interrupted operation.
+An empty workspace is registered in Windows app-local data, under `com.bearforge.desktop`. Its folder stays empty until worktrees are added. **Repositories** reads the Rust catalog and displays each bare repository’s workspace count and links. Filter by repository or workspace name, then select a workspace link to open it with that repository selected. Clone a repository from its HTTPS or SSH URL, or choose a local Git folder as the source. Use **Import** to discover and clone several repositories through a saved connection. Inside a workspace, **Pull requests** inspects its checked-out branches on demand. Use the header Settings gear to configure bare storage or resume an interrupted operation.
 
 ## Set up bare repository storage
 
@@ -20,11 +20,15 @@ Open **Connections → Add connection** and give the connection a name that dist
 | Bitbucket Cloud | Workspace slug, Atlassian account email and Atlassian API token. Discovery uses the specified workspace. |
 | Bitbucket Server / Data Center | HTTPS installation URL, including any context path, Git username and personal access token. |
 
-Choose **Verify and save**. Bearforge checks the provider identity before saving the connection. **Verify API** repeats the check. On Windows the token lives in Windows Credential Manager and the connection metadata lives in the desktop app’s local data. Windows is the platform with native credential storage implemented for the Rust app.
+Choose **Verify and save**. Bearforge checks the provider identity before saving the connection. **Verify API** repeats the check. On Windows the token lives in Windows Credential Manager and the connection metadata lives in the desktop app’s local data. On macOS and Linux, Connections and Clone explain that native credential storage is unavailable before asking for a token.
 
 For GitHub, **Verify API** recognizes the same account after a username change and updates its displayed login. Older connections stored only the login. Verify an older connection while its original login still matches to record the account ID. If the login has already changed, use **Add connection** to verify the renamed account.
 
+Use **Replace token** on a saved connection to verify a new token for the same account and installation. Bearforge keeps the connection and its Git grants. Use **Verify API** to refresh the displayed account name after a provider-side rename.
+
 Provider API access supports discovery and pull-request inspection. Clone can use the same account when an HTTPS repository requires authentication. The connection’s **Git access** lists the authorized repository URLs. Choose **Revoke** to withdraw access to one repository or **Verify and grant** to authorize a URL manually. **Remove** removes the connection from the desktop app.
+
+If you remove the connection used by a managed repository, open **Repositories** and choose **Reassign connection** on that repository. Select an account for the same installation. If the account needs a Git grant for the displayed HTTPS URL, choose **Authorize Git access**. Choose **Verify and reassign** to check access and save the new connection.
 
 ## Clone a repository
 
@@ -40,16 +44,18 @@ If Git refuses a remote URL or denies access and leaves an empty stage, open **C
 
 To stop an active clone, choose **Pause clone**. After a pause or interruption, open **Settings → Operations and recovery**. **Resume clone** checks the recorded operation and completes any remaining work. If publication already succeeded, Bearforge verifies the clone before finishing registration. An occupied destination is preserved. Bearforge checks the 2 MiB catalog limit before starting a clone. If an older version paused at that limit, choose **Resume clone**. Bearforge reports the path of any repository or staging data it preserves and releases the operation so you can continue using the app.
 
+To release a paused standalone clone so you can start another operation, choose **Abandon** in recovery. Review the source, destination, and staging paths before confirming. Bearforge clears the pending operation, keeps any files and existing catalog entries, and reports the paths it kept.
+
 Windows is the verified desktop platform for this workflow. On Linux or macOS, an abrupt app exit during the Git transfer can leave a hidden staging folder in bare storage. Recovery uses a fresh folder if the previous Git process may still be writing.
 
 ## Import several repositories
 
 1. In **Repositories**, select **Import**. Set up storage in **Settings → Storage** and add a provider connection in **Connections** if prompted.
-2. Choose the account and select **Discover repositories**. Search by owner or repository name. Check individual repositories or choose **Select all matches** to add every eligible result for that search. The count includes selections hidden by the filter. Already-managed repositories and conflicting storage names show why they cannot be selected.
-3. Select **Review selection** to see each repository and its absolute bare destination. **Back** keeps the search and selections. If the selection exceeds the import size limit, uncheck some repositories and review again. Your search and selections stay available. Closing Import or switching connections stops further discovery pages. Choosing another connection starts a new selection.
+2. Choose the account and select **Discover repositories**. Search by owner or repository name. Check individual repositories or choose **Select all matches** to add every eligible result for that search. The count includes selections hidden by the filter. Already-managed repositories show why they cannot be selected. Edit **Local ID** on a selected repository to change its bare storage name. For example, select both `team/api` and `other/api` and give them different local IDs.
+3. Select **Review selection** to see each repository and its absolute bare destination. **Back** keeps the search, selections, and local IDs so you can resolve destination conflicts and review again. If the selection exceeds the import size limit, uncheck some repositories and review again. Your search and selections stay available. Closing Import or switching connections stops further discovery pages. Choosing another connection starts a new selection.
 4. Confirm with **Clone … repositories** to save Git access for each reviewed repository as its import begins. These grants remain on the connection after the import, including when a later Git transfer fails. You can retry a failed transfer from **Clone repository** using the grant for its exact HTTPS URL. To remove a grant, use **Connections → Git access → Revoke**. Bearforge reports the outcome for each clone. Completed repositories appear in the library, including when another clone in the batch fails.
 
-Use **Pause import** to stop between steps. Open **Settings → Operations and recovery → Resume import** to continue interrupted work. To check out one of the imported repositories, add it to a workspace.
+Import confirmation requires Git on `PATH`. If Git is unavailable, restore it and confirm a fresh review. Use **Pause import** to stop between steps. Open **Settings → Operations and recovery → Resume import** to continue interrupted work with the reviewed local destinations. To check out one of the imported repositories, add it to a workspace.
 
 ## Add a repository to a workspace
 
@@ -61,7 +67,11 @@ A new branch needs a starting commit. It stays local with no upstream. If Bearfo
 
 Confirm to create `<workspace>/<repository-id>` as a linked Git worktree. It shares history with the managed bare clone and has its own working files. The member appears in **Worktrees** with its branch and Git status. A pause requested while Git writes the checkout takes effect after that step finishes. After an interruption, open **Settings → Operations and recovery** and resume the Add. Bearforge verifies the checkout before completing registration. If Git fails before registering a checkout and the reserved folder is gone, you can review another branch immediately. On Windows, Bearforge also releases an empty folder it can verify it created. On Linux and macOS, if that folder remains, the recovery message shows which empty folder to move aside before choosing Resume. For a failure saved by an older version, choose **Resume adding worktree** to run the same check. A replaced folder or partial checkout stays available for inspection.
 
-Refreshing worktree status verifies the managed bare repository and linked checkout against their saved identity and Git registration. It reports staged submodule revision changes from the parent index and keeps refresh local. If inspecting a tracked file would require an external clean filter, such as Git LFS, the affected worktree shows an inspection error.
+When a reviewed tree contains Git LFS pointers, Add shows the affected file count and up to ten paths. **Accept pointer files and add worktree** writes the small text files containing the LFS object ID and size. The checkout contains these pointers even when the asset is already cached. For a commit available only on origin, review explains that inspection follows the confirmed fetch. You can then accept the pointers or **Decline and stop Add** before Bearforge creates the branch or checkout. Resuming a pending decision shows the same warning.
+
+If the Add paused after checkout verification and before registration, you can resume after making commits or edits in the worktree. Keep the reviewed branch checked out and its reviewed commit in the branch's history. Resume preserves your changes while registering the worktree.
+
+Refreshing worktree status verifies the managed bare repository and linked checkout against their saved identity and Git registration. Rows appear as their checks finish. Leaving the workspace or refreshing again stops the superseded scan from starting more checks. Status stays local and reports staged submodule revision changes from the parent index. If inspecting a tracked file would require an external clean filter, such as Git LFS, the affected worktree shows an inspection error.
 
 ## Inspect workspace pull requests
 

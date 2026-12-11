@@ -85,12 +85,17 @@ pub(super) fn open_directory(path: &Path, for_bare_storage: bool) -> io::Result<
     })
 }
 
-fn directory_identity(native: HANDLE) -> io::Result<DirectoryIdentity> {
+fn handle_information(native: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // The open File owns the handle. The API writes to a valid information buffer.
     if unsafe { GetFileInformationByHandle(native, &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(info)
+}
+
+fn directory_identity(native: HANDLE) -> io::Result<DirectoryIdentity> {
+    let info = handle_information(native)?;
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
         || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
     {
@@ -99,14 +104,29 @@ fn directory_identity(native: HANDLE) -> io::Result<DirectoryIdentity> {
             "expected a real directory",
         ));
     }
-    Ok(DirectoryIdentity {
+    Ok(file_identity(&info))
+}
+
+fn file_identity(info: &BY_HANDLE_FILE_INFORMATION) -> DirectoryIdentity {
+    DirectoryIdentity {
         volume: u64::from(info.dwVolumeSerialNumber),
         file: combine(info.nFileIndexHigh, info.nFileIndexLow),
         created: combine(
             info.ftCreationTime.dwHighDateTime,
             info.ftCreationTime.dwLowDateTime,
         ),
-    })
+    }
+}
+
+pub(crate) fn entry_identity(path: &Path) -> io::Result<DirectoryIdentity> {
+    // Inspect a leaf of the verified storage folder. Opening a reparse point
+    // itself also works when its target no longer exists.
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    Ok(file_identity(&handle_information(file.as_raw_handle())?))
 }
 
 fn checked_delete_handle(path: &Path, expected: &DirectoryIdentity) -> io::Result<File> {

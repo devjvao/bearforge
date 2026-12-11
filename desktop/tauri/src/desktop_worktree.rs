@@ -1,4 +1,4 @@
-use bearforge_tauri::{WorktreeAddOperation, WorktreeAddSummary};
+use bearforge_tauri::{WorktreeAddOperation, WorktreeAddOutcome, WorktreeAddSummary};
 use serde::Serialize;
 use tauri::State;
 
@@ -51,15 +51,21 @@ pub(crate) fn cancel_worktree_add_review(
 pub(crate) async fn confirm_worktree_add(
     state: State<'_, DesktopState>,
     token: String,
+    accept_pointers: Option<bool>,
     request_id: String,
-) -> Result<(), String> {
+) -> Result<WorktreeAddOutcome, String> {
     let run = state.operations.start(request_id)?;
     let review = selection(&state.worktree_selection)?
         .take_review(&token)
         .ok_or("Review the workspace, repository and branch again.")?;
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        store.confirm_worktree_add(review, run.cancelled(), |phase| run.report(phase))
+        store.confirm_worktree_add_with_consent(
+            review,
+            accept_pointers == Some(true),
+            run.cancelled(),
+            |phase| run.report(phase),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -82,11 +88,31 @@ pub(crate) async fn resume_worktree_add(
     state: State<'_, DesktopState>,
     id: String,
     request_id: String,
-) -> Result<(), String> {
+) -> Result<WorktreeAddOutcome, String> {
     let run = state.operations.start(request_id)?;
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || {
         store.resume_worktree_add(&id, run.cancelled(), |phase| run.report(phase))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn decide_worktree_pointers(
+    state: State<'_, DesktopState>,
+    id: String,
+    token: String,
+    accept: bool,
+    request_id: String,
+) -> Result<WorktreeAddOutcome, String> {
+    let run = state.operations.start(request_id)?;
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.decide_worktree_pointers(&id, &token, accept, run.cancelled(), |phase| {
+            run.report(phase)
+        })
     })
     .await
     .map_err(|e| e.to_string())?

@@ -203,6 +203,10 @@ svg.i { flex: none; vertical-align: middle; }
 .catalog-row + .catalog-row { border-top: 1px solid var(--border); }
 .catalog-name { font-weight: 600; min-width: 0; }
 .catalog-usage { margin-inline-start: auto; color: var(--muted); font-size: 12px; }
+.catalog-filter { display: grid; gap: 6px; padding: 10px var(--panel-padding); }
+.catalog-filter input { min-width: 0; width: 100%; }
+.catalog-workspaces { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 0; padding: 0; list-style: none; }
+.catalog-workspaces a { color: var(--text); text-underline-offset: 3px; }
 
 .panel-heading {
   display: flex;
@@ -262,6 +266,7 @@ tbody tr.selected th { box-shadow: inset 2px 0 var(--selected-edge); }
 #storage-description, #storage-detail { color: var(--muted); }
 #storage-detail { margin-top: 6px; }
 .storage-content .notice { margin: 0; }
+#add-pointer-warning { white-space: pre-wrap; font: inherit; max-height: 30vh; overflow: auto; }
 
 wa-button::part(button), .button {
   min-height: var(--control-height);
@@ -453,9 +458,10 @@ wa-button.primary:not([disabled]):hover::part(button), .button.button-primary:no
 .import-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
 .import-list { display: grid; max-height: 16rem; overflow-y: auto; }
 .import-option, .import-list > .import-item { padding: .65rem .4rem; border-bottom: 1px solid var(--border); }
-.import-option { display: flex; gap: .7rem; align-items: flex-start; cursor: pointer; }
-.import-option input { flex: 0 0 auto; width: 1rem; height: 1rem; margin-top: .2rem; }
-.import-option:has(:disabled) { cursor: default; }
+.import-option { display: grid; grid-template-columns: 1rem minmax(0, 1fr); gap: .7rem; align-items: start; }
+.import-option input[type=checkbox] { width: 1rem; height: 1rem; margin-top: .2rem; }
+.import-local-id { display: grid; gap: .2rem; }
+.import-local-id input { min-width: 0; width: 100%; }
 .import-item { display: grid; min-width: 0; overflow-wrap: anywhere; gap: .15rem; }
 .import-progress { display: block; overflow-wrap: anywhere; }
 

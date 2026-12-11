@@ -36,23 +36,26 @@ export function createConnectionsSession(invoke, changed = () => {}) {
 
   async function change(command, args, success, secret = '') {
     if (state.pending) return false;
-    ++revision;
+    const invalidatedList = state.loading;
+    const mutationRevision = ++revision;
     state.loading = false;
     state.pending = command;
     state.feedback = state.error = '';
     changed();
     try {
       const record = await invoke(command, args);
+      const reconcile = invalidatedList || mutationRevision !== revision || state.listError;
       ++revision;
       state.loading = false;
       state.rows = state.rows.filter(row => row.id !== (record?.id ?? args.connectionId));
       if (record) state.rows = [...state.rows, record].sort((a,b) => a.name.localeCompare(b.name));
       state.feedback = success;
-      if (state.listError) await load();
+      if (reconcile) void load();
       return record ?? true;
     } catch (err) {
       const message = messageFor(err, 'The connection action could not finish.');
       state.error = secret && message.includes(secret) ? 'The provider could not verify these credentials.' : message;
+      if (invalidatedList && mutationRevision === revision) void load();
       return false;
     } finally {
       state.pending = '';
@@ -68,6 +71,7 @@ export function createConnectionsSession(invoke, changed = () => {}) {
     state, load, clearMessage,
     save: input => change('save_connection', {input}, 'Connection verified and saved.', input.token),
     verify: connectionId => change('verify_connection', {connectionId}, 'Provider API access verified.'),
+    replaceToken: (connectionId, token) => change('replace_connection_token', {connectionId, token}, 'Token verified and replaced.', token),
     remove: connectionId => change('remove_connection', {connectionId}, 'Connection removed.'),
     grant: (connectionId, repositoryUrl) => change('authorize_repository_git', {connectionId,repositoryUrl}, 'Git access verified and saved.'),
     revoke: (connectionId, repositoryUrl) => change('revoke_repository_git', {connectionId,repositoryUrl}, 'Git access revoked.'),

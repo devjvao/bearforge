@@ -1,13 +1,105 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createStorageSession } from '../frontend/storage-session.mjs';
-import { createWorkspaceSession, displayFolder, workspaceLibrary } from '../frontend/workspace-session.mjs';
+import { createWorkspaceSession as createStreamingWorkspaceSession, displayFolder, workspaceLibrary } from '../frontend/workspace-session.mjs';
 
 const existing = { id: 'existing', name: 'Existing', folder: 'D:\\Existing' };
 const created = { id: 'created', name: 'New workspace', folder: 'D:\\New workspace' };
 const review = { kind: 'empty', selectionId: 'new-folder', folder: created.folder };
 const loaded = workspace => ({ kind: 'managed', workspace });
 const emptyStatus = { rows: [], warnings: [] };
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function createWorkspaceSession(invoke, onChange, storage) {
+  let nextId = 0;
+  return createStreamingWorkspaceSession(async (command, args) => {
+    if (command === 'begin_workspace_status') return String(++nextId);
+    if (command === 'cancel_workspace_status') return;
+    if (command === 'workspace_status') return invoke(command, { workspaceId: args.workspaceId });
+    return invoke(command, args);
+  }, onChange, storage, onmessage => ({ onmessage }));
+}
+
+function statusFixture() {
+  const scans = [];
+  const canceled = [];
+  let nextId = 0;
+  const session = createStreamingWorkspaceSession(async (command, args) => {
+    if (command === 'open_workspace') return args.workspaceId === existing.id ? existing : created;
+    if (command === 'begin_workspace_status') return String(++nextId);
+    if (command === 'cancel_workspace_status') {
+      canceled.push(args.requestId);
+      return;
+    }
+    assert.equal(command, 'workspace_status');
+    const done = Promise.withResolvers();
+    scans.push({ workspaceId: args.workspaceId, requestId: args.requestId,
+      emit: row => args.onRow.onmessage(row), ...done });
+    return done.promise;
+  }, undefined, undefined, onmessage => ({ onmessage }));
+  return { session, scans, canceled };
+}
+
+test('A to B to A only accepts rows and results from the last scan', async () => {
+  const { session, scans, canceled } = statusFixture();
+  for (const workspace of [existing, created, existing]) {
+    await session.openRegistered(workspace.id);
+    await tick();
+  }
+  assert.deepEqual(scans.map(scan => [scan.workspaceId, scan.requestId]), [
+    [existing.id, '1'], [created.id, '2'], [existing.id, '3'],
+  ]);
+  assert.deepEqual(canceled, ['1', '2']);
+  const [oldA, oldB, current] = scans;
+  const first = { id: 'zeta', status: 'dirty' };
+  const last = { id: 'alpha', status: 'clean' };
+  oldA.emit({ id: 'stale-a' });
+  oldB.emit({ id: 'stale-b' });
+  current.emit(first);
+  assert.deepEqual(session.state.rows, [first]);
+  assert.equal(session.state.loading, true);
+
+  oldA.resolve({ rows: [{ id: 'old-a' }], warnings: ['Old warning'] });
+  oldB.reject(new Error('Old status failure'));
+  await tick();
+  assert.deepEqual(session.state.rows, [first]);
+  assert.deepEqual(session.state.warnings, []);
+  assert.equal(session.state.statusError, '');
+
+  current.resolve({ rows: [last, first], warnings: [] });
+  await tick();
+  current.emit({ id: 'after-final' });
+  assert.deepEqual(session.state.rows, [last, first]);
+  assert.deepEqual(session.state.recentAttention, [first]);
+  assert.equal(session.state.loading, false);
+});
+
+test('refresh and leaving cancel active scans and suppress their late rows', async () => {
+  const { session, scans, canceled } = statusFixture();
+  await session.openRegistered(existing.id);
+  await tick();
+  const prior = { id: 'api', status: 'dirty' };
+  scans[0].emit(prior);
+  const refreshing = session.refresh();
+  await tick();
+  assert.deepEqual(canceled, ['1']);
+  scans[0].emit({ id: 'stale' });
+  scans[0].reject(new Error('Old refresh failure'));
+  const updated = { id: 'api', status: 'clean' };
+  scans[1].emit(updated);
+  assert.deepEqual(session.state.rows, [updated]);
+  session.closeWorkspace();
+  await tick();
+  assert.deepEqual(canceled, ['1', '2']);
+  scans[1].emit({ id: 'after-close' });
+  scans[1].resolve({ rows: [updated], warnings: ['After close'] });
+  await refreshing;
+  assert.equal(session.state.workspace, null);
+  assert.deepEqual(session.state.rows, []);
+  assert.deepEqual(session.state.warnings, []);
+  assert.equal(session.state.statusError, '');
+});
 
 test('the workspace library searches displayed names and folders and retains registry totals', () => {
   const first = { ...existing, folder: '\\\\?\\D:\\Projects\\Review', worktreeCount: 1 };
@@ -103,6 +195,7 @@ test('recent attention contains only actual non-clean worktree observations', as
     return next;
   });
   await session.openRegistered(existing.id);
+  await tick();
   assert.deepEqual(session.state.recentAttention, [changed, behind]);
   session.closeWorkspace();
   assert.deepEqual(session.state.recentAttention, [changed, behind]);
@@ -119,6 +212,7 @@ test('a failed reopen removes attention observations for an unverified recent wo
     return next;
   });
   await session.openRegistered(existing.id);
+  await tick();
   assert.equal(session.state.recentAttention.length, 1);
   session.closeWorkspace();
   await session.openRegistered(existing.id);
@@ -141,6 +235,7 @@ test('saved workspaces load without inspecting worktrees and open by registered 
   assert.deepEqual(calls, [['list_workspaces', undefined]]);
 
   await session.openRegistered(existing.id);
+  await tick();
   assert.deepEqual(session.state.workspace, existing);
   assert.deepEqual(calls.slice(1), [
     ['open_workspace', { workspaceId: existing.id }],
@@ -202,6 +297,7 @@ test('choosing an empty folder asks for a separate creation confirmation', async
   assert.deepEqual(calls.map(([command]) => command), ['choose_workspace_folder']);
 
   await session.confirmCreation();
+  await tick();
   assert.equal(session.state.review, null);
   assert.deepEqual(session.state.workspace, created);
   assert.deepEqual(calls.slice(1), [

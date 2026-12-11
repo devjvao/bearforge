@@ -5,6 +5,7 @@ mod desktop_connections;
 mod desktop_import;
 mod desktop_operations;
 mod desktop_pull_requests;
+mod desktop_reassignment;
 mod desktop_requests;
 mod desktop_worktree;
 
@@ -18,7 +19,7 @@ use bearforge_tauri::{
     RepositoryListEntry, WorkspaceListEntry, WorkspaceStatus, WorkspaceStore, WorkspaceSummary,
 };
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
 
 struct DesktopState {
@@ -26,10 +27,12 @@ struct DesktopState {
     selection: Mutex<FolderSelection<FolderReview>>,
     storage_selection: Mutex<FolderSelection<BareStorageReview>>,
     clone_selection: Mutex<FolderSelection<CloneReview>>,
+    abandon_selection: Mutex<FolderSelection<bearforge_tauri::CloneAbandonReview>>,
     imports: Mutex<desktop_import::ImportSelections>,
     worktree_selection: Mutex<FolderSelection<bearforge_tauri::WorktreeAddReview>>,
     operations: Arc<desktop_operations::RunningOperations>,
     inspections: Mutex<desktop_pull_requests::PullRequestInspections>,
+    status_requests: Mutex<desktop_requests::RequestSlot>,
 }
 
 fn selection<T>(
@@ -296,18 +299,56 @@ async fn open_workspace(
 }
 
 #[tauri::command]
+fn begin_workspace_status(state: State<'_, DesktopState>) -> Result<String, String> {
+    Ok(status_requests(&state)?.begin())
+}
+
+#[tauri::command]
+fn cancel_workspace_status(
+    state: State<'_, DesktopState>,
+    request_id: String,
+) -> Result<(), String> {
+    status_requests(&state)?.finish(&request_id);
+    Ok(())
+}
+
+fn status_requests(
+    state: &DesktopState,
+) -> Result<MutexGuard<'_, desktop_requests::RequestSlot>, String> {
+    state
+        .status_requests
+        .lock()
+        .map_err(|_| "Could not access the current workspace inspection.".into())
+}
+
+#[tauri::command]
 async fn workspace_status(
     state: State<'_, DesktopState>,
     workspace_id: String,
+    request_id: String,
+    on_row: Channel<bearforge_tauri::Row>,
 ) -> Result<WorkspaceStatus, String> {
+    let flag = status_requests(&state)?
+        .token(&request_id)
+        .ok_or("Workspace status inspection was canceled.")?;
     let store = Arc::clone(&state.store);
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         store
-            .workspace_status(&workspace_id)
+            .workspace_status_with_cancel(&workspace_id, &flag, |row| {
+                if on_row.send(row.clone()).is_err() {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+            })
             .map_err(|error| error.to_string())
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string());
+    let mut requests = status_requests(&state)?;
+    if requests.token(&request_id).is_none() {
+        return Err("Workspace status inspection was canceled.".into());
+    }
+    requests.finish(&request_id);
+    result?
 }
 
 fn main() {
@@ -320,10 +361,12 @@ fn main() {
                 selection: Mutex::default(),
                 storage_selection: Mutex::default(),
                 clone_selection: Mutex::default(),
+                abandon_selection: Mutex::default(),
                 imports: Mutex::default(),
                 worktree_selection: Mutex::default(),
                 operations: Arc::default(),
                 inspections: Mutex::default(),
+                status_requests: Mutex::default(),
             });
             Ok(())
         })
@@ -335,12 +378,17 @@ fn main() {
             choose_bare_storage,
             confirm_bare_storage,
             cancel_bare_storage,
+            desktop_connections::credential_storage_limitation,
             desktop_connections::list_connections,
             desktop_connections::save_connection,
             desktop_connections::verify_connection,
+            desktop_connections::replace_connection_token,
             desktop_connections::remove_connection,
             desktop_connections::authorize_repository_git,
             desktop_connections::revoke_repository_git,
+            desktop_reassignment::repository_reassignment_options,
+            desktop_reassignment::authorize_reassignment,
+            desktop_reassignment::reassign_repository,
             desktop_import::begin_repository_discovery,
             desktop_import::cancel_repository_discovery,
             desktop_import::discover_repositories,
@@ -358,9 +406,13 @@ fn main() {
             desktop_clone::cancel_running_clone,
             desktop_clone::list_clone_operations,
             desktop_clone::resume_repository_clone,
+            desktop_clone::review_clone_abandon,
+            desktop_clone::cancel_clone_abandon,
+            desktop_clone::confirm_clone_abandon,
             desktop_worktree::review_worktree_add,
             desktop_worktree::cancel_worktree_add_review,
             desktop_worktree::confirm_worktree_add,
+            desktop_worktree::decide_worktree_pointers,
             desktop_worktree::resume_worktree_add,
             desktop_worktree::list_worktree_add_operations,
             desktop_operations::get_operation_progress,
@@ -368,6 +420,8 @@ fn main() {
             list_workspaces,
             list_repositories,
             open_workspace,
+            begin_workspace_status,
+            cancel_workspace_status,
             workspace_status,
             desktop_pull_requests::begin_pull_request_inspection,
             desktop_pull_requests::cancel_pull_request_inspection,

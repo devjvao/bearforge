@@ -130,5 +130,6 @@ export function createCloneSession(invoke, onChange = () => {}, reloadCatalog = 
   }
 
   return { state, open, close: () => discard('closed'), edit: () => discard('edit'), setSourceKind, chooseSource, review, confirm, continueWith,
-    pause: operation.pause, dismissFeedback: operation.dismissFeedback, loadOperations: operation.loadOperations, resume: operation.resume };
+    pause: operation.pause, dismissFeedback: operation.dismissFeedback, loadOperations: operation.loadOperations, resume: operation.resume,
+    reviewAbandon: operation.reviewAbandon, cancelAbandon: operation.cancelAbandon, confirmAbandon: operation.confirmAbandon };
 }

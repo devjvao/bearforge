@@ -32,7 +32,7 @@ export function messageFor(error, fallback) {
   return fallback;
 }
 
-export function createWorkspaceSession(invoke, onChange = () => {}, storage) {
+export function createWorkspaceSession(invoke, onChange = () => {}, storage, createRowChannel) {
   const state = {
     workspaces: [],
     lastOpenedId: readRecent(storage),
@@ -53,6 +53,8 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage) {
   let listRequest = 0;
   let openRequest = 0;
   let statusRequest = 0;
+  let activeStatus = null;
+  let statusStart = Promise.resolve();
 
   async function loadWorkspaces() {
     const request = ++listRequest;
@@ -72,15 +74,43 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage) {
     }
   }
 
+  function cancelStatus(requestId) {
+    void invoke('cancel_workspace_status', { requestId }).catch(() => {});
+  }
+
+  function invalidateStatus() {
+    ++statusRequest;
+    if (activeStatus !== null) cancelStatus(activeStatus);
+    activeStatus = null;
+  }
+
   async function refresh() {
     if (!state.workspace) return;
-    const request = ++statusRequest;
+    invalidateStatus();
+    const request = statusRequest;
     const workspaceId = state.workspace.id;
     state.loading = true;
     state.statusError = '';
+    state.rows = [];
+    state.warnings = [];
     onChange();
     try {
-      const result = await invoke('workspace_status', { workspaceId });
+      // Serialize token allocation so a delayed start cannot supersede a newer scan.
+      const start = statusStart.then(() =>
+        request === statusRequest ? invoke('begin_workspace_status') : null);
+      statusStart = start.catch(() => {});
+      const requestId = await start;
+      if (request !== statusRequest) {
+        if (requestId !== null) cancelStatus(requestId);
+        return;
+      }
+      activeStatus = requestId;
+      const onRow = createRowChannel(row => {
+        if (request !== statusRequest || activeStatus !== requestId) return;
+        state.rows = [...state.rows.filter(previous => previous.id !== row.id), row];
+        onChange();
+      });
+      const result = await invoke('workspace_status', { workspaceId, requestId, onRow });
       if (request !== statusRequest) return;
       state.rows = result.rows;
       state.warnings = result.warnings;
@@ -91,6 +121,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage) {
       state.recentAttention = [];
     } finally {
       if (request === statusRequest) {
+        activeStatus = null;
         state.loading = false;
         onChange();
       }
@@ -112,6 +143,8 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage) {
   async function openRegistered(workspaceId) {
     if (state.choosing || state.creating || state.review) return;
     const request = ++openRequest;
+    invalidateStatus();
+    state.loading = false;
     state.openingId = workspaceId;
     state.notice = '';
     onChange();
@@ -133,7 +166,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage) {
 
   function closeWorkspace() {
     ++openRequest;
-    ++statusRequest;
+    invalidateStatus();
     state.openingId = null;
     state.workspace = null;
     state.loading = false;

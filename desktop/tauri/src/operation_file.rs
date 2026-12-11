@@ -125,7 +125,7 @@ pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<T, WorkspaceError
         .map_err(|_| conflict("The operation record cannot be read or uses an unsupported format."))
 }
 
-pub(crate) fn only_pending(data: &Path, filename: &str) -> Result<PathBuf, WorkspaceError> {
+pub(crate) fn inspect_only_pending(data: &Path, filename: &str) -> Result<PathBuf, WorkspaceError> {
     let pending = data.join("operations/pending");
     storage::check_directory_chain(&pending).map_err(file_error)?;
     for entry in fs::read_dir(&pending).map_err(file_error)? {
@@ -135,10 +135,16 @@ pub(crate) fn only_pending(data: &Path, filename: &str) -> Result<PathBuf, Works
             ));
         }
     }
+    Ok(pending.join(filename))
+}
+
+pub(crate) fn only_pending(data: &Path, filename: &str) -> Result<PathBuf, WorkspaceError> {
+    let path = inspect_only_pending(data, filename)?;
+    let pending = data.join("operations/pending");
     // Resolve a possibly interrupted checkpoint publication before replay.
     storage::sync_directory(&pending).map_err(file_error)?;
     storage::sync_directory(&data.join("operations")).map_err(file_error)?;
-    Ok(pending.join(filename))
+    Ok(path)
 }
 
 #[cfg(test)]

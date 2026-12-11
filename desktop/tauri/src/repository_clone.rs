@@ -1,8 +1,10 @@
 mod https;
 pub use https::HttpsCloneOutcome;
+mod abandon;
 mod import;
 mod journal;
 use crate::storage::publication;
+pub use abandon::{CloneAbandonDetails, CloneAbandonReview};
 pub use import::ImportResult;
 mod source;
 use source::CloneSource;
@@ -62,6 +64,7 @@ pub struct CloneOperation {
     pub destination: PathBuf,
     pub detail: String,
     pub can_resume: bool,
+    pub can_abandon: bool,
 }
 
 impl WorkspaceStore {

@@ -35,8 +35,9 @@ test('saving checks identity and separate grant mutations update only their repo
 
 test('late refresh cannot resurrect removed connections and secret input is never shown on failure', async () => {
   let resolve;
+  let reads = 0;
   const s=createConnectionsSession(async cmd=>{
-    if (cmd === 'list_connections') return new Promise(done=>resolve=done);
+    if (cmd === 'list_connections') return reads++ === 0 ? new Promise(done=>resolve=done) : [];
     if (cmd === 'save_connection') throw Error('rejected test-secret');
   });
   const listing=s.load();
@@ -47,3 +48,36 @@ test('late refresh cannot resurrect removed connections and secret input is neve
   assert.equal(await s.save({token:'test-secret'}),false);
   assert.doesNotMatch(JSON.stringify(s.state), /test-secret/);
 });
+
+for (const listFirst of [true, false]) {
+  test(`an overlapping save keeps both connections when the ${listFirst ? 'list' : 'save'} returns first`, async () => {
+    const newConnection = {...connection, id:'2', name:'New account'};
+    let finishOldList, finishSave;
+    let reads = 0;
+    const session = createConnectionsSession(async command => {
+      if (command === 'list_connections') {
+        if (reads++ === 0) return new Promise(resolve => { finishOldList = resolve; });
+        return [connection, newConnection];
+      }
+      if (command === 'save_connection') return new Promise(resolve => { finishSave = resolve; });
+      throw Error('Unexpected command');
+    });
+
+    const listing = session.load();
+    const saving = session.save({...newConnection, token:'disposable'});
+    if (listFirst) {
+      finishOldList([connection]);
+      await listing;
+      finishSave(newConnection);
+      await saving;
+    } else {
+      finishSave(newConnection);
+      await saving;
+      finishOldList([connection]);
+      await listing;
+    }
+
+    assert.equal(reads, 2);
+    assert.deepEqual(session.state.rows.map(row => row.id).sort(), ['1', '2']);
+  });
+}

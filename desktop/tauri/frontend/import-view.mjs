@@ -17,6 +17,9 @@ export function bindImportView(e, imports, connections, openConnections) {
   list.addEventListener('change', event => {
     if (event.target.matches('input[type=checkbox]')) imports.select([event.target.value], event.target.checked);
   });
+  list.addEventListener('input', event => {
+    if (event.target.matches('input[data-import-id]')) imports.setRepositoryId(event.target.dataset.importId, event.target.value);
+  });
   e['cancel-import'].addEventListener('click', imports.close);
   e['review-import'].addEventListener('click', imports.review);
   e['back-import'].addEventListener('click', imports.back);
@@ -73,19 +76,54 @@ export function bindImportView(e, imports, connections, openConnections) {
     const hits = matches();
     if (cachedDiscovery !== state.discovery || cachedQuery !== state.query) {
       cachedDiscovery = state.discovery; cachedQuery = state.query;
-      list.replaceChildren(...hits.map(row => {
-        const label = document.createElement('label');
-        label.className = 'import-option';
+      list.replaceChildren(...hits.map((row, index) => {
+        const option = document.createElement('div');
+        option.className = 'import-option';
         const check = document.createElement('input');
-        check.type = 'checkbox'; check.value = row.id; check.dataset.unavailable = String(!!row.disabledReason);
-        const item = resultRow(row.fullName, row.disabledReason || row.repositoryId);
-        label.append(check,item);
-        return label;
+        check.type = 'checkbox';
+        check.id = 'import-choice-' + index;
+        check.value = row.id;
+        const item = document.createElement('div');
+        item.className = 'import-item';
+        const name = document.createElement('label');
+        name.htmlFor = check.id;
+        name.textContent = row.fullName;
+        item.append(name);
+        if (row.disabledReason) {
+          const reason = document.createElement('span');
+          reason.className = 'subtle';
+          reason.textContent = row.disabledReason;
+          item.append(reason);
+        } else {
+          const destination = document.createElement('label');
+          destination.className = 'import-local-id';
+          destination.textContent = 'Local ID';
+          const input = document.createElement('input');
+          input.type = 'text';
+          input.dataset.importId = row.id;
+          input.setAttribute('aria-label', 'Local ID for ' + row.fullName);
+          input.spellcheck = false;
+          input.autocapitalize = 'off';
+          input.autocomplete = 'off';
+          input.maxLength = 64;
+          destination.append(input);
+          item.append(destination);
+        }
+        option.append(check, item);
+        return option;
       }));
     }
-    for (const input of list.querySelectorAll('input')) {
-      input.checked = state.selected.has(input.value);
-      input.disabled = !!state.pending || input.dataset.unavailable === 'true';
+    for (const [index, option] of [...list.children].entries()) {
+      const row = hits[index];
+      const check = option.querySelector('input[type=checkbox]');
+      check.checked = state.selected.has(row.id);
+      check.disabled = !!state.pending || !!row.disabledReason;
+      const input = option.querySelector('input[data-import-id]');
+      if (input) {
+        const value = imports.repositoryId(row);
+        if (input.value !== value) input.value = value;
+        input.disabled = !!state.pending;
+      }
     }
     e['import-empty'].hidden = hits.length > 0;
     e['import-empty'].textContent = state.query ? 'No repositories match your search.' : 'This connection returned no repositories.';
@@ -97,7 +135,13 @@ export function bindImportView(e, imports, connections, openConnections) {
     if (review && review !== cachedReview) {
       const name = rows.find(row => row.id === state.connectionId)?.name || 'the selected connection';
       e['import-review-caption'].textContent = 'Cloning saves Git access to these repositories on ' + name + '. You can revoke access in Connections.';
-      e['import-destinations'].replaceChildren(...review.rows.map(row => resultRow(row.fullName, displayFolder(row.destination))));
+      e['import-destinations'].replaceChildren(...review.rows.map(row => {
+        const item = resultRow(row.fullName, displayFolder(row.destination));
+        const origin = document.createElement('code');
+        origin.textContent = row.cloneUrl;
+        item.append(origin);
+        return item;
+      }));
     }
     cachedReview = review;
     e['back-import'].hidden = e['confirm-import'].hidden = !review;

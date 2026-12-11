@@ -8,7 +8,7 @@ export function importMatches(rows, query) {
 
 export function createImportSession(invoke, changed, reload) {
   const operation = createOperationSession('import', invoke, changed, reload);
-  const empty = () => ({open:false, connectionId:'', query:'', discovery:null, selected:new Set(),
+  const empty = () => ({open:false, connectionId:'', query:'', discovery:null, selected:new Set(), repositoryIds:new Map(),
     review:null, pending:'', error:''});
   const state = Object.assign(operation.state, empty());
   let generation = 0;
@@ -45,7 +45,7 @@ export function createImportSession(invoke, changed, reload) {
   async function discover() {
     if (!state.open || !state.connectionId || state.pending || state.review) return;
     const current = ++generation;
-    Object.assign(state, {discovery:null, query:'', selected:new Set(), error:'', pending:'discover'});
+    Object.assign(state, {discovery:null, query:'', selected:new Set(), repositoryIds:new Map(), error:'', pending:'discover'});
     changed();
     try {
       const requestId = await invoke('begin_repository_discovery');
@@ -71,13 +71,24 @@ export function createImportSession(invoke, changed, reload) {
     }
     changed();
   }
+  function repositoryId(row) {
+    return state.repositoryIds.get(row.id) ?? row.repositoryId;
+  }
+  function setRepositoryId(id, value) {
+    if (state.pending || state.review || !state.discovery?.rows.some(row => row.id === id && !row.disabledReason)) return;
+    state.repositoryIds.set(id, value);
+    state.error = '';
+    changed();
+  }
   async function review() {
     if (state.pending || state.review || !state.discovery || !state.selected.size) return;
     const current = ++generation;
     state.pending = 'review'; state.error = '';
     changed();
     try {
-      const result = await invoke('review_repository_import', {discoveryToken:state.discovery.token, repositoryIds:[...state.selected]});
+      const selections = state.discovery.rows.filter(row => state.selected.has(row.id))
+        .map(row => ({id:row.id, repositoryId:repositoryId(row)}));
+      const result = await invoke('review_repository_import', {discoveryToken:state.discovery.token, selections});
       if (current === generation) state.review = result;
       else discard(result);
     } catch (error) {
@@ -98,5 +109,5 @@ export function createImportSession(invoke, changed, reload) {
     close();
     return operation.run('confirm_repository_import', {token}, {rows});
   }
-  return {...operation, open, close, selectConnection, discover, select, review, back, confirm};
+  return {...operation, open, close, selectConnection, discover, select, repositoryId, setRepositoryId, review, back, confirm};
 }

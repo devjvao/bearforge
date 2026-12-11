@@ -5,7 +5,7 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
   const operation = createOperationSession('add', invoke, onChange, reload);
   const state = Object.assign(operation.state, {
     form: 'closed', workspaceId: null, repositories: [], catalogEmpty: false,
-    catalogFailed: false, formError: '', review: null,
+    catalogFailed: false, formError: '', review: null, decision: null,
   });
   let members = new Set();
   let request = 0;
@@ -71,11 +71,13 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
   async function close() {
     const current = ++request;
     const previous = state.review;
+    const deferred = state.decision;
+    state.decision = null;
     state.form = 'closed';
     state.review = null;
     state.workspaceId = null;
     onChange();
-    if (!previous) return;
+    if (!previous || deferred) return;
     try {
       await invoke('cancel_worktree_add_review', {token:previous.token});
     } catch (error) {
@@ -87,15 +89,34 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
     }
   }
 
-  function confirm() {
+  async function showOutcome(promise) {
+    const current = request;
+    const result = await promise;
+    if (current === request && result?.status === 'awaitingConsent') {
+      state.decision = {id:result.id, token:result.token};
+      state.workspaceId = result.summary.workspaceId;
+      state.review = result.summary;
+      state.form = 'review';
+      state.formError = '';
+      onChange();
+    }
+  }
+
+  function submit(acceptPointers) {
     if (state.form !== 'review' || !state.review || state.requestId) return;
     const review = state.review;
+    const decision = state.decision;
+    if (review.pointerCheckout?.kind === 'pointers' && !acceptPointers && !decision) return;
+    state.decision = null;
     state.review = null;
     state.workspaceId = null;
     state.form = 'closed';
-    return operation.run('confirm_worktree_add', {token:review.token}, review);
+    if (decision) return showOutcome(operation.run('decide_worktree_pointers', {...decision, accept:acceptPointers}, review));
+    return showOutcome(operation.run('confirm_worktree_add', {token:review.token, acceptPointers}, review));
   }
 
-  return { state, open, review, close, confirm, loadRepositories,
-    dismissFeedback: operation.dismissFeedback, loadOperations: operation.loadOperations, resume: operation.resume, pause: operation.pause };
+  return { state, open, review, close, confirm: () => { if (!state.decision) return submit(false); },
+    acceptPointers: () => { if (state.review?.pointerCheckout?.kind === 'pointers') return submit(true); },
+    declinePointers: () => state.decision ? submit(false) : close(), loadRepositories,
+    dismissFeedback: operation.dismissFeedback, loadOperations: operation.loadOperations, resume: id => showOutcome(operation.resume(id)), pause: operation.pause };
 }

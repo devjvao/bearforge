@@ -207,6 +207,10 @@
             </div>
             <section class="panel" aria-labelledby="repository-library-heading">
               <header class="panel-heading"><h2 id="repository-library-heading">Bare repositories</h2><span class="total" id="repository-count" hidden></span></header>
+              <div class="catalog-filter">
+                <label for="repository-filter">Filter repositories</label>
+                <input type="search" id="repository-filter" placeholder="Repository or workspace name">
+              </div>
               <div id="catalog-rows" tabindex="0" role="list" aria-labelledby="repository-library-heading"></div>
               <p id="catalog-state" class="panel-content" role="status"></p>
               <div id="catalog-error" class="panel-content" hidden>
@@ -255,7 +259,7 @@
               </div>
             </section>
             <section id="operations-panel" class="panel" aria-labelledby="operations-title" hidden>
-              <header class="panel-heading"><h2 id="operations-title">Pending operations</h2><button class="button" id="refresh-operations" type="button">Refresh</button></header>
+              <header class="panel-heading"><h2 id="operations-title" tabindex="-1">Pending operations</h2><button class="button" id="refresh-operations" type="button">Refresh</button></header>
               <div class="panel-content recovery-content">
                 <p id="operations-status" role="status"></p>
                 <div class="notification-line">
@@ -289,6 +293,7 @@
             <div><dt>Reviewed commit</dt><dd id="add-review-commit" class="mono"></dd></div>
             <div><dt>Checkout folder</dt><dd id="add-review-destination" class="mono"></dd></div>
           </dl>
+          <pre id="add-pointer-warning" class="notice" role="status" hidden></pre>
           <p id="add-form-error" class="notice" role="alert" hidden></p>
           <div class="dialog-actions">
             <button id="cancel-add" class="button" type="button">Cancel</button>
@@ -362,11 +367,36 @@
           <div class="dialog-actions"><button type="button" class="button" id="close-git-access">Close</button><button type="submit" class="button button-primary" id="git-access-submit">Verify and grant</button></div>
         </form>
       </dialog>
+      <dialog id="replace-token-dialog" aria-labelledby="replace-token-title">
+        <h2 id="replace-token-title">Replace token</h2>
+        <p id="replace-token-account" class="subtle"></p>
+        <form id="replace-token-form" class="operation-fields" autocomplete="off">
+          <label for="replace-token-value">New access token</label>
+          <input id="replace-token-value" type="password" autocomplete="new-password" spellcheck="false" required>
+          <p id="replace-token-error" class="notice" role="alert" hidden></p>
+          <div class="dialog-actions"><button type="button" id="replace-token-cancel" class="button">Cancel</button><button type="submit" id="replace-token-submit" class="button button-primary">Verify and replace</button></div>
+        </form>
+      </dialog>
       <dialog id="remove-connection-dialog" aria-labelledby="remove-connection-title">
         <h2 id="remove-connection-title">Remove connection?</h2>
         <p>Remove <strong id="remove-connection-name"></strong> and its saved Git grants.</p>
         <p id="remove-connection-error" class="notice" role="alert" hidden></p>
         <div class="dialog-actions"><button type="button" id="cancel-remove-connection" class="button">Cancel</button><button type="button" id="confirm-remove-connection" class="button button-primary">Remove connection</button></div>
+      </dialog>
+      <dialog id="reassign-dialog" aria-labelledby="reassign-title">
+        <h2 id="reassign-title">Reassign repository connection</h2>
+        <p>The previous connection was removed. Choose an account with Git read access to this repository.</p>
+        <dl class="operation-summary"><div><dt>Repository</dt><dd id="reassign-repository"></dd></div><div><dt>Origin</dt><dd class="mono" id="reassign-origin"></dd></div></dl>
+        <label for="reassign-account">Replacement connection</label>
+        <select id="reassign-account"></select>
+        <p id="reassign-message" role="status"></p>
+        <div class="dialog-actions"><button type="button" class="button" id="cancel-reassignment">Cancel</button><button type="button" class="button" id="reassign-connections">Open Connections</button><button type="button" class="button" id="authorize-reassignment">Authorize Git access</button><button type="button" class="button button-primary" id="confirm-reassignment">Verify and reassign</button></div>
+      </dialog>
+      <dialog id="abandon-dialog" aria-labelledby="abandon-title">
+        <h2 id="abandon-title">Abandon this clone?</h2>
+        <p>Bearforge will retire the operation record. All files and catalog entries will be preserved.</p>
+        <dl id="abandon-paths" class="operation-summary"></dl>
+        <div class="dialog-actions"><button type="button" id="cancel-abandon" class="button" autofocus>Cancel</button><button type="button" id="confirm-abandon" class="button button-primary">Abandon clone</button></div>
       </dialog>
       <dialog id="clone-dialog" aria-labelledby="clone-title">
         <h2 id="clone-title">Clone repository</h2>

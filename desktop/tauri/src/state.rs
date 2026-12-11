@@ -51,9 +51,9 @@ pub(crate) struct MemberRecord {
     pub branch: String,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RepositoryRecord {
+pub(crate) struct RepositoryRecord {
     origin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     connection_id: Option<String>,
@@ -73,6 +73,10 @@ impl Default for Registry {
 }
 
 impl Registry {
+    pub fn repository_record(&self, id: &str) -> Option<&RepositoryRecord> {
+        self.repositories.get(id)
+    }
+
     pub fn repository_ids(&self) -> impl Iterator<Item = &String> {
         self.repositories.keys()
     }
@@ -85,6 +89,19 @@ impl Registry {
 
     pub fn repository_connection_id(&self, id: &str) -> Option<&str> {
         self.repositories.get(id)?.connection_id.as_deref()
+    }
+
+    pub fn set_repository_connection(
+        &mut self,
+        id: &str,
+        connection: &str,
+    ) -> Result<(), WorkspaceError> {
+        let record = self
+            .repositories
+            .get_mut(id)
+            .ok_or_else(|| invalid_state("The managed repository is missing."))?;
+        record.connection_id = Some(connection.to_owned());
+        Ok(())
     }
 
     pub fn verify_repository_identity(

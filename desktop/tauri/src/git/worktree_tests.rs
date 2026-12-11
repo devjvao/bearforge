@@ -578,3 +578,23 @@ fn a_branch_being_rebased_in_another_checkout_remains_reserved() {
             .is_err()
     );
 }
+impl Git {
+    fn prepare_origin_branch(
+        &self,
+        bare: &Path,
+        workspace: &Path,
+        target: ReviewedOriginBranch<'_>,
+        operation_id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.pin_origin_branch(bare, target, operation_id, cancel)?;
+        self.create_pinned_origin_branch(
+            bare,
+            workspace,
+            target.name,
+            target.commit,
+            operation_id,
+            cancel,
+        )
+    }
+}

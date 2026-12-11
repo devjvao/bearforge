@@ -189,6 +189,8 @@ impl Git {
             .args(["-c", "credential.interactive=false"]);
         match url.transport {
             Transport::Https => {
+                #[cfg(all(test, windows))]
+                super::test_https_transport::trust_fixture(&mut command, url.as_str());
                 // Git/libcurl can read .netrc without consulting a credential helper.
                 // Isolate ambient credentials even when a connection is selected.
                 command

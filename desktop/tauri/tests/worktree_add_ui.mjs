@@ -1,9 +1,63 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createWorktreeAddSession } from '../frontend/worktree-add-session.mjs';
+import { bindWorktreeAddView } from '../frontend/worktree-add-view.mjs';
 
 const reviewed = { token: 'review', workspaceId: 'w', workspaceFolder: 'D:/work', repositoryId: 'api', branch: 'feature/UPPER', branchSource: 'origin', commit: 'a'.repeat(40), destination: 'D:/work/api' };
 const pending = { ...reviewed, id: 'operation', canResume: true };
+
+test('review renders the pointer count, affected paths, cache behavior and deferred inspection', () => {
+  const elements = new Proxy({}, {get: (values, key) => values[key] ??= {
+    hidden:true, addEventListener() {}, replaceChildren() {}, focus() {}, showModal() { this.open = true; },
+  }});
+  const state = {form:'review', repositories:[], review:{...reviewed, pointerCheckout:{kind:'pointers', paths:['ui/logo.bin'], count:12}}};
+  const render = bindWorktreeAddView(elements, {state});
+  render();
+  const warning = elements['add-pointer-warning'];
+  assert.equal(warning.hidden, false);
+  assert.match(warning.textContent, /12 Git LFS files/);
+  assert.match(warning.textContent, /text pointer.*object ID and size/);
+  assert.match(warning.textContent, /cached assets/);
+  assert.match(warning.textContent, /ui\/logo\.bin/);
+  assert.match(warning.textContent, /additional paths omitted/i);
+  state.review.pointerCheckout = {kind:'deferred'};
+  render();
+  assert.match(warning.textContent, /after fetching.*ask/i);
+  state.review.pointerCheckout = {kind:'none'};
+  render();
+  assert.equal(warning.hidden, true);
+});
+
+test('a pointer-only checkout needs explicit consent and reopening a deferred warning does not accept it', async () => {
+  const warning = {kind:'pointers', count:1, paths:['nested/asset.bin']};
+  let review = {...reviewed, pointerCheckout:warning};
+  const calls = [];
+  const add = createWorktreeAddSession(async (cmd,args) => {
+    calls.push([cmd,args]);
+    if (cmd === 'list_repositories') return [{id:'api'}];
+    if (cmd === 'review_worktree_add') return review;
+    if (cmd === 'list_worktree_add_operations') return [pending];
+    if (cmd === 'resume_worktree_add' || cmd === 'confirm_worktree_add' && review.pointerCheckout.kind === 'deferred')
+      return {status:'awaitingConsent', id:'operation', token:'decision', summary:{...reviewed, pointerCheckout:warning}};
+  });
+  await add.open('w', []);
+  await add.review('api', reviewed.branch);
+  await add.confirm();
+  assert.equal(calls.some(([cmd]) => cmd === 'confirm_worktree_add'), false);
+  await add.acceptPointers();
+  assert.equal(calls.find(([cmd]) => cmd === 'confirm_worktree_add')[1].acceptPointers, true);
+  review = {...reviewed, pointerCheckout:{kind:'deferred'}};
+  await add.open('w', []);
+  await add.review('api', reviewed.branch);
+  await add.confirm();
+  assert.deepEqual(add.state.review.pointerCheckout, warning);
+  await add.declinePointers();
+  assert.equal(calls.find(([cmd]) => cmd === 'decide_worktree_pointers')[1].accept, false);
+  assert.equal(calls.find(([cmd]) => cmd === 'decide_worktree_pointers')[1].token, 'decision');
+  await add.resume('operation');
+  assert.deepEqual(add.state.review.pointerCheckout, warning);
+  assert.equal(calls.filter(([cmd]) => cmd === 'decide_worktree_pointers').length, 1);
+});
 
 test('Add lists only repositories outside the workspace and submits the exact branch; cancel discards its token', async () => {
   const calls = [];

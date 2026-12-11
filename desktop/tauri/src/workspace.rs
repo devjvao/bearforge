@@ -34,7 +34,7 @@ impl FolderReview {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct WorkspaceSummary {
     pub id: String,
     pub name: String,
@@ -54,6 +54,9 @@ pub struct WorkspaceListEntry {
 pub struct RepositoryListEntry {
     pub id: String,
     pub workspace_count: usize,
+    pub workspaces: Vec<WorkspaceSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
 }
 
 pub struct WorkspaceMember {
@@ -99,17 +102,29 @@ impl WorkspaceStore {
 
     pub fn list_repositories(&self) -> Result<Vec<RepositoryListEntry>, WorkspaceError> {
         let registry = Registry::read(&self.data_dir)?;
-        let mut counts = BTreeMap::new();
-        for workspace in registry.workspaces.values() {
-            for id in workspace.members.keys() {
-                *counts.entry(id).or_default() += 1;
+        let mut memberships = BTreeMap::<&str, Vec<WorkspaceSummary>>::new();
+        for (id, workspace) in &registry.workspaces {
+            let workspace_summary = summary(id, workspace);
+            for repository in workspace.members.keys() {
+                memberships
+                    .entry(repository)
+                    .or_default()
+                    .push(workspace_summary.clone());
             }
         }
         Ok(registry
             .repository_ids()
-            .map(|id| RepositoryListEntry {
-                id: id.clone(),
-                workspace_count: counts.get(id).copied().unwrap_or_default(),
+            .map(|id| {
+                let mut workspaces = memberships.remove(id.as_str()).unwrap_or_default();
+                workspaces.sort_unstable_by(|left, right| {
+                    (&left.name, &left.id).cmp(&(&right.name, &right.id))
+                });
+                RepositoryListEntry {
+                    id: id.clone(),
+                    workspace_count: workspaces.len(),
+                    workspaces,
+                    connection_id: registry.repository_connection_id(id).map(str::to_owned),
+                }
             })
             .collect())
     }

@@ -2,7 +2,7 @@ pub(crate) mod publication;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{publish_directory, remove_empty_directory};
+pub(crate) use windows::{entry_identity, publish_directory, remove_empty_directory};
 
 use std::{
     fs::{self, File, Metadata, OpenOptions},
@@ -46,7 +46,6 @@ fn open_checked(path: &Path, for_bare_storage: bool) -> io::Result<OpenDirectory
     return windows::open_directory(path, for_bare_storage);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         let handle = File::open(path)?;
         let metadata = handle.metadata()?;
         if !metadata.is_dir() {
@@ -58,20 +57,33 @@ fn open_checked(path: &Path, for_bare_storage: bool) -> io::Result<OpenDirectory
         if for_bare_storage {
             check_unix_storage(&handle)?;
         }
-        let created = metadata.created().ok().and_then(|time| {
-            let duration = time.duration_since(std::time::UNIX_EPOCH).ok()?;
-            u64::try_from(duration.as_nanos()).ok()
-        });
         Ok(OpenDirectory {
             path: fs::canonicalize(path)?,
-            identity: DirectoryIdentity {
-                volume: metadata.dev(),
-                file: metadata.ino(),
-                created: created.unwrap_or(0),
-            },
+            identity: unix_identity(&metadata),
             _handle: handle,
         })
     }
+}
+
+#[cfg(unix)]
+fn unix_identity(metadata: &Metadata) -> DirectoryIdentity {
+    use std::os::unix::fs::MetadataExt;
+    let created = metadata.created().ok().and_then(|time| {
+        let duration = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+        u64::try_from(duration.as_nanos()).ok()
+    });
+    DirectoryIdentity {
+        volume: metadata.dev(),
+        file: metadata.ino(),
+        created: created.unwrap_or(0),
+    }
+}
+
+// The caller has verified the parent. Observe the entry itself, including a
+// foreign file or dangling link, without opening its contents or following it.
+#[cfg(unix)]
+pub(crate) fn entry_identity(path: &Path) -> io::Result<DirectoryIdentity> {
+    fs::symlink_metadata(path).map(|meta| unix_identity(&meta))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
