@@ -1,19 +1,150 @@
 name: CI
-# OCR uses this name to tie a completed CI run to one PR and target branch.
+# The run title records the immutable PR snapshot that CI checked out. OCR
+# cross-checks these values with the PR API and workflow-run association.
 run-name: >-
   ${{ github.event_name == 'pull_request'
-      && format('CI for PR #{0} targeting {1}', github.event.pull_request.number, github.event.pull_request.base.ref)
+      && github.event.action == 'edited'
+      && github.event.changes.base == null
+      && format('CI skipped metadata edit for PR #{0}', github.event.pull_request.number)
+      || github.event_name == 'pull_request'
+      && format('CI PR #{0} base-ref={1} base-sha={2} head-ref={3} head-sha={4} head-repo={5} merge-sha={6}',
+          github.event.pull_request.number,
+          github.event.pull_request.base.ref,
+          github.event.pull_request.base.sha,
+          github.event.pull_request.head.ref,
+          github.event.pull_request.head.sha,
+          github.event.pull_request.head.repo.id,
+          github.sha)
+      || github.event_name == 'workflow_dispatch'
+      && format('CI PR #{0} base-ref={1} base-sha={2} head-ref={3} head-sha={4} head-repo={5} merge-sha={6}',
+          inputs.pr_number,
+          inputs.base_ref,
+          inputs.base_sha,
+          inputs.head_ref,
+          inputs.head_sha,
+          inputs.head_repo_id,
+          inputs.merge_sha)
       || '' }}
 on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open pull request number
+        required: true
+        type: string
+      base_ref:
+        description: Pull request target branch
+        required: true
+        type: string
+      base_sha:
+        description: Exact target commit
+        required: true
+        type: string
+      head_ref:
+        description: Pull request source branch
+        required: true
+        type: string
+      head_sha:
+        description: Exact source commit
+        required: true
+        type: string
+      head_repo_id:
+        description: Source repository ID
+        required: true
+        type: string
+      merge_sha:
+        description: Exact synthetic merge commit to test
+        required: true
+        type: string
   workflow_call:
 permissions:
   contents: read
+concurrency:
+  # Keep push and reusable release runs independent. PR events cancel older
+  # snapshots; dispatches share the PR group but cannot cancel before validating
+  # their input snapshot. Unrelated title/body edits do not cancel useful CI.
+  group: >-
+    ${{ github.event_name == 'pull_request'
+        && (github.event.action != 'edited' || github.event.changes.base != null)
+        && format('ci-pr-{0}', github.event.pull_request.number)
+        || github.event_name == 'workflow_dispatch'
+        && format('ci-pr-{0}', inputs.pr_number)
+        || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: >-
+    ${{ (github.event_name == 'pull_request'
+        && (github.event.action != 'edited' || github.event.changes.base != null)) }}
 jobs:
+  validate_dispatch:
+    name: Validate trusted dispatch inputs
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Validate the dispatched pull request snapshot
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          BASE_REF: ${{ inputs.base_ref }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          HEAD_REF: ${{ inputs.head_ref }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          HEAD_REPO_ID: ${{ inputs.head_repo_id }}
+          MERGE_SHA: ${{ inputs.merge_sha }}
+        with:
+          script: |
+            if (context.ref !== 'refs/heads/main') {
+              throw new Error('Dispatched CI must use the trusted main workflow.');
+            }
+
+            const pullNumber = Number(process.env.PR_NUMBER);
+            if (!Number.isSafeInteger(pullNumber) || pullNumber < 1) {
+              throw new Error('The pull request number is invalid.');
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: pullNumber
+            });
+            const actor = context.actor.toLowerCase();
+            const owner = context.repo.owner.toLowerCase();
+            const allowedDispatcher = actor === owner
+              || (actor === 'github-actions[bot]'
+                  && pr.head.repo?.id === pr.base.repo.id);
+            if (!allowedDispatcher) {
+              throw new Error('Only the repository owner can dispatch CI for a fork pull request.');
+            }
+            const matches = pr.state === 'open'
+              && pr.base.repo.id === context.payload.repository.id
+              && pr.base.ref === process.env.BASE_REF
+              && pr.base.sha === process.env.BASE_SHA
+              && pr.head.repo?.id === Number(process.env.HEAD_REPO_ID)
+              && pr.head.ref === process.env.HEAD_REF
+              && pr.head.sha === process.env.HEAD_SHA
+              && pr.merge_commit_sha === process.env.MERGE_SHA;
+            if (!matches) {
+              throw new Error('The pull request changed after this CI snapshot was requested.');
+            }
+
+            core.info(`Testing the current merge snapshot for PR #${pr.number}.`);
+
+  # Dispatch tests execute PR code with the trusted main workflow; the test
+  # jobs keep checkout credentials and persistent caches out of that code.
   test:
+    needs: validate_dispatch
+    if: >-
+      always()
+      && (needs.validate_dispatch.result == 'success'
+          || needs.validate_dispatch.result == 'skipped')
+      && (github.event_name != 'pull_request'
+          || github.event.action != 'edited'
+          || github.event.changes.base != null)
     strategy:
       fail-fast: false
       matrix:
@@ -21,10 +152,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.merge_sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: ${{ github.event_name != 'workflow_dispatch' }}
       # The integration suite starts enough native Git processes to exceed 10m on Windows.
       - run: go test -timeout=${{ runner.os == 'Windows' && '30m' || '10m' }} ./...
       - run: go vet ./...
@@ -35,14 +169,25 @@ jobs:
         run: go test -race ./...
       - run: go build ./cmd/bearforge
   scale:
+    needs: validate_dispatch
+    if: >-
+      always()
+      && (needs.validate_dispatch.result == 'success'
+          || needs.validate_dispatch.result == 'skipped')
+      && (github.event_name != 'pull_request'
+          || github.event.action != 'edited'
+          || github.event.changes.base != null)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.merge_sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: ${{ github.event_name != 'workflow_dispatch' }}
       - name: Exercise 60 disposable repositories
         env:
           BEARFORGE_SCALE_TEST: '1'
@@ -50,6 +195,14 @@ jobs:
 
   desktop-native:
     name: Desktop native (${{ matrix.os }})
+    needs: validate_dispatch
+    if: >-
+      always()
+      && (needs.validate_dispatch.result == 'success'
+          || needs.validate_dispatch.result == 'skipped')
+      && (github.event_name != 'pull_request'
+          || github.event.action != 'edited'
+          || github.event.changes.base != null)
     strategy:
       fail-fast: false
       matrix:
@@ -66,6 +219,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.merge_sha || github.sha }}
           persist-credentials: false
       - name: Set up stable Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
@@ -78,6 +232,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name != 'workflow_dispatch'
         with:
           workspaces: desktop/tauri
       - name: Lint desktop targets
@@ -92,6 +247,14 @@ jobs:
 
   desktop-frontend:
     name: Desktop frontend
+    needs: validate_dispatch
+    if: >-
+      always()
+      && (needs.validate_dispatch.result == 'success'
+          || needs.validate_dispatch.result == 'skipped')
+      && (github.event_name != 'pull_request'
+          || github.event.action != 'edited'
+          || github.event.changes.base != null)
     runs-on: windows-latest
     timeout-minutes: 10
     defaults:
@@ -100,6 +263,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.merge_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
