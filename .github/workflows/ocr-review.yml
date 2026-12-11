@@ -88,8 +88,7 @@ jobs:
                   workflow_id: 'ocr-review.yml',
                   status,
                   per_page: 100
-                },
-                response => response.data.workflow_runs
+                }
               )
             ));
             const runs = new Map(activeRuns.flat().map(run => [run.id, run]));
@@ -124,21 +123,10 @@ jobs:
     if: >-
       (
         github.event_name == 'workflow_run'
-        && (github.event.workflow_run.event == 'pull_request'
-            || github.event.workflow_run.event == 'workflow_dispatch')
+        && github.event.workflow_run.event == 'pull_request'
         && github.event.workflow_run.conclusion == 'success'
-        && (
-          (github.event.workflow_run.event == 'pull_request'
-            && github.event.workflow_run.actor.login == github.repository_owner
-            && github.event.workflow_run.triggering_actor.login == github.repository_owner)
-          || (github.event.workflow_run.event == 'workflow_dispatch'
-            && (
-              (github.event.workflow_run.actor.login == 'github-actions[bot]'
-                && github.event.workflow_run.triggering_actor.login == 'github-actions[bot]')
-              || (github.event.workflow_run.actor.login == github.repository_owner
-                && github.event.workflow_run.triggering_actor.login == github.repository_owner)
-            ))
-        )
+        && github.event.workflow_run.actor.login == github.repository_owner
+        && github.event.workflow_run.triggering_actor.login == github.repository_owner
         && (github.run_attempt == '1' || github.triggering_actor == github.repository_owner)
       )
       || (
@@ -260,30 +248,17 @@ jobs:
               return;
             }
 
-            const [pullRequestRuns, dispatchedRuns] = await Promise.all([
-              github.paginate(
-                github.rest.actions.listWorkflowRuns,
-                {
-                  ...context.repo,
-                  workflow_id: 'ci.yml',
-                  event: 'pull_request',
-                  branch: pr.head.ref,
-                  per_page: 100
-                },
-                response => response.data.workflow_runs
-              ),
-              github.paginate(
-                github.rest.actions.listWorkflowRuns,
-                {
-                  ...context.repo,
-                  workflow_id: 'ci.yml',
-                  event: 'workflow_dispatch',
-                  branch: 'main',
-                  per_page: 100
-                },
-                response => response.data.workflow_runs
-              )
-            ]);
+            const pullRequestRuns = await github.paginate(
+              github.rest.actions.listWorkflowRuns,
+              {
+                ...context.repo,
+                workflow_id: 'ci.yml',
+                event: 'pull_request',
+                branch: pr.head.ref,
+                head_sha: pr.head.sha,
+                per_page: 100
+              }
+            );
 
             const [baseCI, mergeCI] = await Promise.all([
               github.rest.repos.getContent({
@@ -307,21 +282,20 @@ jobs:
               && mergeCI.data.type === 'file'
               && baseCI.data.sha === mergeCI.data.sha);
 
-            async function isTrustedPullRequestRun(run) {
+            function isTrustedPullRequestRun(run) {
               if (!trustedPullRequestCI
                   || run.event !== 'pull_request'
                   || run.path !== '.github/workflows/ci.yml'
                   || run.head_branch !== pr.head.ref
                   || run.head_sha !== pr.head.sha
-                  || run.head_repository?.id !== pr.head.repo.id) {
+                  || run.head_repository?.id !== pr.head.repo.id
+                  || run.display_title === `CI skipped metadata edit for PR #${pr.number}`) {
                 return false;
               }
 
               const snapshot = parseSnapshot(run.display_title);
-              const legacyTitleMatches = run.display_title === `CI for PR #${pr.number} targeting ${pr.base.ref}`;
               const associations = Array.isArray(run.pull_requests) ? run.pull_requests : [];
               if (snapshot && !snapshotMatches(snapshot, pr)) return false;
-              if (!snapshot && !legacyTitleMatches && associations.length === 0) return false;
               if (associations.length > 0) {
                 return associations.some(association => associationMatches(association, pr));
               }
@@ -330,49 +304,15 @@ jobs:
               // alone only when the PR number, both refs, and all SHAs match
               // the separately fetched PR object. This binds even a shared
               // source branch to the exact target snapshot.
-              if (!snapshotMatches(snapshot, pr)) return false;
-              return true;
+              return snapshotMatches(snapshot, pr);
             }
 
-            function isTrustedDispatchRun(run) {
-              const snapshot = parseSnapshot(run.display_title);
-              const associations = Array.isArray(run.pull_requests) ? run.pull_requests : [];
-              return run.event === 'workflow_dispatch'
-                && run.path === '.github/workflows/ci.yml'
-                && run.head_branch === 'main'
-                && run.head_repository?.id === context.payload.repository.id
-                && snapshotMatches(snapshot, pr)
-                && (associations.length === 0
-                    || associations.some(association => associationMatches(association, pr)));
-            }
-
-            const matchingRuns = [];
-            for (const run of pullRequestRuns) {
-              if (await isTrustedPullRequestRun(run)) matchingRuns.push(run);
-            }
-            for (const run of dispatchedRuns) {
-              if (isTrustedDispatchRun(run)) matchingRuns.push(run);
-            }
-            matchingRuns.sort((a, b) =>
-              b.run_number - a.run_number || b.run_attempt - a.run_attempt);
-            const latest = matchingRuns[0];
+            const [latest] = pullRequestRuns.filter(isTrustedPullRequestRun)
+              .sort((a, b) => b.run_number - a.run_number || b.run_attempt - a.run_attempt);
 
             if (!latest || latest.status !== 'completed' || latest.conclusion !== 'success') {
               core.info('The current PR snapshot needs a successful trusted CI run before review.');
               return;
-            }
-
-            if (latest.event === 'workflow_dispatch') {
-              const jobs = await github.paginate(
-                github.rest.actions.listJobsForWorkflowRun,
-                { ...context.repo, run_id: latest.id, per_page: 100 },
-                response => response.data.jobs
-              );
-              const validation = jobs.find(job => job.name === 'Validate trusted dispatch inputs');
-              if (validation?.status !== 'completed' || validation.conclusion !== 'success') {
-                core.info('The trusted CI dispatch did not validate its pull request snapshot.');
-                return;
-              }
             }
 
             if (upstream && (latest.id !== upstream.id || latest.run_attempt !== upstream.run_attempt)) {

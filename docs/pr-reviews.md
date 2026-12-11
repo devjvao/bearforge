@@ -107,27 +107,12 @@ Findings appear as inline comments from the configured App, with a fresh summary
 for each run. Existing inline comments are preserved. Each run reviews the full
 PR diff.
 
-CI run eligibility uses GitHub's PR association when available and checks the
-tested base/head SHAs plus the synthetic merge SHA. If GitHub omits that
-association, the run title must contain the exact base/head refs and SHA
-snapshot and is checked against the PR API, including when multiple open PRs
-share a source branch. A `pull_request` run is eligible only when
-`.github/workflows/ci.yml` has the same
-blob at the PR base and merge commit; a PR cannot weaken the test gate it asks
-OCR to trust. CI workflow changes therefore need a trusted run from the version
-on `main` before OCR can use them. A PR that changes `ci.yml` cannot use its own
-PR-triggered CI for OCR; this check fails closed until trusted CI is available.
-When a change to `ci.yml` reaches `main`, the CI rollout workflow dispatches a
-fresh, exact-snapshot CI run for each open same-repository PR with a complete
-GitHub merge snapshot. It skips fork PRs so it does not bypass GitHub's
-contributor approval policy. Its validation job rejects a PR that changed while
-the rollout was in flight. The rollout also supplies fresh run metadata for PRs
-that only have old CI runs. Legacy CI runs for fork PRs remain eligible when
-GitHub's run association proves the exact PR and tested base/head SHAs. If
-GitHub omitted that association, the owner can run **CI > Run workflow** on
-`main` after reviewing the fork PR and enter its current snapshot values; the
-dispatch validates and tests that exact snapshot. Contributor PRs still need
-the owner's `/open-code-review` comment after CI passes.
+OCR checks GitHub's CI run association against the current PR when available.
+Older CI runs qualify when that association confirms the PR, source and target
+branches, and both tested commit SHAs. New runs record the synthetic merge SHA
+in the run title as well. If GitHub omits the association, OCR requires the
+full snapshot from the title to match the PR API. CI qualifies only when
+`.github/workflows/ci.yml` is identical at the PR base and merge commits.
 
 ## Approving contributor test CI
 
@@ -161,9 +146,8 @@ Then post `/open-code-review` after CI succeeds and confirm the run targets the
 same base, head, and merge SHAs. For an outside PR, confirm test CI waits for
 approval and OCR skips automatically; approve the test workflow, wait for it to
 pass, then post the owner command. A command sent before CI passes is not queued.
-For a change to `ci.yml`, confirm the trusted-main rollout dispatches exact
-snapshots for the other open PRs. Raw review output and logs are uploaded as
-workflow artifacts by the OCR action. Reviews consume OpenAI API tokens,
+Raw review output and logs are uploaded as workflow artifacts by the OCR
+action. Reviews consume OpenAI API tokens,
 including when manually requested again.
 
 The workflow pins the action to an immutable commit and the OCR CLI to `1.13.11`.
