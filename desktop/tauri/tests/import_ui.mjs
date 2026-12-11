@@ -24,14 +24,22 @@ test('import retains hidden selections, rejects disabled rows, and confirms the 
   assert.equal(calls.length,0);
   await session.discover();
   session.select(['A'],true);
+  session.setRepositoryId('A','owner-alpha');
   session.state.query = 'BETa';
   session.select(importMatches(rows,session.state.query).map(row=>row.id),true);
   assert.deepEqual([...session.state.selected],['A','B']);
   await session.review();
+  assert.deepEqual(calls.find(([name])=>name === 'review_repository_import')[1], {
+    discoveryToken:'discovery', selections:[{id:'A',repositoryId:'owner-alpha'},{id:'B',repositoryId:'beta'}],
+  });
   session.back();
   assert.equal(session.state.query,'BETa');
   assert.deepEqual([...session.state.selected],['A','B']);
-  await session.review(); await session.confirm();
+  await session.review();
+  assert.deepEqual(calls.filter(([name])=>name === 'review_repository_import')[1][1].selections, [
+    {id:'A',repositoryId:'owner-alpha'},{id:'B',repositoryId:'beta'},
+  ]);
+  await session.confirm();
   assert.equal(calls.find(([name])=>name === 'confirm_repository_import')[1].token,'review');
   assert.equal(session.state.results[1].status,'failed');
   await session.resume('batch');
@@ -94,7 +102,7 @@ test('oversized review keeps search and selection available to reduce the batch'
     if (command === 'begin_repository_discovery') return 'request';
     if (command === 'discover_repositories') { attempts++; return {token:'catalog',rows}; }
     if (command === 'review_repository_import') {
-      if (args.repositoryIds.length > 1) throw new Error('Import in smaller batches.');
+      if (args.selections.length > 1) throw new Error('Import in smaller batches.');
       return {token:'review',rows:[rows[0]]};
     }
   }, () => {}, () => {});

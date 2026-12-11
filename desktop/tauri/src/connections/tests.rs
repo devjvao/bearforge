@@ -2,6 +2,9 @@ use super::*;
 use http::{Response, Transport};
 use std::sync::Mutex;
 use url::Url;
+#[cfg(windows)]
+mod private_worktree;
+mod reassignment;
 
 struct Fixture {
     seen: Mutex<Vec<String>>,
@@ -89,9 +92,42 @@ fn failed_verification_has_no_local_effect() {
     let store = ConnectionStore::new(tmp.path());
     assert!(store.list().unwrap().is_empty());
     let io = Fixture::new(&[("{}", None)]);
-    assert!(store.save_with(input(Provider::Github, ""), &io).is_err());
+    assert!(
+        store
+            .save_with_storage(input(Provider::Github, ""), &io, None)
+            .is_err()
+    );
+    assert_eq!(io.seen.lock().unwrap().len(), 1);
     assert!(!store.dir.exists());
 }
+
+#[test]
+fn unsupported_credential_storage_refuses_save_before_provider_or_registry_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::new(tmp.path());
+    let io = Fixture::new(&[("{}", None)]);
+    let limitation = "Native credential storage is unavailable.";
+    let result = store.save_with_storage(input(Provider::Github, ""), &io, Some(limitation));
+    assert!(io.seen.lock().unwrap().is_empty(), "contacted the provider");
+    assert!(
+        !store.dir.exists(),
+        "created connection or cleanup metadata"
+    );
+    assert_eq!(result.err().as_deref(), Some(limitation));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn direct_save_reports_unavailable_native_credential_storage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::new(tmp.path());
+    let limitation = ConnectionStore::credential_storage_limitation().unwrap();
+    assert!(limitation.contains("Windows Credential Manager"));
+    let result = store.save(input(Provider::Github, "https://forge.invalid"));
+    assert_eq!(result.err().as_deref(), Some(limitation));
+    assert!(!store.dir.exists());
+}
+
 #[cfg(windows)]
 struct TestCredential(String);
 
@@ -105,6 +141,7 @@ impl Drop for TestCredential {
 #[cfg(windows)]
 #[test]
 fn disposable_native_credential_roundtrip_and_scope_binding() {
+    assert!(ConnectionStore::credential_storage_limitation().is_none());
     let tmp = tempfile::tempdir().unwrap();
     let store = ConnectionStore::new(tmp.path());
     let io = Fixture::new(&[(r#"{"id":12,"login":"fixture"}"#, None)]);
@@ -156,6 +193,9 @@ fn disposable_native_credential_roundtrip_and_scope_binding() {
 mod provider_pages;
 
 mod https;
+
+#[cfg(windows)]
+mod token_rotation;
 
 #[cfg(windows)]
 #[test]

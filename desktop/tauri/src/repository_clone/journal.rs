@@ -17,7 +17,7 @@ use crate::{
 
 const STAGE_PREFIX: &str = ".bearforge-clone-";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
     version: u32,
@@ -28,7 +28,7 @@ pub(super) struct Record {
     pub phase: Phase,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Phase {
     Planned,
@@ -36,7 +36,7 @@ pub(super) enum Phase {
     Ready { stage: Stage },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Stage {
     pub name: String,
@@ -150,9 +150,33 @@ impl Record {
         Self::read(&path, id)
     }
 
+    pub fn for_abandon_review(data: &Path, id: &str) -> Result<Self, WorkspaceError> {
+        if !valid_id(id) {
+            return Err(conflict("Unrecognized operation identifier."));
+        }
+        let path = operation_file::inspect_only_pending(data, &format!("{id}.json"))?;
+        Self::read(&path, id)
+    }
+
+    pub fn can_abandon(&self) -> bool {
+        // Windows Git descendants belong to a kill-on-close job. On POSIX a
+        // crash can release the mutation lock while Git still writes to staging.
+        !(cfg!(unix)
+            && matches!(
+                self.phase,
+                Phase::Cloning {
+                    child_running: true,
+                    ..
+                }
+            ))
+    }
+
     fn summary(&self) -> CloneOperation {
         let detail = match self.phase {
             Phase::Planned => "Clone requested. Staging has not completed.",
+            Phase::Cloning { .. } if !self.can_abandon() => {
+                "Git may still be writing to the interrupted staging folder. Resume uses a new staging folder."
+            }
             Phase::Cloning { .. } => {
                 "The clone was interrupted during staging. Resume to retry the clone."
             }
@@ -166,6 +190,7 @@ impl Record {
             destination: self.destination(),
             detail: detail.to_owned(),
             can_resume: true,
+            can_abandon: self.can_abandon(),
         }
     }
 }
@@ -201,6 +226,7 @@ pub(super) fn list(data: &Path) -> Result<Vec<CloneOperation>, WorkspaceError> {
                 destination: PathBuf::new(),
                 detail: err.to_string(),
                 can_resume: false,
+                can_abandon: false,
             },
         });
     }

@@ -4,13 +4,23 @@ import { checkDesktopLayout } from './layout-checks.mjs';
 const connections = [];
 const calls = [];
 let layoutResponses;
+const storageLimitation = 'Saved connections require Windows Credential Manager. This platform does not support saving connections.';
+let credentialStorageLimitation = null;
 const workspaces = [{id:'alpha',name:'Alpha',folder:'D:/work/alpha',worktreeCount:1},
   {id:'beta',name:'Beta',folder:'D:/work/beta',worktreeCount:0}];
-const rows = ['a','b','blocked'].map(id=>({id,repositoryId:id,fullName:'acme/' + id,
-  cloneUrl:'https://github.com/acme/' + id + '.git',disabledReason:id === 'blocked' ? 'Already managed' : null}));
+const rows = [['a','team/api'],['b','other/api'],['blocked','other/blocked']].map(([id,fullName])=>({
+  id,fullName,repositoryId:fullName.split('/')[1],cloneUrl:'https://github.com/' + fullName + '.git',
+  disabledReason:id === 'blocked' ? 'Already managed' : null,
+}));
 let cleanFailure = false;
 let finishImport;
 let cloneReview, usedCloneAccount;
+let pausedClone, abandonToken;
+let orphanedConnection;
+let catalogMembershipFixture = false;
+let catalogStatus;
+let openedCatalogWorkspace;
+const catalogWorkspaces = workspaces.map((workspace,i)=>({...workspace,name:'Atlas',folder:'D:/work/'+(i+1)+'/Atlas'}));
 let selected, pendingBatch, pendingPR, pendingReview, pendingStatus, listFailure = false;
 const sourceBranch = 'codex/2-5-add-courts-to-a-venue-with-pricing';
 const pullRequests = [
@@ -18,20 +28,62 @@ const pullRequests = [
   {number:27,title:'Backport import',targetBranch:'release/maintenance-for-existing-workspace-imports',state:'open',url:'https://github.com/acme/a/pull/27'},
 ];
 const browserRequests = [];
-const results = [{repositoryId:'a',status:'completed'},{repositoryId:'b',status:'failed',error:'Clone interrupted'}];
-window.__TAURI__ = {core:{invoke:async (command,args={}) => {
+window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessage = onmessage; } }, invoke:async (command,args={}) => {
   if (layoutResponses && Object.hasOwn(layoutResponses, command)) return layoutResponses[command];
   calls.push(command);
   switch (command) {
     case 'list_workspaces': return workspaces;
     case 'choose_workspace_folder': throw Error('Could not inspect the folder (O sistema não pode encontrar o arquivo especificado. (os error 2)).');
-    case 'open_workspace': return workspaces.find(row=>row.id===args.workspaceId);
+    case 'open_workspace':
+      if (catalogMembershipFixture) {
+        openedCatalogWorkspace = args.workspaceId;
+        return catalogWorkspaces.find(row=>row.id===args.workspaceId);
+      }
+      return workspaces.find(row=>row.id===args.workspaceId);
+    case 'begin_workspace_status': return String(calls.length);
+    case 'cancel_workspace_status': return;
     case 'workspace_status':
+      if (catalogMembershipFixture) {
+        const rows = ['aaa','api'].map(id=>({id,branch:'main',folder:'D:/work/Atlas/'+id,head:'abcdef',status:'clean'}));
+        args.onRow.onmessage(rows[0]);
+        return new Promise(resolve => {
+          catalogStatus = { emitPreferred: () => args.onRow.onmessage(rows[1]),
+            finish: () => resolve({rows:rows.map(row=>({...row})),warnings:[]}) };
+        });
+      }
       if (pendingStatus) return new Promise(resolve=>{pendingStatus=resolve;});
       return {rows:[],warnings:[]};
     case 'get_bare_storage': return {kind:'verified',folder:'D:/bare'};
-    case 'list_clone_operations': if (listFailure) throw Error('Could not read operation records'); return [];
-    case 'list_repositories': return [{id:'api', workspaceCount:0}];
+    case 'list_clone_operations': if (listFailure) throw Error('Could not read operation records'); return pausedClone ? [pausedClone] : [];
+    case 'review_clone_abandon':
+      if (args.id !== pausedClone.id) throw Error('Wrong clone');
+      abandonToken = 'abandon-' + calls.length;
+      return { token: abandonToken, ...pausedClone, staging: 'D:/bare/.bearforge-clone-stage', stagingPresent: true, destinationPresent: false, registered: false };
+    case 'cancel_clone_abandon':
+      if (args.token !== abandonToken) throw Error('Wrong confirmation');
+      abandonToken = null;
+      return;
+    case 'confirm_clone_abandon':
+      if (args.token !== abandonToken || !abandonToken) throw Error('Missing reviewed clone');
+      pausedClone = null;
+      return ['D:/bare/.bearforge-clone-stage'];
+    case 'list_repositories':
+      if (catalogMembershipFixture) return [
+        {id:'api',workspaceCount:2,workspaces:catalogWorkspaces},
+        {id:'tools',workspaceCount:1,workspaces:[catalogWorkspaces[0]]},
+        {id:'unused',workspaceCount:0,workspaces:[]},
+      ];
+      return [{id:'api', workspaceCount:0, connectionId:orphanedConnection}];
+    case 'repository_reassignment_options': return {origin:rows[0].cloneUrl, previousConnectionId:'removed', accounts:[
+      {id:'other',name:'Replacement',authorized:connections[1].gitRepositories.includes(rows[0].cloneUrl)}]};
+    case 'authorize_reassignment':
+      if (args.connectionId !== 'other' || args.repositoryId !== 'api' || args.origin !== rows[0].cloneUrl) throw Error('Wrong grant');
+      connections[1].gitRepositories.push(rows[0].cloneUrl);
+      return;
+    case 'reassign_repository':
+      if (args.connectionId !== 'other' || args.repositoryId !== 'api' || args.previousConnectionId !== 'removed' || !connections[1].gitRepositories.includes(rows[0].cloneUrl)) throw Error('Wrong reassignment');
+      orphanedConnection = 'other';
+      return;
     case 'list_worktree_add_operations': return [];
     case 'review_worktree_add':
       return {token:'add-token', workspaceId:args.workspaceId, workspaceFolder:'D:/work/alpha', repositoryId:args.repositoryId,
@@ -42,6 +94,7 @@ window.__TAURI__ = {core:{invoke:async (command,args={}) => {
       return;
     case 'list_import_operations': return pendingBatch ? [pendingBatch] : [];
     case 'list_connections': return connections.slice();
+    case 'credential_storage_limitation': return credentialStorageLimitation;
     case 'review_repository_clone':
       cloneReview={token:'clone-token',source:args.source,sourceKind:'remote',repositoryId:args.repositoryId,
         destination:'D:/bare/' + args.repositoryId + '.git'};
@@ -60,27 +113,48 @@ window.__TAURI__ = {core:{invoke:async (command,args={}) => {
       const item={...record,id:['auth','other','enterprise'][connections.length],account:'fixture',gitRepositories:[]};
       connections.push(item); return item;
     }
+    case 'replace_connection_token': {
+      if (args.connectionId !== connections[0].id || args.token !== 'replacement-token' || by('replace-token-value').value !== '') {
+        throw Error('Replacement token was retained or sent to the wrong account.');
+      }
+      return connections[0];
+    }
     case 'authorize_repository_git': connections[0] = {...connections[0],gitRepositories:[args.repositoryUrl]}; return connections[0];
     case 'begin_repository_discovery': return String(calls.length);
     case 'cancel_repository_discovery': return;
     case 'discover_repositories': return {token:'catalog',rows};
-    case 'review_repository_import':
-      selected = rows.filter(row=>args.repositoryIds.includes(row.id));
+    case 'review_repository_import': {
+      if (args.discoveryToken !== 'catalog') throw Error('Wrong reviewed discovery');
       if (pendingReview) return new Promise(resolve=>{pendingReview=resolve;});
-      return {token:'review',rows:selected.map(row=>({...row,destination:'D:/bare/' + row.id + '.git'}))};
+      const ids = new Set();
+      selected = args.selections.map(({id,repositoryId}) => {
+        const candidate = rows.find(row=>row.id===id && !row.disabledReason);
+        if (!candidate) throw Error('Invalid provider repository ID');
+        if (ids.has(repositoryId)) throw Error('Choose distinct local IDs.');
+        ids.add(repositoryId);
+        return {...candidate,repositoryId,destination:'D:/bare/' + repositoryId + '.git'};
+      });
+      return {token:'review',rows:selected};
+    }
     case 'cancel_import_review': case 'get_operation_progress': return null;
-    case 'confirm_repository_import':
+    case 'confirm_repository_import': {
       if (args.token !== 'review' || !args.requestId) throw Error('Missing reviewed import');
+      const results = selected.map(row => row.id === 'b'
+        ? {repositoryId:row.repositoryId,status:'failed',error:'Clone interrupted'}
+        : {repositoryId:row.repositoryId,status:'completed'});
       if (cleanFailure) {
         connections[0] = {...connections[0],gitRepositories:[...connections[0].gitRepositories,rows[1].cloneUrl]};
-        return {id:'finished',rows:[results[1]],canResume:false};
+        return {id:'finished',rows:results,canResume:false};
       }
       return new Promise(resolve=>{
         finishImport = () => resolve(pendingBatch = {id:'batch',rows:results});
       });
-    case 'resume_repository_import':
+    }
+    case 'resume_repository_import': {
       if (args.id !== pendingBatch.id) throw Error('Wrong batch');
-      pendingBatch = null; return {id:'batch',rows:results.map(row=>({...row,status:'completed',error:null}))};
+      const resumed = pendingBatch.rows.map(row=>({...row,status:'completed',error:null}));
+      pendingBatch = null; return {id:'batch',rows:resumed};
+    }
     case 'begin_pull_request_inspection': return String(calls.length);
     case 'cancel_pull_request_inspection': return;
     case 'inspect_workspace_pull_requests':
@@ -112,6 +186,37 @@ window.addEventListener('error',event=>{if(event.message) void report(event.mess
 window.addEventListener('unhandledrejection',event=>void report(String(event.reason)));
 async function run() {
   await until(()=>by('workspace-list')?.children.length,'initial workspace cards');
+  orphanedConnection = 'removed';
+  click('show-repositories');
+  await until(()=>by('catalog-rows').querySelector('[data-reassign]')?.checkVisibility(), 'catalog offers reassignment for a removed connection');
+  orphanedConnection = null;
+  click('show-workspaces');
+  catalogMembershipFixture = true;
+  click('show-repositories');
+  const catalogLinks = () => [...by('catalog-rows').querySelectorAll('a[data-workspace-id]')];
+  await until(()=>catalogLinks().length===3, 'catalog links for zero, one and two memberships');
+  check(by('catalog-rows').textContent.includes('0 workspaces'),'unused repository shows zero memberships');
+  set('repository-filter','nothing-matches','input');
+  check(!catalogLinks().length && by('catalog-state').textContent.includes('No repositories match'),'empty repository filter');
+  set('repository-filter','Atlas','input');
+  check(catalogLinks().length===3 && !by('catalog-rows').textContent.includes('unused'),'filter by workspace display name');
+  const target = catalogLinks().find(link=>link.dataset.workspaceId==='beta');
+  target.focus();
+  check(document.activeElement===target && target.tabIndex===0,'duplicate workspace link can receive keyboard focus');
+  target.click();
+  await until(()=>openedCatalogWorkspace==='beta' && catalogStatus && by('detail-title').textContent==='aaa','first status row in the selected workspace');
+  const firstRow = by('repository-rows').querySelector('button');
+  firstRow.focus();
+  check(document.activeElement===firstRow && by('worktree-list').getAttribute('aria-busy')==='true','first row receives focus during the scan');
+  catalogStatus.emitPreferred();
+  await until(()=>by('detail-title').textContent==='api','selected repository detail as its status arrives');
+  check(document.activeElement===firstRow && by('worktree-list').getAttribute('aria-busy')==='true','later status row preserves focus on the existing row');
+  catalogStatus.finish();
+  await until(()=>by('worktree-list').getAttribute('aria-busy')==='false','ordered status snapshot');
+  check(document.activeElement===firstRow && by('detail-title').textContent==='api','final snapshot preserves focus and repository selection');
+  catalogMembershipFixture = false;
+  set('repository-filter','','input');
+  click('show-workspaces');
   await checkDesktopLayout({by, click, until, check, useResponses:data => { layoutResponses = data; }});
   click('choose-folder');
   await until(()=>by('notice').checkVisibility(),'workspace folder notification');
@@ -134,11 +239,41 @@ async function run() {
   check(by('storage-panel').checkVisibility(), 'Settings opens bare storage');
   click('settings-operations');
   check(by('operations-panel').checkVisibility() && !by('storage-panel').checkVisibility(), 'open Operations and recovery');
+  pausedClone = {id:'paused-id', repositoryId:'paused', source:'D:/work/seed', sourceKind:'local',
+    destination:'D:/bare/paused.git', canResume:true, canAbandon:true, detail:'Interrupted during staging.'};
+  await until(()=>!by('refresh-operations').disabled,'initial recovery list');
+  click('refresh-operations');
+  const abandonButton = () => by('operation-list').querySelector('[data-abandon-id]');
+  await until(()=>abandonButton() && !abandonButton().disabled,'standalone clone abandon action');
+  abandonButton().click();
+  await until(()=>by('abandon-dialog')?.open && !by('confirm-abandon').disabled,'abandon confirmation');
+  for (const value of ['paused-id','D:/work/seed','D:/bare/paused.git','D:/bare/.bearforge-clone-stage']) {
+    check(by('abandon-dialog').textContent.includes(value), 'abandon preview shows ' + value);
+  }
+  click('cancel-abandon');
+  await until(()=>!by('abandon-dialog').open && !abandonToken,'cancel abandon review');
+  check(abandonButton()?.checkVisibility() && !calls.includes('confirm_clone_abandon'),'canceled clone remains pending');
+  check(document.activeElement === abandonButton(), 'cancel returns focus to Abandon');
+  abandonButton().click();
+  await until(()=>by('abandon-dialog').open && !by('confirm-abandon').disabled,'new abandon confirmation');
+  click('confirm-abandon');
+  await until(()=>by('operations-status').textContent.includes('No unfinished') && !abandonButton(),'retired clone journal');
+  check(by('recovery-feedback').textContent.includes('D:/bare/.bearforge-clone-stage'),'preserved clone staging path');
+  check(document.activeElement === by('recovery-feedback'), 'abandon result receives focus');
+  click('dismiss-recovery');
   click('settings-storage');
   check(by('storage-panel').checkVisibility() && !by('operations-panel').checkVisibility(), 'return to Storage');
   click('show-repositories');
   await until(()=>!by('import-repositories').disabled,'verified storage');
-  click('import-repositories'); click('import-open-connections'); click('add-connection');
+  click('import-repositories'); click('import-open-connections');
+  credentialStorageLimitation = storageLimitation;
+  click('add-connection');
+  check(!by('connection-dialog').open, 'Connections does not open token entry without credential storage');
+  await until(()=>by('connection-result').checkVisibility() && by('connection-result').textContent === storageLimitation,'Connections explains unavailable credential storage');
+  check(!calls.includes('save_connection'),'Connections did not send a token');
+  click('dismiss-connection');
+  credentialStorageLimitation = null;
+  click('add-connection'); await until(()=>by('connection-dialog').open,'Connections token entry');
   set('connection-name','Team'); set('connection-token','cleared');
   set('connection-provider','bitbucket-cloud','change');
   check(!by('connection-workspace-field').hidden && by('connection-token').value === '','provider form switch');
@@ -154,7 +289,15 @@ async function run() {
   click('dismiss-git-access');
   check(!by('git-access-result').checkVisibility() && by('git-access-list').textContent.includes(rows[0].cloneUrl),'dismiss Git access notification and retain grant');
   click('close-git-access'); check(document.activeElement.textContent==='Git access','restore focus to updated connection');
-  click('add-connection'); set('connection-name','Another account'); set('connection-token','fixture-token'); click('connection-submit');
+  const replaceToken = [...by('connection-rows').querySelectorAll('button')].find(button => button.textContent === 'Replace token');
+  check(!!replaceToken, 'saved connection offers token replacement');
+  replaceToken.click();
+  check(by('replace-token-dialog').open && by('replace-token-account').textContent.includes('fixture'), 'token replacement shows the saved account');
+  set('replace-token-value','replacement-token'); click('replace-token-submit');
+  await until(()=>!by('replace-token-dialog').open && calls.includes('replace_connection_token'),'token replacement');
+  check(connections[0].gitRepositories.includes(rows[0].cloneUrl) && document.activeElement.textContent === 'Replace token','token replacement retains grants and restores focus');
+  click('add-connection'); await until(()=>by('connection-dialog').open,'second Connections token entry');
+  set('connection-name','Another account'); set('connection-token','fixture-token'); click('connection-submit');
   await until(()=>connections.length===2 && !by('connection-dialog').open,'second connection');
   check(by('dismiss-connection').checkVisibility(),'later connection save shows a fresh notification');
   click('show-repositories');
@@ -182,18 +325,33 @@ async function run() {
   check(by('import-review').hidden && by('import-count').textContent==='0 selected','different connection resets import');
   click('discover-repositories'); await until(()=>by('import-rows').children.length===3,'second discovery');
   by('import-rows').querySelector('input[value=a]').click();
-  set('import-query','/b'); click('select-import-matches');
+  set('import-query','other/'); click('select-import-matches');
   check(by('import-count').textContent==='2 selected','selection across searches');
-  check(by('import-rows').querySelector('input[value=blocked]').disabled,'collision eligibility');
-  click('review-import'); await until(()=>!by('import-review').hidden,'review');
-  check(by('import-destinations').textContent.includes('D:/bare/b.git'),'absolute destination');
+  check(by('import-rows').querySelector('input[value=blocked]').disabled,'managed repository is unselectable');
+  click('review-import');
+  await until(()=>by('import-error').textContent.includes('distinct local IDs'),'duplicate local destinations refused');
+  const localId = id => by('import-rows').querySelector('input[data-import-id="' + id + '"]');
+  const rename = (id, value) => {
+    const input = localId(id);
+    input.value = value;
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+  };
+  rename('b','other-api');
+  set('import-query','team/'); rename('a','team-api');
+  set('import-query','other/');
+  check(localId('b').value==='other-api','filtering preserves edited local IDs');
+  click('review-import'); await until(()=>!by('import-review').hidden,'review renamed mappings');
+  for (const [index, id] of ['team-api','other-api'].entries()) {
+    const reviewed = by('import-destinations').children[index].textContent;
+    check(reviewed.includes('D:/bare/' + id + '.git') && reviewed.includes(rows[index].cloneUrl),'local destination retains its reviewed provider origin');
+  }
   const accountName = by('import-connection').selectedOptions[0].textContent;
   check(by('import-review-caption').textContent.includes('saves Git access') &&
     by('import-review-caption').textContent.includes(accountName) &&
     by('import-review-caption').textContent.includes('revoke'), 'review names the persistent Git grant and account');
   check(document.activeElement===by('back-import'),'review keyboard focus');
   click('back-import'); check(document.activeElement===by('import-query'),'restore search focus');
-  check(by('import-query').value==='/b' && by('import-count').textContent==='2 selected','back retains selections');
+  check(by('import-query').value==='other/' && by('import-count').textContent==='2 selected' && localId('b').value==='other-api','back retains selection and local IDs');
   click('review-import'); await until(()=>!by('import-review').hidden,'second review'); click('confirm-import');
   await until(()=>typeof finishImport==='function' && by('stop-import').checkVisibility(),'active import progress');
   check(!by('dismiss-import').checkVisibility(), 'active import keeps its progress and pause controls');
@@ -210,7 +368,7 @@ async function run() {
   await until(()=>by('recovery-feedback').textContent.includes('2 of 2'),'successful import notification');
   click('show-repositories');
   await until(()=>!by('import-repositories').disabled,'repository library after successful resume');
-  check(by('import-outcomes').children.length===2 && by('import-feedback').textContent.includes('2 of 2'),'new import results after dismissal');
+  check(by('import-outcomes').children.length===2 && by('import-outcomes').textContent.includes('other-api') && by('import-feedback').textContent.includes('2 of 2'),'resumed results retain local IDs');
   click('dismiss-import');
   check(!by('import-result').checkVisibility() && document.activeElement===by('import-repositories'),'dismiss the entire completed import notification');
   click('show-settings'); click('settings-operations');
@@ -237,13 +395,13 @@ async function run() {
   check(by('add-review-commit').textContent==='a'.repeat(40),'review shows pinned starting commit');
   const priorRefreshes=calls.filter(cmd=>cmd==='workspace_status').length;
   click('confirm-add');
-  await until(()=>calls.filter(cmd=>cmd==='workspace_status').length>priorRefreshes && !by('refresh').disabled,'worktree refresh after confirmation');
+  await until(()=>calls.filter(cmd=>cmd==='workspace_status').length>priorRefreshes && by('worktree-list').getAttribute('aria-busy')==='false','worktree refresh after confirmation');
   click('show-settings'); click('settings-operations');
   await until(()=>by('recovery-feedback').textContent.includes('Added api'),'worktree operation in Settings');
   click('dismiss-recovery');
   check(!by('recovery-feedback').checkVisibility() && document.activeElement===by('settings-operations'),'dismiss operation from Settings');
   click('show-workspaces'); by('workspace-list').querySelector('[data-workspace=alpha]').click();
-  await until(()=>!by('detail-view').hidden && !by('refresh').disabled, 'reopen added workspace');
+  await until(()=>!by('detail-view').hidden && by('worktree-list').getAttribute('aria-busy')==='false', 'reopen added workspace');
   check(!by('add-result').checkVisibility(),'dismissed worktree notification stays closed');
   click('refresh'); click('pr-tab'); await until(()=>!by('pr-inspect').disabled,'inspection action');
   check(!calls.includes('inspect_workspace_pull_requests'),'offline local refresh');
@@ -281,7 +439,7 @@ async function run() {
   pendingStatus=true; click('refresh');
   await until(()=>typeof pendingStatus==='function','parallel local refresh');
   const localDone = pendingStatus; pendingStatus=null; localDone({rows:[],warnings:[]});
-  await until(()=>!by('refresh').disabled,'independent local completion');
+  await until(()=>by('worktree-list').getAttribute('aria-busy')==='false','independent local completion');
   check(by('pr-inspect').disabled && by('pr-rows').textContent.includes('#25'),'retain shown PR snapshot during local refresh');
   click('workspace-back'); by('workspace-list').querySelector('[data-workspace=beta]').click();
   await until(()=>by('workspace-title').textContent==='Beta','workspace switch');
@@ -311,13 +469,33 @@ async function run() {
   click('clone-edit-source');
   check(by('clone-source').value.includes('enterprise.example') && by('clone-id').value==='my-private-copy' && !by('clone-source').disabled,'edit a private or unavailable URL without losing the draft');
   click('review-clone'); await until(()=>by('clone-add-connection').checkVisibility(),'retry edited URL');
-  click('clone-add-connection'); check(by('clone-dialog').open && by('connection-dialog').open,'setup overlays clone');
+  credentialStorageLimitation = storageLimitation;
+  const saves = calls.filter(command=>command==='save_connection').length;
+  click('clone-add-connection');
+  check(!by('connection-dialog').open, 'Clone does not open token entry without credential storage');
+  await until(()=>by('clone-account-message').textContent === storageLimitation,'Clone explains unavailable credential storage');
+  check(by('clone-dialog').open && calls.filter(command=>command==='save_connection').length === saves, 'Clone remains open without sending a token');
+  credentialStorageLimitation = null;
+  click('clone-add-connection'); await until(()=>by('clone-dialog').open && by('connection-dialog').open,'setup overlays clone');
   click('cancel-connection');
   check(!by('connection-dialog').open && by('clone-source').value.includes('enterprise.example') && by('clone-id').value==='my-private-copy','cancel preserves clone details');
-  click('clone-add-connection'); set('connection-name','Enterprise'); set('connection-installation','https://enterprise.example');
+  click('clone-add-connection'); await until(()=>by('connection-dialog').open,'Clone token entry');
+  set('connection-name','Enterprise'); set('connection-installation','https://enterprise.example');
   set('connection-token','fixture-token'); click('connection-submit');
   await until(()=>!by('connection-dialog').open && !by('clone-dialog').open && usedCloneAccount==='enterprise','inline verify-and-save continues the original clone');
   check(by('repositories-view').checkVisibility(),'clone stayed in Repositories');
+  orphanedConnection = 'removed';
+  click('show-workspaces'); click('show-repositories');
+  const reassign = () => by('catalog-rows').querySelector('[data-reassign]');
+  await until(()=>reassign()?.checkVisibility(), 'removed connection reassignment action');
+  reassign().click();
+  await until(()=>by('reassign-dialog')?.open && !by('reassign-account').disabled,'repository reassignment review');
+  check(by('reassign-origin').textContent === rows[0].cloneUrl,'exact managed origin');
+  set('reassign-account','other','change');
+  click('authorize-reassignment');
+  await until(()=>!by('confirm-reassignment').disabled, 'separate authorized grant');
+  click('confirm-reassignment');
+  await until(()=>!by('reassign-dialog').open && !reassign() && orphanedConnection === 'other','repository now uses the replacement account');
   await report('passed');
 }
 window.addEventListener('DOMContentLoaded',()=>run().catch(error=>report(error.stack || String(error))));

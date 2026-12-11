@@ -1,4 +1,5 @@
 import { connectionInput, providerNames } from './connections-session.mjs';
+import { bindTokenRotationView } from './token-rotation-view.mjs';
 
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -13,7 +14,8 @@ function action(caption, handler) {
   return button;
 }
 
-export function bindConnectionsView(e, session) {
+export function bindConnectionsView(e, session, checkCredentialStorage) {
+  const rotation = bindTokenRotationView(e, session);
   const form = e['connection-form'];
   const dialog = e['connection-dialog'];
   const grants = e['git-access-dialog'];
@@ -28,6 +30,8 @@ export function bindConnectionsView(e, session) {
   let selectedId;
   let restoreFocus;
   let savedCallback;
+  let checkingStorage = false;
+  let storageLimitation;
 
   function close(box) {
     if (session.state.pending) return;
@@ -43,6 +47,7 @@ export function bindConnectionsView(e, session) {
   }
   for (const [button, focus] of [['dismiss-connection','add-connection'], ['dismiss-git-access','git-access-url']]) {
     e[button].addEventListener('click', () => {
+      if (button === 'dismiss-connection') storageLimitation = undefined;
       session.clearMessage();
       e[focus].focus({preventScroll:true});
     });
@@ -64,8 +69,18 @@ export function bindConnectionsView(e, session) {
     workspace.value = username.value = token.value = '';
   }
   provider.addEventListener('change', () => { session.clearMessage(); syncProvider(); });
-  function openAdd(trigger, onSaved) {
-    if (session.state.pending || dialog.open) return;
+  function showStorageLimitation(message) {
+    storageLimitation = message;
+    renderConnections();
+  }
+  async function openAdd(trigger, onSaved, showLimitation = showStorageLimitation, isCurrent = () => trigger.isConnected && trigger.getClientRects().length > 0) {
+    if (session.state.pending || dialog.open || checkingStorage) return;
+    checkingStorage = true;
+    const limitation = await checkCredentialStorage();
+    checkingStorage = false;
+    if (session.state.pending || dialog.open || !isCurrent()) return;
+    showLimitation(limitation);
+    if (limitation) return;
     session.clearMessage();
     restoreFocus = trigger;
     savedCallback = onSaved;
@@ -74,7 +89,7 @@ export function bindConnectionsView(e, session) {
     dialog.showModal();
     e['connection-name'].focus();
   }
-  e['add-connection'].addEventListener('click', event => openAdd(event.currentTarget));
+  e['add-connection'].addEventListener('click', event => void openAdd(event.currentTarget));
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const input = connectionInput(provider.value, {name:e['connection-name'].value, installation:installation.value,
@@ -120,11 +135,15 @@ export function bindConnectionsView(e, session) {
         remove.showModal();
         e['cancel-remove-connection'].focus();
       }));
+    const replace = action('Replace token', event => rotation.open(data, event.currentTarget));
+    replace.dataset.replaceToken = '';
+    tools.insertBefore(replace, tools.lastChild);
     item.append(info,tools);
     return item;
   }
 
   function renderConnections() {
+    rotation.render();
     const s = session.state;
     const busy = !!s.pending;
     e['connection-inputs'].disabled = busy;
@@ -158,11 +177,11 @@ export function bindConnectionsView(e, session) {
       e[id].textContent = s.error;
       e[id].hidden = !s.error;
     }
-    const status = s.error || s.feedback || (s.pending === 'verify_connection' ? 'Verifying API access…' : '');
+    const status = storageLimitation || s.error || s.feedback || (s.pending === 'verify_connection' ? 'Verifying API access…' : '');
     e['connection-result'].hidden = !status;
     e['connection-result'].textContent = status;
     e['dismiss-connection'].hidden = !status || busy;
-    e['connection-result'].toggleAttribute('data-error', !!s.error);
+    e['connection-result'].toggleAttribute('data-error', !!(storageLimitation || s.error));
     e['git-access-result'].textContent = s.feedback;
     e['git-access-result'].hidden = !s.feedback;
     e['dismiss-git-access'].hidden = !s.feedback || busy;

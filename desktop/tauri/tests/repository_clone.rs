@@ -161,6 +161,201 @@ fn resumes_an_interrupted_stage_and_handles_publication_idempotently() {
 }
 
 #[test]
+fn replaced_clone_source_still_offers_abandon_after_restart() {
+    let f = Fixture::new();
+    let id = f.pause("Cloning into staging");
+    fs::rename(&f.source, f.root().join("original-source")).unwrap();
+    git(f.root(), &["init", "--bare", "seed"]);
+    let restarted = WorkspaceStore::new(f.store.data_dir().to_owned());
+    assert!(
+        restarted
+            .resume_clone(&id, &AtomicBool::new(false), |_| {})
+            .is_err()
+    );
+    let pending = serde_json::to_value(restarted.list_clone_operations().unwrap()).unwrap();
+    assert_eq!(pending[0]["canAbandon"], true);
+    let stage = fs::read_dir(&f.bare)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let journal = f
+        .store
+        .data_dir()
+        .join("operations/pending")
+        .join(format!("{id}.json"));
+    let before = fs::read(&journal).unwrap();
+    let registry = f.store.data_dir().join("state.json");
+    let catalog = fs::read(&registry).unwrap();
+    fs::write(stage.join("partial"), b"keep").unwrap();
+    let review = restarted.review_clone_abandon(&id).unwrap();
+    assert_eq!(review.details().staging.as_ref(), Some(&stage));
+    assert_eq!(review.details().destination, f.bare.join("api.git"));
+    assert_eq!(review.details().source, f.source.to_str().unwrap());
+    assert_eq!(fs::read(&journal).unwrap(), before);
+    drop(review);
+    assert!(restarted.review_clone(&f.source, "other").is_err());
+    let retained = restarted
+        .confirm_clone_abandon(restarted.review_clone_abandon(&id).unwrap())
+        .unwrap();
+    assert_eq!(retained.as_slice(), std::slice::from_ref(&stage));
+    assert_eq!(fs::read(stage.join("partial")).unwrap(), b"keep");
+    assert_eq!(fs::read(registry).unwrap(), catalog);
+    assert!(!journal.exists());
+    restarted
+        .confirm_clone(
+            restarted
+                .review_clone(&f.root().join("original-source"), "other")
+                .unwrap(),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+}
+
+#[test]
+fn abandon_observes_a_foreign_file_at_the_destination_and_preserves_it() {
+    let f = Fixture::new();
+    let id = f.pause("Cloning into staging");
+    let dest = f.bare.join("api.git");
+    fs::write(&dest, b"keep file").unwrap();
+    let review = f.store.review_clone_abandon(&id).unwrap();
+    assert!(review.details().destination_present);
+    fs::rename(&dest, f.root().join("original-file")).unwrap();
+    fs::write(&dest, b"keep file").unwrap();
+    assert!(f.store.confirm_clone_abandon(review).is_err());
+    let retained = f
+        .store
+        .confirm_clone_abandon(f.store.review_clone_abandon(&id).unwrap())
+        .unwrap();
+    assert!(retained.contains(&dest));
+    assert_eq!(fs::read(dest).unwrap(), b"keep file");
+}
+
+#[test]
+fn old_planned_clone_can_be_abandoned_without_staging_or_an_available_source() {
+    let f = Fixture::new();
+    let id = f.pause("Cloning into staging");
+    let path = f
+        .store
+        .data_dir()
+        .join("operations/pending")
+        .join(format!("{id}.json"));
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["phase"] = serde_json::json!({"kind":"planned"});
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    fs::rename(&f.source, f.root().join("moved-source")).unwrap();
+    let review = f.store.review_clone_abandon(&id).unwrap();
+    assert!(review.details().staging.is_none());
+    let paths = f.store.confirm_clone_abandon(review).unwrap();
+    assert!(paths.is_empty());
+    assert_eq!(
+        fs::read_dir(&f.bare).unwrap().count(),
+        1,
+        "unrecorded folder preserved"
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn abandon_preserves_verified_staging_published_clone_and_registration() {
+    for phase in [
+        "Publishing bare repository",
+        "Registering bare repository",
+        "Finishing operation",
+    ] {
+        let f = Fixture::new();
+        let id = f.pause(phase);
+        let store = WorkspaceStore::new(f.store.data_dir().to_owned());
+        let registry = store.data_dir().join("state.json");
+        let before = fs::read(&registry).unwrap();
+        let directory = fs::read_dir(&f.bare)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        git(&directory, &["branch", "keep-history"]);
+        fs::write(directory.join("local-work"), b"preserve").unwrap();
+        let review = store.review_clone_abandon(&id).unwrap();
+        assert_eq!(review.details().registered, phase == "Finishing operation");
+        let paths = store.confirm_clone_abandon(review).unwrap();
+        assert_eq!(paths.as_slice(), std::slice::from_ref(&directory));
+        assert_eq!(fs::read(registry).unwrap(), before);
+        assert_eq!(fs::read(directory.join("local-work")).unwrap(), b"preserve");
+        assert_eq!(
+            git(&directory, &["rev-parse", "keep-history"]),
+            git(&f.source, &["rev-parse", "HEAD"])
+        );
+        assert!(store.list_clone_operations().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn confirming_abandon_refuses_active_and_stale_reviews_even_with_the_same_ready_journal() {
+    let f = Fixture::new();
+    let id = f.pause("Publishing bare repository");
+    let mut stale = f.store.review_clone_abandon(&id).unwrap();
+    let journal = f
+        .store
+        .data_dir()
+        .join("operations/pending")
+        .join(format!("{id}.json"));
+    let before = fs::read(&journal).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(f.store.data_dir().join("mutation.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let error = f.store.confirm_clone_abandon(stale).unwrap_err();
+    assert_eq!(error.code(), "registry_busy");
+    assert_eq!(fs::read(&journal).unwrap(), before);
+    drop(lock);
+    for phase in ["Registering bare repository", "Finishing operation"] {
+        stale = f.store.review_clone_abandon(&id).unwrap();
+        let cancel = AtomicBool::new(false);
+        f.store
+            .resume_clone(&id, &cancel, |step| {
+                if step == phase {
+                    cancel.store(true, Ordering::Release);
+                }
+            })
+            .unwrap_err();
+        assert_eq!(fs::read(&journal).unwrap(), before);
+        assert!(f.store.confirm_clone_abandon(stale).is_err());
+        assert_eq!(fs::read(&journal).unwrap(), before);
+    }
+    stale = f.store.review_clone_abandon(&id).unwrap();
+    f.store
+        .resume_clone(&id, &AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert!(f.store.confirm_clone_abandon(stale).is_err());
+    assert_eq!(f.store.list_repositories().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn abandon_refuses_a_journal_whose_interrupted_child_could_still_be_writing() {
+    let f = Fixture::new();
+    let id = f.pause("Cloning into staging");
+    let stale = f.store.review_clone_abandon(&id).unwrap();
+    let path = f
+        .store
+        .data_dir()
+        .join("operations/pending")
+        .join(format!("{id}.json"));
+    let mut journal: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    journal["phase"]["child_running"] = true.into();
+    let bytes = serde_json::to_vec(&journal).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert!(f.store.review_clone_abandon(&id).is_err());
+    assert!(f.store.confirm_clone_abandon(stale).is_err());
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
 fn refuses_to_register_a_replacement_of_an_already_published_clone() {
     let f = Fixture::new();
     let id = f.pause("Registering bare repository");
@@ -413,6 +608,8 @@ fn recovery_refuses_a_remote_record_with_an_unsafe_source_before_display_or_git(
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
     let pending = f.store.list_clone_operations().unwrap();
     assert!(!pending[0].can_resume);
+    assert!(!pending[0].can_abandon);
+    assert!(f.store.review_clone_abandon(&id).is_err());
     assert!(
         !serde_json::to_string(&pending)
             .unwrap()

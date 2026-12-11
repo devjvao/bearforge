@@ -8,6 +8,10 @@ pub(super) struct Record {
     pub(super) id: String,
     pub(super) plan: Plan,
     pub(super) phase: Phase,
+    #[serde(default)]
+    pub(super) pointers_accepted: bool,
+    #[serde(default)]
+    pub(super) pointer_decision: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -59,6 +63,8 @@ impl Record {
             id: Uuid::new_v4().to_string(),
             plan,
             phase: Phase::Planned,
+            pointers_accepted: false,
+            pointer_decision: None,
         }
     }
 
@@ -119,6 +125,15 @@ impl Record {
             || record.id != id
             || !valid_uuid(id)
             || !stage_ok
+            || (record.pointers_accepted || record.pointer_decision.is_some())
+                && !matches!(&s.pointer_checkout, PointerCheckout::Pointers {count, paths, fingerprint}
+                    if matches!(fingerprint.len(), 40 | 64) && fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !paths.is_empty() && paths.len() <= *count && paths.len() <= 10
+                    && paths.iter().all(|path| !path.is_empty() && !path.chars().any(char::is_control)))
+            || record
+                .pointer_decision
+                .as_ref()
+                .is_some_and(|token| !valid_uuid(token) || record.pointers_accepted)
             || !valid_repository_id(&s.repository_id)
             || s.workspace_id.is_empty()
             || !safe_absolute(&p.storage.folder)
@@ -159,14 +174,18 @@ impl Record {
 
     fn summary(&self) -> WorktreeAddOperation {
         let s = &self.plan.summary;
-        let detail = match self.phase {
-            Phase::Planned | Phase::PreparingBranch => "Resume to verify the reviewed branch.",
-            Phase::BranchReady => "The branch is ready. Resume to create the linked worktree.",
-            Phase::Reserved { .. } | Phase::Attaching { .. } => {
-                "Resume to verify the checkout and its Git registration."
-            }
-            Phase::Verified { .. } => {
-                "Checkout verified. Resume to finish registering the workspace member."
+        let detail = if self.pointer_decision.is_some() {
+            "Resume to review Git LFS pointer files before checkout."
+        } else {
+            match self.phase {
+                Phase::Planned | Phase::PreparingBranch => "Resume to verify the reviewed branch.",
+                Phase::BranchReady => "The branch is ready. Resume to create the linked worktree.",
+                Phase::Reserved { .. } | Phase::Attaching { .. } => {
+                    "Resume to verify the checkout and its Git registration."
+                }
+                Phase::Verified { .. } => {
+                    "Checkout verified. Resume to finish registering the workspace member."
+                }
             }
         };
         WorktreeAddOperation {

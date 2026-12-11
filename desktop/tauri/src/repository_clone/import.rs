@@ -257,7 +257,7 @@ impl WorkspaceStore {
         let (mut registry, revision) = Registry::read_with_revision(data)?;
         let connections = ConnectionStore::new(data);
         let saved = connections.saved(&review.connection_id).map_err(conflict)?;
-        let catalog = ImportCatalog::new(&registry, saved.connection.clone());
+        let catalog = ImportCatalog::new(&registry, saved.connection.clone())?;
         review.revalidate(&registry, &revision, &catalog)?;
         for row in &review.rows {
             if saved.binding(&row.clone_url) != row.grant
@@ -268,9 +268,22 @@ impl WorkspaceStore {
         }
         let mut batch = Batch::new(&review);
         batch.check_size()?;
+        let git = Git::find().ok_or_else(|| {
+            WorkspaceError::new(
+                "git_unavailable",
+                "Install Git or add it to PATH, then confirm the import again.",
+            )
+        })?;
         super::check_cancel(cancel)?;
         batch.save(data, true)?;
-        self.run_import(&mut registry, &mut batch, Ok(catalog), cancel, &progress)
+        self.run_import(
+            &mut registry,
+            &mut batch,
+            Ok(catalog),
+            &git,
+            cancel,
+            &progress,
+        )
     }
 
     pub fn resume_import(
@@ -308,9 +321,10 @@ impl WorkspaceStore {
                         )
                     }))
                     .map_err(|e| e.to_string())?;
-                Ok(ImportCatalog::new(&registry, connection))
+                ImportCatalog::new(&registry, connection).map_err(|error| error.to_string())
             });
-        self.run_import(&mut registry, &mut batch, catalog, cancel, &progress)
+        let git = find_git()?;
+        self.run_import(&mut registry, &mut batch, catalog, &git, cancel, &progress)
     }
 
     pub fn list_import_operations(&self) -> Result<Vec<ImportResult>, WorkspaceError> {
@@ -351,6 +365,7 @@ impl WorkspaceStore {
         registry: &mut Registry,
         batch: &mut Batch,
         mut catalog: Result<ImportCatalog, String>,
+        git: &Git,
         cancel: &AtomicBool,
         progress: &impl Fn(&str),
     ) -> Result<ImportResult, WorkspaceError> {
@@ -359,8 +374,7 @@ impl WorkspaceStore {
             return Err(conflict("Restore the storage reviewed for this import."));
         }
         let _storage = batch.storage.open()?;
-        let git = find_git()?;
-        batch.verify_completed(registry, &git)?;
+        batch.verify_completed(registry, git)?;
         // Clone registration is serialized by the root lock. Build the index once
         // and add completed origins as this batch publishes them.
         for index in 0..batch.rows.len() {
@@ -385,7 +399,7 @@ impl WorkspaceStore {
                 Ok(())
             };
             let result = checked.and_then(|()| {
-                self.import_one(registry, batch, index, &git, cancel, &|phase| {
+                self.import_one(registry, batch, index, git, cancel, &|phase| {
                     progress(&format!("{id} · {phase}"))
                 })
             });

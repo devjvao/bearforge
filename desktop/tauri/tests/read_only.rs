@@ -1,4 +1,11 @@
-use std::{fs, path::Path, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
 
 use bearforge_tauri::{FolderInspection, RowStatus, WorkspaceStore, WorkspaceSummary};
 use serde_json::json;
@@ -120,6 +127,119 @@ fn empty_workspace_status_does_not_require_git() {
     let status = store.workspace_status(&workspace.id).unwrap();
     assert!(status.rows.is_empty());
     assert!(status.warnings.is_empty());
+}
+
+#[test]
+fn status_observes_registered_rows_and_does_not_return_a_partial_snapshot_after_cancellation() {
+    let fixture = tempfile::tempdir().unwrap();
+    let (store, workspace) = create_workspace(fixture.path());
+    set_members(fixture.path(), &workspace);
+    let cancel = AtomicBool::new(false);
+    let mut observed = Vec::new();
+    let result = store
+        .workspace_status_with_cancel(&workspace.id, &cancel, |row| {
+            observed.push(row.id.clone());
+            cancel.store(true, Ordering::Release);
+        })
+        .err()
+        .expect("canceling after the first row should refuse a final snapshot");
+    assert_eq!(result.code(), "workspace_status_cancelled");
+    assert_eq!(observed, ["api"]);
+
+    let status = store.workspace_status(&workspace.id).unwrap();
+    assert_eq!(
+        status
+            .rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["api", "missing"]
+    );
+}
+
+#[test]
+fn canceling_an_active_row_does_not_launch_its_next_git_process() {
+    const PROBE_ROOT: &str = "BEARFORGE_STATUS_PROBE_ROOT";
+    if let Some(root) = env::var_os(PROBE_ROOT) {
+        let root = PathBuf::from(root);
+        let store = WorkspaceStore::new(root.join("app-data"));
+        let workspace = store.list_workspaces().unwrap().remove(0).workspace;
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let scan =
+                scope.spawn(|| store.workspace_status_with_cancel(&workspace.id, &cancel, |_| {}));
+            let started = root.join("git-started");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !started.is_file() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            cancel.store(true, Ordering::Release);
+            fs::write(root.join("git-release"), b"").unwrap();
+            let error = scan.join().unwrap().err().expect("active row was canceled");
+            assert_eq!(error.code(), "workspace_status_cancelled");
+            assert_eq!(fs::read_to_string(started).unwrap(), "started\n");
+        });
+        return;
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let (store, workspace) = create_workspace(&root);
+    create_seed(&root);
+    configure_storage(&root, &store);
+    git(&root, &["clone", "--bare", "seed", "bare-clones/api.git"]);
+    git(
+        &root.join("bare-clones/api.git"),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "review",
+            "../../review/api",
+            "main",
+        ],
+    );
+    set_members(&root, &workspace);
+
+    let executable = if cfg!(windows) { "git.exe" } else { "git" };
+    let path = env::var_os("PATH").unwrap();
+    let real_git = env::split_paths(&path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(executable))
+        .find(|program| program.is_file())
+        .unwrap();
+    let probe = root.join(executable);
+    let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let build = Command::new(compiler)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/status_git_probe.rs"))
+        .arg("-o")
+        .arg(probe)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let path =
+        env::join_paths(std::iter::once(root.clone()).chain(env::split_paths(&path))).unwrap();
+    let result = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "canceling_an_active_row_does_not_launch_its_next_git_process",
+            "--nocapture",
+        ])
+        .env("PATH", path)
+        .env(PROBE_ROOT, &root)
+        .env("BEARFORGE_STATUS_PROBE_GIT", real_git)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 #[test]

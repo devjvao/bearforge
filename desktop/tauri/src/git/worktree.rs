@@ -1,5 +1,6 @@
 mod checkout_paths;
 mod origin;
+mod pointers;
 mod ref_case;
 use super::{
     Git, RemoteUrl,
@@ -263,10 +264,9 @@ impl Git {
         }
     }
 
-    pub(crate) fn prepare_origin_branch(
+    pub(crate) fn pin_origin_branch(
         &self,
         bare: &Path,
-        workspace: &Path,
         target: ReviewedOriginBranch<'_>,
         operation_id: &str,
         cancel: &AtomicBool,
@@ -283,7 +283,7 @@ impl Git {
         if self.add_branch_prepared(bare, branch, oid, &proof)? {
             return Ok(());
         }
-        let mut fetch_tip = self.private_ref(bare, &fetched)?;
+        let fetch_tip = self.private_ref(bare, &fetched)?;
         if fetch_tip.as_deref().is_some_and(|tip| tip != oid) {
             return Err("The private fetch reference changed.".into());
         }
@@ -304,8 +304,24 @@ impl Git {
             }
             self.fetch_add_commit(bare, origin, branch, oid, &fetched, cancel)?;
             self.ref_transaction(bare, &["--no-deref"], &format!("create {fetched} {oid}\n"))?;
-            fetch_tip = Some(oid.to_owned());
         }
+        Ok(())
+    }
+
+    pub(crate) fn create_pinned_origin_branch(
+        &self,
+        bare: &Path,
+        workspace: &Path,
+        branch: &str,
+        oid: &str,
+        operation_id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let (proof, fetched) = operation_refs(operation_id)?;
+        if self.add_branch_prepared(bare, branch, oid, &proof)? {
+            return Ok(());
+        }
+        let fetch_tip = self.private_ref(bare, &fetched)?;
         if cancel.load(Ordering::Acquire) {
             return Err("Add worktree canceled.".into());
         }
@@ -444,20 +460,37 @@ impl Git {
     }
 
     pub(crate) fn validate_checkout_config(&self, bare: &Path) -> Result<(), String> {
-        // The user or another Git program can configure a filter after cloning.
-        // Checkout could invoke it via committed .gitattributes. Refuse such a
-        // repository rather than creating a checkout with transformed contents.
-        let config = self.inspect_clone(
-            bare,
-            &["config", "--null", "--name-only", "--includes", "--list"],
-        )?;
-        if config.split(|b| *b == 0).any(|s| {
-            s.starts_with(b"filter.")
+        // Read effective driver names without evaluating their commands. The
+        // checkout isolates user/system config and explicitly disables LFS.
+        let mut cmd = self.command();
+        cmd.arg("-C").arg(bare).args([
+            "config",
+            "--null",
+            "--show-scope",
+            "--name-only",
+            "--includes",
+            "--list",
+        ]);
+        let config = Self::read_command(cmd, "config")?;
+        let mut fields = config.split(|b| *b == 0);
+        while let Some(scope) = fields.next().filter(|field| !field.is_empty()) {
+            let key = fields
+                .next()
+                .ok_or("Incomplete Git filter configuration.")?;
+            if matches!(
+                key,
+                b"filter.lfs.smudge" | b"filter.lfs.process" | b"filter.lfs.clean"
+            ) {
+                continue;
+            }
+            if matches!(scope, b"local" | b"worktree")
+                && key.starts_with(b"filter.")
                 && [b".smudge".as_slice(), b".process", b".clean"]
                     .iter()
-                    .any(|suffix| s.ends_with(suffix))
-        }) {
-            return Err("This repository configures an external content filter. Add worktree cannot run that filter.".into());
+                    .any(|suffix| key.ends_with(suffix))
+            {
+                return Err("This repository configures an external content filter. Add worktree cannot run that filter.".into());
+            }
         }
         Ok(())
     }
@@ -478,6 +511,14 @@ impl Git {
             .args([
                 "-c",
                 "submodule.recurse=false",
+                "-c",
+                "filter.lfs.smudge=",
+                "-c",
+                "filter.lfs.clean=",
+                "-c",
+                "filter.lfs.process=",
+                "-c",
+                "filter.lfs.required=false",
                 "worktree",
                 "add",
                 "--no-guess-remote",
@@ -494,17 +535,26 @@ impl Git {
         )
     }
 
-    pub fn verify_worktree(&self, checkout: &Path, bare: &Path) -> Result<(), String> {
-        self.checkout_registration(bare, checkout).map(|_| ())
+    pub fn verify_worktree(
+        &self,
+        checkout: &Path,
+        bare: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.checkout_registration(bare, checkout, cancel)
+            .map(|_| ())
     }
 
     fn checkout_registration(
         &self,
         bare: &Path,
         destination: &Path,
+        cancel: &AtomicBool,
     ) -> Result<Registration, String> {
+        Self::check_read_cancel(cancel)?;
         self.verify_worktree_paths(destination, bare)?;
         let mut found = None;
+        Self::check_read_cancel(cancel)?;
         for record in self.registrations(bare)? {
             if !equal_path(&record.path, destination)? {
                 continue;
@@ -520,6 +570,7 @@ impl Git {
             &fs::symlink_metadata(&gitfile).map_err(|_| "The checkout gitfile is missing.")?,
         )
         .map_err(|_| "The checkout gitfile was replaced.")?;
+        Self::check_read_cancel(cancel)?;
         let admin = self.inspect_clone(destination, &["rev-parse", "--absolute-git-dir"])?;
         let admin = Path::new(
             std::str::from_utf8(admin.trim_ascii_end())
@@ -560,7 +611,8 @@ impl Git {
         branch: &str,
     ) -> Result<String, String> {
         let expected = format!("refs/heads/{branch}");
-        let registration = self.checkout_registration(bare, destination)?;
+        let registration =
+            self.checkout_registration(bare, destination, &AtomicBool::new(false))?;
         if registration.branch != expected.as_bytes() {
             return Err("The checkout registration uses a different branch.".into());
         }
@@ -580,6 +632,42 @@ impl Git {
             }
         }
         Ok(head)
+    }
+
+    pub(crate) fn is_commit_ancestor(
+        &self,
+        bare: &Path,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, String> {
+        parse_oid(ancestor.as_bytes())?;
+        parse_oid(descendant.as_bytes())?;
+        let mut command = self.isolated_command();
+        command
+            // Prove ancestry from local commit objects without grafted parents.
+            .env(
+                "GIT_GRAFT_FILE",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .arg("-C")
+            .arg(bare)
+            .args([
+                "-c",
+                "core.commitGraph=false",
+                "merge-base",
+                "--is-ancestor",
+                "--",
+                ancestor,
+                descendant,
+            ]);
+        let output = Self::read_command_output(command, "merge-base")?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => {
+                Err("Git could not verify the reviewed commit in the local branch history.".into())
+            }
+        }
     }
 }
 

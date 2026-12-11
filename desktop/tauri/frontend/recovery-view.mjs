@@ -1,5 +1,16 @@
 import { displayFolder } from './workspace-session.mjs';
 
+function fieldPair(label, value) {
+  const pair = document.createElement('div');
+  const term = document.createElement('dt');
+  term.textContent = label;
+  const description = document.createElement('dd');
+  description.className = 'mono';
+  description.textContent = value;
+  pair.append(term, description);
+  return pair;
+}
+
 function recoveryRow(kind, record, workspaceName) {
   const add = kind === 'add';
   const row = document.createElement('article');
@@ -14,14 +25,7 @@ function recoveryRow(kind, record, workspaceName) {
     : [['Source', record.sourceKind === 'remote' ? record.source : displayFolder(record.source ?? '')], ['Bare destination', displayFolder(record.destination ?? '')]];
   for (const [label, value] of [...fields, ['Operation ID', record.id]]) {
     if (!value) continue;
-    const pair = document.createElement('div');
-    const term = document.createElement('dt');
-    term.textContent = label;
-    const description = document.createElement('dd');
-    description.className = 'mono';
-    description.textContent = value;
-    pair.append(term, description);
-    paths.append(pair);
+    paths.append(fieldPair(label, value));
   }
   const detail = document.createElement('p');
   detail.textContent = record.detail || '';
@@ -42,6 +46,14 @@ function recoveryRow(kind, record, workspaceName) {
     button.dataset.resumeId = record.id;
     button.dataset.workflow = kind;
     button.textContent = kind === 'import' ? 'Resume import' : add ? 'Resume adding worktree' : 'Resume clone';
+    row.append(button);
+  }
+  if (kind === 'clone' && record.canAbandon) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'button';
+    button.dataset.abandonId = record.id;
+    button.textContent = 'Abandon clone…';
     row.append(button);
   }
   return row;
@@ -78,7 +90,28 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
     elements['settings-operations'].focus({preventScroll:true});
   });
   elements['refresh-operations'].addEventListener('click', load);
+  const abandonDialog = elements['abandon-dialog'];
+  let abandonOpener;
+  function cancelAbandon() {
+    if (clones.state.abandon?.confirming) return;
+    void clones.cancelAbandon();
+    const opener = [...list.querySelectorAll('[data-abandon-id]')].find(button => button.dataset.abandonId === abandonOpener);
+    if (opener && !opener.disabled) opener.focus();
+    else elements['settings-operations'].focus();
+  }
+  elements['cancel-abandon'].addEventListener('click', cancelAbandon);
+  elements['confirm-abandon'].addEventListener('click', clones.confirmAbandon);
+  abandonDialog.addEventListener('cancel', event => {
+    event.preventDefault();
+    cancelAbandon();
+  });
   list.addEventListener('click', event => {
+    const abandon = event.target.closest('button[data-abandon-id]');
+    if (abandon && !abandon.disabled && !active()) {
+      abandonOpener = abandon.dataset.abandonId;
+      void clones.reviewAbandon(abandon.dataset.abandonId);
+      return;
+    }
     const button = event.target.closest('button[data-resume-id]');
     if (button && !button.disabled && !active()) {
       void sessions[button.dataset.workflow].resume(button.dataset.resumeId);
@@ -141,7 +174,27 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
       displayedRecords = states.map(state => state.operations);
       displayedWorkspaces = workspaces;
     }
-    for (const button of list.querySelectorAll('button')) button.disabled = !!running || loading || !!issue;
+    const abandon = clones.state.abandon;
+    for (const button of list.querySelectorAll('button')) button.disabled = !!running || loading || !!issue || !!abandon;
+    if (abandon) {
+      const review = abandon.review;
+      const paths = elements['abandon-paths'];
+      if (review) {
+        paths.replaceChildren(fieldPair('Operation ID', review.id), fieldPair('Repository', review.repositoryId),
+          fieldPair('Source', review.sourceKind === 'remote' ? review.source : displayFolder(review.source)),
+          fieldPair('Bare destination' + (review.destinationPresent ? ' (present)' : ' (absent)'), displayFolder(review.destination)),
+          review.staging ? fieldPair('Staging folder' + (review.stagingPresent ? ' (present)' : ' (absent)'), displayFolder(review.staging))
+            : fieldPair('Staging folder', 'None recorded'),
+          fieldPair('Catalog entry', review.registered ? 'Registered' : 'None'));
+      } else paths.textContent = 'Checking the paused clone…';
+      elements['confirm-abandon'].disabled = !review || abandon.confirming;
+      elements['cancel-abandon'].disabled = abandon.confirming;
+      if (!abandonDialog.open) abandonDialog.showModal();
+    } else if (abandonDialog.open) {
+      abandonDialog.close();
+      const feedback = elements['recovery-feedback'];
+      (feedback.hidden ? elements['settings-operations'] : feedback).focus({ preventScroll: true });
+    }
   }
   return { load, busy, render };
 }

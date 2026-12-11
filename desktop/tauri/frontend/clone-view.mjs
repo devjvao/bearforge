@@ -35,6 +35,7 @@ export function bindCloneView(elements, session, storage, openAdd) {
   const access = elements['clone-connection'];
   const add = elements['clone-add-connection'];
   let shownKind, shownAccounts, shownForm;
+  let storageNotice;
   let suggestId = true;
 
   function updateEditor() {
@@ -70,10 +71,14 @@ export function bindCloneView(elements, session, storage, openAdd) {
   access.addEventListener('change', () => { submit.disabled = !access.value; });
   elements['clone-edit-source'].addEventListener('click', session.edit);
   add.addEventListener('click', () => {
-    const token = session.state.review?.token;
-    openAdd(add, id => {
-      if (token && session.state.review?.token === token) void session.continueWith(id);
-    });
+    const review = session.state.review;
+    const isCurrent = () => !!review && session.state.form === 'account' && session.state.review === review;
+    void openAdd(add, id => {
+      if (isCurrent()) void session.continueWith(id);
+    }, message => {
+      storageNotice = {review, message};
+      renderClone();
+    }, isCurrent);
   });
   form.addEventListener('submit', event => {
     event.preventDefault();
@@ -94,7 +99,7 @@ export function bindCloneView(elements, session, storage, openAdd) {
   });
   elements['confirm-clone'].addEventListener('click', session.confirm);
 
-  return function renderClone() {
+  function renderClone() {
     const state = session.state;
     if (state.form === 'closed') {
       if (dialog.open) {
@@ -136,7 +141,8 @@ export function bindCloneView(elements, session, storage, openAdd) {
     }
     updateEditor();
     elements['clone-account-fields'].hidden = !needsAccount;
-    elements['clone-account-message'].textContent = needsAccount ? state.formError : '';
+    if (storageNotice?.review !== state.review) storageNotice = undefined;
+    elements['clone-account-message'].textContent = needsAccount ? storageNotice?.message || state.formError : '';
     const hasAccounts = state.accounts.length > 0;
     access.hidden = elements['clone-connection-label'].hidden = !needsAccount || !hasAccounts;
     if (needsAccount && shownAccounts !== state.accounts) {
@@ -160,5 +166,6 @@ export function bindCloneView(elements, session, storage, openAdd) {
       else if (state.form === 'edit') source.focus();
     }
     shownForm = state.form;
-  };
+  }
+  return renderClone;
 }

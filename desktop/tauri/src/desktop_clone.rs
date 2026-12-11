@@ -7,6 +7,64 @@ use tauri::{AppHandle, State};
 use crate::{DesktopState, select_folder, selection};
 
 #[derive(Serialize)]
+pub(crate) struct ReviewedAbandon {
+    token: String,
+    #[serde(flatten)]
+    details: bearforge_tauri::CloneAbandonDetails,
+}
+
+#[tauri::command]
+pub(crate) async fn review_clone_abandon(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<ReviewedAbandon, String> {
+    let generation = selection(&state.abandon_selection)?.begin();
+    let store = state.store.clone();
+    let review = tauri::async_runtime::spawn_blocking(move || store.review_clone_abandon(&id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let mut slot = selection(&state.abandon_selection)?;
+    if slot.generation != generation {
+        return Err("A newer clone review is open.".into());
+    }
+    let result = ReviewedAbandon {
+        token: generation.to_string(),
+        details: review.details(),
+    };
+    slot.review = Some(review);
+    Ok(result)
+}
+
+#[tauri::command]
+pub(crate) fn cancel_clone_abandon(
+    state: State<'_, DesktopState>,
+    token: String,
+) -> Result<(), String> {
+    selection(&state.abandon_selection)?.cancel(&token);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn confirm_clone_abandon(
+    state: State<'_, DesktopState>,
+    token: String,
+) -> Result<Vec<PathBuf>, String> {
+    let run = state.operations.start(format!("abandon-{token}"))?;
+    let review = selection(&state.abandon_selection)?
+        .take_review(&token)
+        .ok_or("Review the pending clone again before abandoning it.")?;
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _run = run;
+        store.confirm_clone_abandon(review)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReviewedClone {
     token: String,

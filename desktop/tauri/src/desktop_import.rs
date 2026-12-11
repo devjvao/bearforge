@@ -1,5 +1,7 @@
 use crate::{DesktopState, FolderSelection, desktop_requests::RequestSlot};
-use bearforge_tauri::{Discovery, ImportCandidate, ImportResult, ImportReview, ImportRow};
+use bearforge_tauri::{
+    Discovery, ImportCandidate, ImportResult, ImportReview, ImportRow, ImportSelection,
+};
 use serde::Serialize;
 use std::sync::{Arc, MutexGuard};
 use tauri::State;
@@ -41,7 +43,7 @@ impl ImportSelections {
     }
 }
 
-fn selections(state: &DesktopState) -> Result<MutexGuard<'_, ImportSelections>, String> {
+fn selection_state(state: &DesktopState) -> Result<MutexGuard<'_, ImportSelections>, String> {
     state
         .imports
         .lock()
@@ -62,7 +64,7 @@ pub(crate) struct Reviewed {
 
 #[tauri::command]
 pub(crate) fn begin_repository_discovery(state: State<'_, DesktopState>) -> Result<String, String> {
-    Ok(selections(&state)?.begin_discovery())
+    Ok(selection_state(&state)?.begin_discovery())
 }
 
 #[tauri::command]
@@ -70,7 +72,7 @@ pub(crate) fn cancel_repository_discovery(
     state: State<'_, DesktopState>,
     request_id: String,
 ) -> Result<(), String> {
-    selections(&state)?.cancel_discovery(&request_id);
+    selection_state(&state)?.cancel_discovery(&request_id);
     Ok(())
 }
 
@@ -81,7 +83,7 @@ pub(crate) async fn discover_repositories(
     request_id: Option<String>,
 ) -> Result<Discovered, String> {
     let (id, flag) = {
-        let mut guard = selections(&state)?;
+        let mut guard = selection_state(&state)?;
         let id = request_id.unwrap_or_else(|| guard.begin_discovery());
         let flag = guard
             .requests
@@ -94,7 +96,7 @@ pub(crate) async fn discover_repositories(
         store.discover_for_import_with_cancel(&connection_id, &flag)
     })
     .await;
-    let mut guard = selections(&state)?;
+    let mut guard = selection_state(&state)?;
     if guard.requests.token(&id).is_none() {
         return Err("Repository discovery was canceled.".into());
     }
@@ -111,17 +113,16 @@ pub(crate) async fn discover_repositories(
 pub(crate) async fn review_repository_import(
     state: State<'_, DesktopState>,
     discovery_token: String,
-    repository_ids: Vec<String>,
+    selections: Vec<ImportSelection>,
 ) -> Result<Reviewed, String> {
-    let (discovery, generation) = selections(&state)?.begin_review(&discovery_token)?;
+    let (discovery, generation) = selection_state(&state)?.begin_review(&discovery_token)?;
     let store = state.store.clone();
-    let review = tauri::async_runtime::spawn_blocking(move || {
-        store.review_import(&discovery, &repository_ids)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-    let mut guard = selections(&state)?;
+    let review =
+        tauri::async_runtime::spawn_blocking(move || store.review_import(&discovery, &selections))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+    let mut guard = selection_state(&state)?;
     let slot = &mut guard.review;
     if slot.generation != generation {
         return Err("A newer import review is open.".into());
@@ -139,7 +140,7 @@ pub(crate) fn cancel_import_review(
     state: State<'_, DesktopState>,
     token: String,
 ) -> Result<(), String> {
-    selections(&state)?.review.cancel(&token);
+    selection_state(&state)?.review.cancel(&token);
     Ok(())
 }
 
@@ -150,7 +151,7 @@ pub(crate) async fn confirm_repository_import(
     request_id: String,
 ) -> Result<ImportResult, String> {
     let run = state.operations.start(request_id)?;
-    let review = selections(&state)?
+    let review = selection_state(&state)?
         .review
         .take_review(&token)
         .ok_or("Review the import again before cloning.")?;

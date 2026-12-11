@@ -21,7 +21,7 @@ pub enum CloneSourceKind {
 }
 
 // The original local-only journal stored LocalSource directly.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum CloneSource {
     Local(LocalSource),
@@ -105,7 +105,10 @@ impl CloneSource {
         match self {
             Self::Local(source) => {
                 source.path.is_absolute()
-                    && source.path.to_str().is_some()
+                    && source
+                        .path
+                        .to_str()
+                        .is_some_and(|s| !s.chars().any(char::is_control))
                     && source.git_dir.is_absolute()
                     && !source.contains_storage(storage)
             }

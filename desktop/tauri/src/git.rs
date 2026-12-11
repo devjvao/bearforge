@@ -1,6 +1,8 @@
 mod https_probe;
 mod local_clone;
 mod remote_clone;
+#[cfg(all(test, windows))]
+pub(crate) mod test_https_transport;
 mod worktree;
 use crate::connections::GitGrantBinding;
 pub(crate) use https_probe::{probe_anonymous_https, probe_authenticated_https};
@@ -12,6 +14,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -84,7 +87,7 @@ impl Git {
             .ok_or_else(|| "HEAD does not point to a local branch.".into())
     }
 
-    pub fn status(&self, checkout: &Path) -> Result<Observation, String> {
+    pub fn status(&self, checkout: &Path, cancel: &AtomicBool) -> Result<Observation, String> {
         // Status may call clean/process drivers to compare modified files. Keep
         // Git's attribute matching, but fail closed if conversion is needed.
         let mut config = self.command();
@@ -95,6 +98,7 @@ impl Git {
             "--get-regexp",
             r"^filter\..*\.(clean|process)$",
         ]);
+        Self::check_read_cancel(cancel)?;
         let configured = Self::read_command_output(config, "config")?;
         if !configured.status.success() && configured.status.code() != Some(1) {
             return Err("Could not verify Git filters for read-only status.".into());
@@ -145,6 +149,7 @@ impl Git {
                 "--ignore-submodules=dirty",
             ])
             .stderr(Stdio::piped());
+        Self::check_read_cancel(cancel)?;
         let output = Self::read_command_output(command, "status")?;
         if !output.status.success() {
             if output
@@ -160,6 +165,13 @@ impl Git {
             return Err(format!("Git status failed ({}).", output.status));
         }
         parse_status(&output.stdout)
+    }
+
+    fn check_read_cancel(cancel: &AtomicBool) -> Result<(), String> {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Workspace status inspection was canceled.".into());
+        }
+        Ok(())
     }
 
     fn command(&self) -> Command {

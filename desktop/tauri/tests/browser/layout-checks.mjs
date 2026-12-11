@@ -69,7 +69,7 @@ export async function checkDesktopLayout({by, click, until, check, useResponses}
   catalog.focus();
   check(document.activeElement === catalog, 'repository catalog can receive keyboard scrolling');
   verifyScroll(catalog, catalog.lastElementChild.querySelector('strong'), [
-    ...shellControls, by('repositories-title'), by('import-repositories'), by('clone-repository'), by('repository-library-heading'),
+    ...shellControls, by('repositories-title'), by('import-repositories'), by('clone-repository'), by('repository-library-heading'), by('repository-filter'),
   ]);
   check(page.scrollTop === 0, 'scrolling repository rows leaves the page at the top');
 

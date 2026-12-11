@@ -2,6 +2,11 @@ use crate::DesktopState;
 use bearforge_tauri::connections::{Connection, ConnectionStore, NewConnection};
 use tauri::State;
 
+#[tauri::command]
+pub(crate) fn credential_storage_limitation() -> Option<&'static str> {
+    ConnectionStore::credential_storage_limitation()
+}
+
 async fn with_store<T: Send + 'static>(
     state: State<'_, DesktopState>,
     f: impl FnOnce(ConnectionStore) -> Result<T, String> + Send + 'static,
@@ -31,6 +36,18 @@ pub(crate) async fn verify_connection(
 ) -> Result<Connection, String> {
     with_store(state, move |s| s.verify(&connection_id)).await
 }
+#[tauri::command]
+pub(crate) async fn replace_connection_token(
+    state: State<'_, DesktopState>,
+    connection_id: String,
+    token: String,
+) -> Result<Connection, String> {
+    with_store(state, move |store| {
+        store.replace_token(&connection_id, token)
+    })
+    .await
+}
+
 #[tauri::command]
 pub(crate) async fn remove_connection(
     state: State<'_, DesktopState>,

@@ -1,12 +1,15 @@
 mod pull_requests;
 pub use pull_requests::ProviderPullRequest;
 mod clone_access;
+mod reassignment;
+pub use reassignment::ReassignmentOptions;
 mod discovery;
 pub use clone_access::CloneAccount;
 mod pages;
 pub use discovery::DiscoveredRepository;
 mod http;
 mod registry;
+mod rotation;
 mod scope;
 mod secret;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -184,6 +187,9 @@ impl ConnectionStore {
         }
         Ok(e)
     }
+    pub fn credential_storage_limitation() -> Option<&'static str> {
+        secret::storage_limitation()
+    }
     pub fn save(&self, input: NewConnection) -> Result<Connection, String> {
         self.save_with(input, &http::Https::default())
     }
@@ -192,10 +198,18 @@ impl ConnectionStore {
         input: NewConnection,
         http: &dyn http::Transport,
     ) -> Result<Connection, String> {
-        if input.token.is_empty()
-            || input.token.len() > 2048
-            || !input.token.bytes().all(|b| b.is_ascii_graphic())
-        {
+        self.save_with_storage(input, http, Self::credential_storage_limitation())
+    }
+    fn save_with_storage(
+        &self,
+        input: NewConnection,
+        http: &dyn http::Transport,
+        storage_limitation: Option<&str>,
+    ) -> Result<Connection, String> {
+        if let Some(message) = storage_limitation {
+            return Err(message.into());
+        }
+        if !rotation::valid_token(&input.token) {
             return Err("Enter a valid provider access token.".into());
         }
         let mut c = Connection {
@@ -247,11 +261,8 @@ impl ConnectionStore {
         let s = self.saved(id)?;
         let e = Self::credential(&s.connection)?;
         let identity = http::verify_identity(&s.connection, &e.token, http)?;
-        let changed = "The provider account identity changed.";
         let Some(github_id) = identity.github_user_id else {
-            if identity.account != s.connection.account {
-                return Err(changed.into());
-            }
+            e.require_identity(&identity)?;
             return Ok(self.saved(id)?.view());
         };
 
@@ -261,22 +272,11 @@ impl ConnectionStore {
             .get_mut(id)
             .ok_or("This connection is no longer available.")?;
         let mut envelope = Self::credential(&saved.connection)?;
-        match envelope.github_user_id {
-            Some(pinned) if pinned != github_id => return Err(changed.into()),
-            None => {
-                if !envelope
-                    .connection
-                    .account
-                    .eq_ignore_ascii_case(&identity.account)
-                {
-                    return Err("This older GitHub connection has a different login and no saved account ID. Reconnect the account to verify its identity.".into());
-                }
-                // Pin the verified ID first. The old and new display names both work
-                // with this credential if publication of the registry is interrupted.
-                envelope.github_user_id = Some(github_id);
-                envelope.persist()?;
-            }
-            Some(_) => {}
+        envelope.require_identity(&identity)?;
+        if envelope.github_user_id.is_none() {
+            // Pin the verified ID first so both registry names match after an interruption.
+            envelope.github_user_id = Some(github_id);
+            envelope.persist()?;
         }
         if saved.connection.account == identity.account {
             return Ok(saved.view());

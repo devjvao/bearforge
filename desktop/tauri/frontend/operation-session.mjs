@@ -1,4 +1,4 @@
-import { messageFor } from './workspace-session.mjs';
+import { displayFolder, messageFor } from './workspace-session.mjs';
 
 const workflows = {
   clone: {
@@ -56,6 +56,7 @@ export function createOperationSession(kind, invoke, onChange, reload) {
     onChange();
 
     let timer;
+    let completed = true;
     async function poll() {
       try {
         const progress = await invoke('get_operation_progress', { requestId });
@@ -73,6 +74,11 @@ export function createOperationSession(kind, invoke, onChange, reload) {
       const completion = invoke(command, { ...args, requestId });
       void poll();
       const result = await completion;
+      if (kind === 'add' && (result?.status === 'awaitingConsent' || result?.status === 'declined')) {
+        completed = false;
+        state.feedback = result.status === 'declined' ? 'Worktree addition declined. Existing files were preserved.' : 'Review the Git LFS pointer files to continue.';
+        return result;
+      }
       if (command === 'clone_https_repository' && result.status === 'accountRequired') {
         state.feedback = '';
         return result;
@@ -93,7 +99,7 @@ export function createOperationSession(kind, invoke, onChange, reload) {
       clearTimeout(timer);
       state.requestId = null;
       state.pausing = false;
-      await Promise.all([loadOperations(), reload(record.workspaceId, record.repositoryId, !state.failed)]);
+      await Promise.all([loadOperations(), reload(record.workspaceId, record.repositoryId, completed && !state.failed)]);
     }
   }
 
@@ -101,6 +107,68 @@ export function createOperationSession(kind, invoke, onChange, reload) {
     if (state.requestId || state.operationsLoading || state.operationsError) return;
     const operation = state.operations.find(record => record.id === id && (record.canResume ?? (kind === 'import' && record.rows?.some(row => row.status !== 'completed'))));
     if (operation) return run(workflow.resume, { id }, operation);
+  }
+
+  async function reviewAbandon(id) {
+    if (kind !== 'clone' || state.abandon || state.requestId || state.operationsLoading || state.operationsError) return;
+    if (!state.operations.some(record => record.id === id && record.canAbandon)) return;
+    const pending = { review: null, confirming: false };
+    state.abandon = pending;
+    onChange();
+    try {
+      const review = await invoke('review_clone_abandon', { id });
+      if (state.abandon !== pending) {
+        await invoke('cancel_clone_abandon', { token: review.token });
+        return;
+      }
+      pending.review = review;
+    } catch (error) {
+      if (state.abandon !== pending) return;
+      state.abandon = null;
+      state.started = Date.now();
+      state.failed = true;
+      state.feedback = messageFor(error, 'Could not review this clone.');
+      await loadOperations();
+    }
+    onChange();
+  }
+
+  async function cancelAbandon() {
+    if (!state.abandon || state.abandon.confirming) return;
+    const review = state.abandon.review;
+    state.abandon = null;
+    onChange();
+    if (review) {
+      try {
+        await invoke('cancel_clone_abandon', { token: review.token });
+      } catch (error) {
+        state.started = Date.now();
+        state.failed = true;
+        state.feedback = messageFor(error, 'Could not discard the clone review.');
+        onChange();
+      }
+    }
+  }
+
+  async function confirmAbandon() {
+    const pending = state.abandon;
+    if (!pending?.review || pending.confirming) return;
+    pending.confirming = true;
+    state.started = Date.now();
+    onChange();
+    try {
+      const paths = await invoke('confirm_clone_abandon', { token: pending.review.token });
+      state.failed = false;
+      state.feedback = 'Abandoned clone of ' + pending.review.repositoryId + '. ' +
+        (paths.length ? 'Preserved on disk: ' + paths.map(displayFolder).join(', ') + '.' : 'No staging or destination folder was present.') +
+        (pending.review.registered ? ' The repository remains in the catalog.' : '');
+    } catch (error) {
+      state.failed = true;
+      state.feedback = messageFor(error, 'Could not abandon this clone.');
+    } finally {
+      state.abandon = null;
+      await Promise.all([loadOperations(), reload()]);
+    }
   }
 
   async function pause() {
@@ -126,5 +194,5 @@ export function createOperationSession(kind, invoke, onChange, reload) {
     onChange();
   }
 
-  return { state, run, resume, pause, loadOperations, dismissFeedback };
+  return { state, run, resume, pause, loadOperations, dismissFeedback, reviewAbandon, cancelAbandon, confirmAbandon };
 }

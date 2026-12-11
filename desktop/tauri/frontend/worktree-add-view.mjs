@@ -12,9 +12,9 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
     event.preventDefault();
     void session.review(repository.value, branch.value);
   });
-  elements['confirm-add'].addEventListener('click', session.confirm);
+  elements['confirm-add'].addEventListener('click', () => session.state.review?.pointerCheckout?.kind === 'pointers' ? session.acceptPointers() : session.confirm());
   elements['retry-add-catalog'].addEventListener('click', session.loadRepositories);
-  elements['cancel-add'].addEventListener('click', session.close);
+  elements['cancel-add'].addEventListener('click', () => session.state.decision ? session.declinePointers() : session.close());
   elements['add-open-repositories'].addEventListener('click', () => {
     void session.close();
     openRepositories();
@@ -29,7 +29,8 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
     if (state.form === 'closed') {
       if (dialog.open) {
         dialog.close();
-        if (state.requestId) elements['add-feedback'].focus();
+        if (elements['operations-panel'].getClientRects().length) elements['operations-title'].focus();
+        else if (state.requestId) elements['add-feedback'].focus();
         else elements['add-worktree'].focus();
       }
       return;
@@ -57,7 +58,7 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
       }
     }
     elements['add-title'].textContent = reviewed ? 'Review worktree' : 'Add worktree';
-    const status = loading ? 'Reading managed repositories…'
+    const status = reviewed ? '' : loading ? 'Reading managed repositories…'
       : !hasOptions && !state.catalogFailed ? state.catalogEmpty
         ? 'Clone a repository in Repositories to add it here.'
         : 'This workspace already contains every managed repository.' : '';
@@ -66,11 +67,19 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
     elements['add-form-error'].textContent = state.formError;
     elements['add-form-error'].hidden = !state.formError;
     elements['retry-add-catalog'].hidden = !state.catalogFailed;
-    elements['add-open-repositories'].hidden = loading || hasOptions || state.catalogFailed;
+    elements['add-open-repositories'].hidden = !!reviewed || loading || hasOptions || state.catalogFailed;
     elements['review-add'].hidden = !!reviewed || !hasOptions;
     elements['review-add'].disabled = !editing;
     elements['review-add'].textContent = state.form === 'reviewing' ? 'Checking branch…' : 'Review worktree';
     elements['add-summary'].hidden = elements['confirm-add'].hidden = !reviewed;
+    const pointers = reviewed?.pointerCheckout;
+    const warning = elements['add-pointer-warning'];
+    warning.hidden = !pointers || pointers.kind === 'none';
+    warning.textContent = pointers?.kind === 'pointers'
+      ? `${pointers.count} Git LFS ${pointers.count === 1 ? 'file will' : 'files will'} contain a small text pointer with the asset's object ID and size. This checkout leaves asset contents in LFS storage, including cached assets.\n${pointers.paths.join('\n')}${pointers.count > pointers.paths.length ? '\nAdditional paths omitted.' : ''}`
+      : pointers?.kind === 'deferred' ? 'The reviewed commit is only on origin. After fetching it, Bearforge will check for Git LFS pointers and ask before writing any pointer files.' : '';
+    elements['confirm-add'].textContent = pointers?.kind === 'pointers' ? 'Accept pointer files and add worktree' : 'Add worktree';
+    elements['cancel-add'].textContent = state.decision ? 'Decline and stop Add' : 'Cancel';
     if (reviewed) {
       elements['add-review-workspace'].textContent = displayFolder(reviewed.workspaceFolder);
       elements['add-review-repository'].textContent = reviewed.repositoryId;

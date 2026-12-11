@@ -31,6 +31,13 @@ pub struct Discovery {
     pub rows: Vec<ImportCandidate>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportSelection {
+    pub id: String,
+    pub repository_id: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportRow {
@@ -77,54 +84,56 @@ fn registered_keys(registry: &Registry, connection: &Connection) -> HashSet<Stri
         .collect()
 }
 
-fn check_candidate(
-    registry: &Registry,
+fn check_origin(
     connection: &Connection,
-    keys: &HashSet<String>,
-    id: &str,
+    registered: &HashSet<String>,
     url: &str,
-    destination: &Path,
 ) -> Result<(), WorkspaceError> {
-    if !valid_repository_id(id) {
-        return Err(conflict(
-            "The repository name cannot be used as a portable storage folder.",
-        ));
-    }
     let key = connection
         .repository_key(url)
         .map_err(conflict)?
         .ok_or_else(|| conflict("The repository is outside this connection."))?;
-    if keys.contains(&key.to_ascii_lowercase()) {
+    if registered.contains(&key.to_ascii_lowercase()) {
         return Err(conflict("This repository is already registered."));
     }
-    if registry.repository_origin(id).is_some() {
-        return Err(conflict(
-            "Another registered repository uses this storage name.",
-        ));
+    Ok(())
+}
+
+fn occupied_destinations(folder: &Path) -> Result<HashSet<String>, WorkspaceError> {
+    let inaccessible = |_| conflict("Bare storage destinations cannot be inspected.");
+    let mut names = HashSet::new();
+    for entry in fs::read_dir(folder).map_err(inaccessible)? {
+        let name = entry.map_err(inaccessible)?.file_name();
+        if let Some(name) = name.to_str() {
+            let name = name.to_ascii_lowercase();
+            if name.ends_with(".git") {
+                names.insert(name);
+            }
+        }
     }
-    match fs::symlink_metadata(destination) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Ok(_) => Err(conflict(
-            "The bare storage destination is already occupied.",
-        )),
-        Err(_) => Err(conflict(
-            "The bare storage destination cannot be inspected.",
-        )),
-    }
+    Ok(names)
 }
 
 pub(crate) struct ImportCatalog {
     connection: Connection,
     registered: HashSet<String>,
+    occupied: HashSet<String>,
 }
 
 impl ImportCatalog {
-    pub(crate) fn new(registry: &Registry, connection: Connection) -> Self {
+    pub(crate) fn new(registry: &Registry, connection: Connection) -> Result<Self, WorkspaceError> {
+        let storage = registry
+            .bare_storage
+            .as_ref()
+            .ok_or_else(|| conflict("Configure bare storage in Settings."))?
+            .open()?;
+        let occupied = occupied_destinations(&storage.path)?;
         let registered = registered_keys(registry, &connection);
-        Self {
+        Ok(Self {
             connection,
             registered,
-        }
+            occupied,
+        })
     }
 
     pub(crate) fn check_row(
@@ -139,14 +148,53 @@ impl ImportCatalog {
         if row.destination != storage.folder.join(format!("{}.git", row.repository_id)) {
             return Err(conflict("The reviewed bare destination has changed."));
         }
-        check_candidate(
-            registry,
-            &self.connection,
-            &self.registered,
-            &row.repository_id,
-            &row.clone_url,
-            &row.destination,
-        )
+        let id = &row.repository_id;
+        if !valid_repository_id(id) {
+            return Err(conflict(
+                "Use a portable repository ID with up to 64 lowercase letters, digits, dots, dashes or underscores.",
+            ));
+        }
+        check_origin(&self.connection, &self.registered, &row.clone_url)?;
+        if registry.repository_origin(id).is_some() {
+            return Err(conflict(format!(
+                "Another registered repository uses the ID {id}."
+            )));
+        }
+        let occupied = || {
+            conflict(format!(
+                "The bare storage destination for {id} is already occupied."
+            ))
+        };
+        if self.occupied.contains(&format!("{id}.git")) {
+            return Err(occupied());
+        }
+        match fs::symlink_metadata(&row.destination) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err(occupied()),
+            Err(_) => Err(conflict(
+                "The bare storage destination cannot be inspected.",
+            )),
+        }
+    }
+
+    fn check_rows(&self, registry: &Registry, rows: &[ImportRow]) -> Result<(), WorkspaceError> {
+        let mut ids = HashSet::new();
+        let mut urls = HashSet::new();
+        for row in rows {
+            self.check_row(registry, row)?;
+            if !ids.insert(&row.repository_id) {
+                return Err(conflict(format!(
+                    "Multiple selected repositories use the ID {}. Choose distinct local IDs.",
+                    row.repository_id
+                )));
+            }
+            if !urls.insert(&row.clone_url) {
+                return Err(conflict(
+                    "Multiple selected repositories use the same origin.",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn record_registration(&mut self, url: &str) -> Result<(), WorkspaceError> {
@@ -183,9 +231,7 @@ impl ImportReview {
             ));
         }
         self.storage.open()?;
-        for row in &self.rows {
-            catalog.check_row(registry, row)?;
-        }
+        catalog.check_rows(registry, &self.rows)?;
         self.check_catalog_capacity(registry)
     }
 }
@@ -206,7 +252,7 @@ impl WorkspaceStore {
         let store = ConnectionStore::new(self.data_dir());
         let connection = connection_by_id(&store, connection_id)?;
         let registry = Registry::read(self.data_dir())?;
-        let storage = registry
+        let _storage = registry
             .bare_storage
             .as_ref()
             .ok_or_else(|| conflict("Configure bare storage in Settings."))?
@@ -218,7 +264,7 @@ impl WorkspaceStore {
         if cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return Err(conflict("Repository discovery was canceled."));
         }
-        let rows = candidates(found, &registry, &connection, &storage.path)?;
+        let rows = candidates(found, &registry, &connection)?;
         Ok(Discovery {
             connection_id: connection_id.to_owned(),
             rows,
@@ -228,10 +274,13 @@ impl WorkspaceStore {
     pub fn review_import(
         &self,
         discovery: &Discovery,
-        ids: &[String],
+        selections: &[ImportSelection],
     ) -> Result<ImportReview, WorkspaceError> {
-        let selected: HashSet<_> = ids.iter().collect();
-        if selected.is_empty() || selected.len() != ids.len() {
+        let selected: HashMap<_, _> = selections
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.repository_id.as_str()))
+            .collect();
+        if selected.is_empty() || selected.len() != selections.len() {
             return Err(conflict(
                 "Choose one or more distinct repositories to import.",
             ));
@@ -245,24 +294,24 @@ impl WorkspaceStore {
         check_pending_operations(self.data_dir())?;
         let store = ConnectionStore::new(self.data_dir());
         let saved = store.saved(&discovery.connection_id).map_err(conflict)?;
-        let catalog = ImportCatalog::new(&registry, saved.connection.clone());
+        let catalog = ImportCatalog::new(&registry, saved.connection.clone())?;
         let mut rows = Vec::with_capacity(selected.len());
-        for candidate in discovery.rows.iter().filter(|r| selected.contains(&r.id)) {
+        for candidate in &discovery.rows {
+            let Some(&id) = selected.get(candidate.id.as_str()) else {
+                continue;
+            };
             if let Some(reason) = &candidate.disabled_reason {
                 return Err(conflict(reason));
             }
             let row = ImportRow {
                 id: candidate.id.clone(),
                 full_name: candidate.full_name.clone(),
-                repository_id: candidate.repository_id.clone(),
+                repository_id: id.to_owned(),
                 clone_url: candidate.clone_url.clone(),
-                destination: storage
-                    .path
-                    .join(format!("{}.git", candidate.repository_id)),
+                destination: storage.path.join(format!("{id}.git")),
                 grant: saved.binding(&candidate.clone_url),
                 reviewed_revocation: Some(saved.revocation(&candidate.clone_url)),
             };
-            catalog.check_row(&registry, &row)?;
             rows.push(row);
         }
         if rows.len() != selected.len() {
@@ -270,6 +319,7 @@ impl WorkspaceStore {
                 "Repository selection no longer matches discovery.",
             ));
         }
+        catalog.check_rows(&registry, &rows)?;
         let review = ImportReview {
             connection_id: saved.connection.id,
             storage: binding.clone(),
@@ -286,48 +336,27 @@ fn candidates(
     found: Vec<DiscoveredRepository>,
     registry: &Registry,
     connection: &Connection,
-    folder: &Path,
 ) -> Result<Vec<ImportCandidate>, WorkspaceError> {
-    let keys = registered_keys(registry, connection);
-    let mut destinations = HashMap::new();
+    let registered = registered_keys(registry, connection);
     let mut ids = HashSet::new();
-    for repo in &found {
-        if !ids.insert(&repo.id) {
+    let mut rows = Vec::with_capacity(found.len());
+    for repo in found {
+        if !ids.insert(repo.id.clone()) {
             return Err(conflict(
                 "The provider returned duplicate repository identifiers.",
             ));
         }
-        *destinations
-            .entry(repo.name.to_ascii_lowercase())
-            .or_insert(0) += 1;
+        let disabled_reason = check_origin(connection, &registered, &repo.clone_url)
+            .err()
+            .map(|error| error.to_string());
+        rows.push(ImportCandidate {
+            id: repo.id,
+            full_name: repo.full_name,
+            repository_id: repo.name.to_ascii_lowercase(),
+            clone_url: repo.clone_url,
+            disabled_reason,
+        });
     }
-    let mut rows: Vec<_> = found
-        .into_iter()
-        .map(|repo| {
-            let id = repo.name.to_ascii_lowercase();
-            let reason = if destinations[&id] > 1 {
-                Some("Multiple discovered repositories use this storage name.".into())
-            } else {
-                check_candidate(
-                    registry,
-                    connection,
-                    &keys,
-                    &id,
-                    &repo.clone_url,
-                    &folder.join(format!("{id}.git")),
-                )
-                .err()
-                .map(|e| e.to_string())
-            };
-            ImportCandidate {
-                id: repo.id,
-                full_name: repo.full_name,
-                repository_id: id,
-                clone_url: repo.clone_url,
-                disabled_reason: reason,
-            }
-        })
-        .collect();
     rows.sort_by(|a, b| a.full_name.cmp(&b.full_name));
     Ok(rows)
 }
@@ -338,7 +367,7 @@ mod tests {
     use crate::{connections::Provider, storage};
 
     #[test]
-    fn discovery_reports_existing_origins_case_collisions_and_occupied_destinations() {
+    fn discovery_disables_registered_origins_and_keeps_local_conflicts_editable() {
         let temp = tempfile::tempdir().unwrap();
         let folder = temp.path().canonicalize().unwrap();
         let connection = Connection {
@@ -376,11 +405,11 @@ mod tests {
             clone_url: format!("https://github.com/{full}.git"),
         })
         .collect();
-        let rows = candidates(repos, &registry, &connection, &folder).unwrap();
+        let rows = candidates(repos, &registry, &connection).unwrap();
         for row in rows {
             assert_eq!(
                 row.disabled_reason.is_none(),
-                row.full_name == "team/new",
+                row.full_name != "team/already",
                 "{}",
                 row.full_name
             );
@@ -393,7 +422,12 @@ mod tests {
 
     fn import_review_fixture(
         count: usize,
-    ) -> (tempfile::TempDir, WorkspaceStore, Discovery, Vec<String>) {
+    ) -> (
+        tempfile::TempDir,
+        WorkspaceStore,
+        Discovery,
+        Vec<ImportSelection>,
+    ) {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("state");
         let store = WorkspaceStore::new(data.clone());
@@ -436,7 +470,83 @@ mod tests {
                 })
                 .collect(),
         };
-        (temp, store, discovery, ids)
+        let selections = ids
+            .into_iter()
+            .map(|id| ImportSelection {
+                repository_id: id.clone(),
+                id,
+            })
+            .collect();
+        (temp, store, discovery, selections)
+    }
+
+    #[test]
+    fn review_keeps_discovered_origins_when_duplicate_defaults_are_renamed() {
+        let (temp, store, mut discovery, mut selections) = import_review_fixture(2);
+        for (candidate, owner) in discovery.rows.iter_mut().zip(["team", "other"]) {
+            candidate.full_name = format!("{owner}/api");
+            candidate.clone_url = format!("https://github.com/{owner}/api.git");
+            candidate.repository_id = "api".into();
+        }
+        for selection in &mut selections {
+            selection.repository_id = "api".into();
+        }
+        for selection in &selections {
+            let review = store
+                .review_import(&discovery, std::slice::from_ref(selection))
+                .unwrap();
+            assert!(review.rows[0].destination.ends_with("api.git"));
+        }
+
+        let refused = |requested: &[ImportSelection]| {
+            store
+                .review_import(&discovery, requested)
+                .err()
+                .expect("accepted an invalid import mapping")
+                .to_string()
+        };
+        assert!(refused(&selections).contains("distinct local IDs"));
+        selections[1].repository_id = "../escaped".into();
+        assert!(refused(&selections).contains("portable repository ID"));
+        selections[1].repository_id = "registered-1".into();
+        assert!(refused(&selections).contains("registered repository"));
+        let occupied = temp.path().join("bare/Other-API.GIT");
+        fs::write(&occupied, b"preserve").unwrap();
+        selections[1].repository_id = "other-api".into();
+        assert!(refused(&selections).contains("occupied"));
+        assert_eq!(fs::read(&occupied).unwrap(), b"preserve");
+
+        selections[1].id = "unknown".into();
+        assert!(refused(&selections).contains("no longer matches discovery"));
+        selections[1].id.clone_from(&discovery.rows[1].id);
+        selections[1].repository_id = "second-api".into();
+        let approved = store.review_import(&discovery, &selections).unwrap();
+        assert_eq!(approved.rows.len(), 2);
+        for (row, (origin, destination)) in approved.rows.iter().zip([
+            ("https://github.com/team/api.git", "api.git"),
+            ("https://github.com/other/api.git", "second-api.git"),
+        ]) {
+            assert_eq!(row.clone_url, origin);
+            assert!(row.destination.ends_with(destination));
+        }
+        assert!(store.list_import_operations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn confirm_refuses_a_case_only_destination_occupied_since_review() {
+        let (temp, store, discovery, ids) = import_review_fixture(1);
+        let review = store.review_import(&discovery, &ids).unwrap();
+        let occupant = temp.path().join("bare/Repo0.GIT");
+        fs::write(&occupant, b"preserve").unwrap();
+        let error = store
+            .confirm_import(review, &std::sync::atomic::AtomicBool::new(false), |_| {
+                panic!("started transfer at an occupied destination")
+            })
+            .err()
+            .expect("confirmation accepted occupied destination");
+        assert!(error.to_string().contains("occupied"));
+        assert_eq!(fs::read(&occupant).unwrap(), b"preserve");
+        assert!(store.list_import_operations().unwrap().is_empty());
     }
 
     #[test]

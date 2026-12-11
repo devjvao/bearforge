@@ -21,35 +21,35 @@ fn listing_a_fresh_registry_does_not_create_app_data() {
 }
 
 #[test]
-fn repository_library_counts_saved_memberships_including_unused_clones() {
+fn repository_library_lists_saved_memberships_by_id_including_duplicate_names() {
     use serde_json::{Value, json};
 
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("app-data");
     let store = WorkspaceStore::new(data.clone());
-    let mut ids = Vec::new();
-    for name in ["alpha", "beta"] {
+    let mut workspaces = Vec::new();
+    for name in ["first/Atlas", "second/Atlas"] {
         let path = temp.path().join(name);
-        fs::create_dir(&path).unwrap();
-        ids.push(
-            store
-                .create_workspace(review_empty(&store, &path))
-                .unwrap()
-                .id,
-        );
+        fs::create_dir_all(&path).unwrap();
+        workspaces.push(store.create_workspace(review_empty(&store, &path)).unwrap());
     }
     let file = data.join("state.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    state["repositories"] = json!({"web":{"origin":"local-web"},"api":{"origin":"local-api"}});
-    for id in ids {
-        state["workspaces"][id]["members"] = json!({"api":{"branch":"main"}});
+    state["repositories"] = json!({"web":{"origin":"local-web"},"api":{"origin":"local-api"},"tools":{"origin":"local-tools"}});
+    for workspace in &workspaces {
+        state["workspaces"][&workspace.id]["members"] = json!({"api":{"branch":"main"}});
     }
+    state["workspaces"][&workspaces[0].id]["members"]["tools"] = json!({"branch":"main"});
     let bytes = serde_json::to_vec(&state).unwrap();
     fs::write(&file, &bytes).unwrap();
+    let tools = serde_json::to_value(&workspaces[0]).unwrap();
+    workspaces.sort_by(|a, b| a.id.cmp(&b.id));
     assert_eq!(
         serde_json::to_value(store.list_repositories().unwrap()).unwrap(),
         json!([
-            {"id":"api","workspaceCount":2},{"id":"web","workspaceCount":0}
+            {"id":"api","workspaceCount":2,"workspaces":workspaces},
+            {"id":"tools","workspaceCount":1,"workspaces":[tools]},
+            {"id":"web","workspaceCount":0,"workspaces":[]}
         ])
     );
     assert_eq!(fs::read(file).unwrap(), bytes);

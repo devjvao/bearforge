@@ -1,5 +1,11 @@
 use zeroize::Zeroizing;
 
+const UNAVAILABLE: &str = "Saved connections require Windows Credential Manager. This platform does not support saving connections.";
+
+pub(super) fn storage_limitation() -> Option<&'static str> {
+    (!cfg!(windows)).then_some(UNAVAILABLE)
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -147,8 +153,6 @@ mod native {
 #[cfg(not(windows))]
 mod native {
     use super::*;
-    const UNAVAILABLE: &str =
-        "Native credential storage for Bearforge Desktop is currently available on Windows.";
     pub(crate) fn write(_: &str, _: &[u8]) -> Result<(), String> {
         Err(UNAVAILABLE.into())
     }

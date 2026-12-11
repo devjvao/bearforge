@@ -11,8 +11,8 @@ import { bindRecoveryView } from './recovery-view.mjs';
 import { createWorktreeAddSession } from './worktree-add-session.mjs';
 import { bindWorktreeAddView } from './worktree-add-view.mjs';
 import { createStorageSession } from './storage-session.mjs';
-import { loadRepositoryLibrary } from './repository-library.mjs';
-import { createWorkspaceSession, displayFolder, needsAttention, workspaceLibrary } from './workspace-session.mjs';
+import { loadRepositoryLibrary, setRepositoryWorkspaceOpener } from './repository-library.mjs';
+import { createWorkspaceSession, displayFolder, messageFor, needsAttention, workspaceLibrary } from './workspace-session.mjs';
 
 const elements = Object.fromEntries([...document.querySelectorAll('[id]')].map(element => [element.id, element]));
 const dialog = elements['workspace-confirmation'];
@@ -23,10 +23,15 @@ const preferences = {
   setItem: (key, value) => window.localStorage.setItem(key, value),
 };
 const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
-const session = createWorkspaceSession(invoke, render, preferences);
+const session = createWorkspaceSession(invoke, render, preferences,
+  onRow => new window.__TAURI__.core.Channel(onRow));
 const storage = createStorageSession(invoke, render);
 const connections = createConnectionsSession(invoke, render);
-const { renderConnections, openAdd } = bindConnectionsView(elements, connections);
+const credentialStorageLimitation = async () => {
+  try { return await invoke('credential_storage_limitation'); }
+  catch (error) { return messageFor(error, 'Could not check whether saved connections are supported.'); }
+};
+const { renderConnections, openAdd } = bindConnectionsView(elements, connections, credentialStorageLimitation);
 const clones = createCloneSession(invoke, render, () => Promise.all([loadRepositoryLibrary(), connections.load()]));
 const prs = createPullRequestSession(invoke, render);
 const renderPullRequests = bindPullRequestsView(elements, prs, connections, () => navigate('connections'));
@@ -254,29 +259,51 @@ function renderRepositoryDetails(rows) {
 function renderRepositories(state) {
   const filtered = attentionOnly ? state.rows.filter(needsAttention) : state.rows;
   if (shownRows !== state.rows || shownAttention !== attentionOnly) {
+    const previous = new Map((shownRows ?? []).map(item => [item.id, item]));
+    const body = elements['repository-rows'];
+    const existing = new Map([...body.rows].map(row => [row.dataset.repository, row]));
+    const focused = body.contains(document.activeElement) ? document.activeElement : null;
     shownRows = state.rows;
     shownAttention = attentionOnly;
-    elements['repository-rows'].replaceChildren(...filtered.map(item => {
-      const row = document.createElement('tr');
-      row.setAttribute('role', 'row');
-      row.dataset.repository = item.id;
-      const button = textButton(item.id, () => {
-        selectedRepositoryId = item.id;
-        renderRepositoryDetails(filtered);
-      });
-      appendCell(row, button, true);
-      appendCell(row, code(item.branch || '—'));
-      const status = document.createElement('wa-badge');
-      setBadge(status, item);
-      appendCell(row, status);
-      return row;
-    }));
+    for (const [index, item] of filtered.entries()) {
+      let row = existing.get(item.id);
+      if (row) {
+        existing.delete(item.id);
+        if (previous.get(item.id) !== item) {
+          row.cells[1].firstElementChild.textContent = item.branch || '—';
+          setBadge(row.cells[2].firstElementChild, item);
+        }
+      } else {
+        row = document.createElement('tr');
+        row.setAttribute('role', 'row');
+        row.dataset.repository = item.id;
+        const button = textButton(item.id, () => {
+          selectedRepositoryId = item.id;
+          render();
+        });
+        appendCell(row, button, true);
+        appendCell(row, code(item.branch || '—'));
+        const status = document.createElement('wa-badge');
+        setBadge(status, item);
+        appendCell(row, status);
+      }
+      const current = body.rows[index];
+      if (current !== row) body.insertBefore(row, current ?? null);
+    }
+    for (const row of existing.values()) row.remove();
+    if (focused?.isConnected && document.activeElement !== focused) focused.focus({preventScroll:true});
   }
-  if (preferredWorktree && !state.loading) {
-    if (preferredWorktree.workspaceId === state.workspace.id) selectedRepositoryId = preferredWorktree.repositoryId;
-    preferredWorktree = undefined;
+  if (preferredWorktree?.workspaceId === state.workspace.id && !state.openingId) {
+    if (filtered.some(item => item.id === preferredWorktree.repositoryId)) {
+      selectedRepositoryId = preferredWorktree.repositoryId;
+      preferredWorktree = undefined;
+    } else if (!state.loading) {
+      preferredWorktree = undefined;
+    }
   }
-  if (!filtered.some(item => item.id === selectedRepositoryId)) selectedRepositoryId = filtered[0]?.id;
+  if (!selectedRepositoryId || (!state.loading && !filtered.some(item => item.id === selectedRepositoryId))) {
+    selectedRepositoryId = filtered[0]?.id;
+  }
   renderRepositoryDetails(filtered);
   elements['worktree-list'].hidden = filtered.length === 0;
   elements['worktree-list'].setAttribute('aria-busy', String(state.loading));
@@ -392,8 +419,6 @@ function render() {
     elements['workspace-detail-count'].textContent = state.loading || state.statusError ? ''
       : worktreeLabel(state.rows.length);
     elements['add-worktree'].disabled = state.loading || !!state.statusError || recovery.busy();
-    elements.refresh.disabled = state.loading;
-    elements.refresh.textContent = state.loading ? 'Refreshing…' : 'Refresh status';
     elements['status-warning'].hidden = !state.statusError;
     elements['status-warning'].textContent = state.statusError;
     elements.warnings.hidden = state.warnings.length === 0;
@@ -444,6 +469,11 @@ async function openWorkspace(workspaceId, repositoryId) {
 for (const id of ['brand', 'show-workspaces', 'workspace-back']) {
   elements[id].addEventListener('click', () => navigate('workspaces'));
 }
+setRepositoryWorkspaceOpener((workspaceId, repositoryId) => {
+  navigate('workspaces');
+  void openWorkspace(workspaceId, repositoryId);
+});
+
 for (const name of ['repositories', 'connections', 'settings']) {
   elements['show-' + name].addEventListener('click', () => navigate(name));
 }
