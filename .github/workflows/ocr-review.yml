@@ -1,81 +1,151 @@
 name: OpenCodeReview PR Review
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
   issue_comment:
     types: [created]
 
 permissions:
   contents: read
 
-# Only owner-authorized requests share a PR's group. Outside PR events and
-# ordinary comments must not cancel an active review. Check the triggering
-# actor as well so another writer cannot rerun an owner's paid review.
-concurrency:
-  group: >-
-    ${{
-      github.triggering_actor == github.repository_owner
-      && (
-        (
-          github.event_name == 'pull_request_target'
-          && github.event.pull_request.user.login == github.repository_owner
-          && !github.event.pull_request.draft
-        )
-        || (
-          github.event_name == 'issue_comment'
-          && github.event.issue.pull_request
-          && github.event.comment.user.type != 'Bot'
-          && github.event.comment.user.login == github.repository_owner
-          && startsWith(github.event.comment.body, '/open-code-review')
-        )
-      )
-      && format('ocr-{0}', github.event.pull_request.number || github.event.issue.number)
-      || format('ocr-noop-{0}', github.run_id)
-    }}
-  cancel-in-progress: true
-
 jobs:
-  code-review:
+  resolve-review:
     if: >-
-      github.triggering_actor == github.repository_owner
-      && (
-        (
-          github.event_name == 'pull_request_target'
-          && github.event.pull_request.user.login == github.repository_owner
-          && !github.event.pull_request.draft
-        )
-        || (
-          github.event_name == 'issue_comment'
-          && github.event.issue.pull_request
-          && github.event.comment.user.type != 'Bot'
-          && github.event.comment.user.login == github.repository_owner
-          && startsWith(github.event.comment.body, '/open-code-review')
-        )
+      (
+        github.event_name == 'workflow_run'
+        && github.event.workflow_run.event == 'pull_request'
+        && github.event.workflow_run.conclusion == 'success'
+        && github.event.workflow_run.actor.login == github.repository_owner
+        && github.event.workflow_run.triggering_actor.login == github.repository_owner
+        && (github.run_attempt == '1' || github.triggering_actor == github.repository_owner)
       )
+      || (
+        github.event_name == 'issue_comment'
+        && github.triggering_actor == github.repository_owner
+        && github.event.issue.pull_request
+        && github.event.comment.user.type != 'Bot'
+        && github.event.comment.user.login == github.repository_owner
+        && startsWith(github.event.comment.body, '/open-code-review')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      pull-requests: read
+    outputs:
+      pr_number: ${{ steps.eligibility.outputs.pr_number }}
+      base_ref: ${{ steps.eligibility.outputs.base_ref }}
+      head_sha: ${{ steps.eligibility.outputs.head_sha }}
+      ci_run_id: ${{ steps.eligibility.outputs.ci_run_id }}
+      ci_run_attempt: ${{ steps.eligibility.outputs.ci_run_attempt }}
+    steps:
+      - name: Require successful CI for this pull request
+        id: eligibility
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
+        with:
+          script: &check_ci |
+            const upstream = context.payload.workflow_run;
+            // GitHub can omit workflow_run.pull_requests. CI puts the PR
+            // number and target in its run name so both triggers can match it.
+            const pullNumber = upstream
+              ? Number(/^CI for PR #([1-9][0-9]*) targeting /.exec(upstream.display_title)?.[1])
+              : context.issue.number;
+            if (!Number.isSafeInteger(pullNumber) || pullNumber < 1) {
+              core.info('The CI run did not identify a pull request.');
+              return;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: pullNumber
+            });
+            if (pr.state !== 'open' || pr.base.repo.id !== context.payload.repository.id
+                || !pr.head.repo || (upstream && (pr.draft || pr.user.login !== context.repo.owner))) {
+              core.info('The pull request is no longer eligible for review.');
+              return;
+            }
+
+            const { OCR_EXPECTED_BASE_REF, OCR_EXPECTED_HEAD_SHA, OCR_EXPECTED_CI_RUN_ID,
+              OCR_EXPECTED_CI_RUN_ATTEMPT } = process.env;
+            if (OCR_EXPECTED_CI_RUN_ID
+                && (pr.base.ref !== OCR_EXPECTED_BASE_REF || pr.head.sha !== OCR_EXPECTED_HEAD_SHA)) {
+              core.info('The pull request changed before review.');
+              return;
+            }
+
+            const { data: { workflow_runs: runs } } = await github.rest.actions.listWorkflowRuns({
+              ...context.repo,
+              workflow_id: 'ci.yml',
+              event: 'pull_request',
+              head_sha: pr.head.sha,
+              per_page: 100
+            });
+            const title = 'CI for PR #' + pr.number + ' targeting ' + pr.base.ref;
+            const latest = runs.filter(run => run.event === 'pull_request'
+              && run.display_title === title
+              && run.head_sha === pr.head.sha
+              && run.head_branch === pr.head.ref
+              && run.head_repository?.id === pr.head.repo.id)
+              .sort((a, b) => b.run_number - a.run_number)[0];
+            if (latest?.status !== 'completed' || latest.conclusion !== 'success') {
+              core.info('The current PR commit needs a successful CI run before review.');
+              return;
+            }
+            if (upstream && (latest.id !== upstream.id || latest.run_attempt !== upstream.run_attempt)) {
+              core.info('A newer CI run or attempt superseded this completion.');
+              return;
+            }
+
+            if (OCR_EXPECTED_CI_RUN_ID) {
+              if (latest.id === Number(OCR_EXPECTED_CI_RUN_ID)
+                  && latest.run_attempt === Number(OCR_EXPECTED_CI_RUN_ATTEMPT)) {
+                core.setOutput('matches', 'true');
+              } else {
+                core.info('The verified CI run or attempt changed before review.');
+              }
+              return;
+            }
+
+            core.setOutput('pr_number', pr.number);
+            core.setOutput('base_ref', pr.base.ref);
+            core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('ci_run_id', latest.id);
+            core.setOutput('ci_run_attempt', latest.run_attempt);
+
+  code-review:
+    needs: resolve-review
+    # A rerun of just this job can reuse resolver outputs. Check who requested
+    # the rerun here as well as in the resolver.
+    if: >-
+      needs.resolve-review.outputs.pr_number != ''
+      && (github.triggering_actor == github.repository_owner
+          || (github.event_name == 'workflow_run' && github.run_attempt == '1'))
+    concurrency:
+      group: ocr-${{ needs.resolve-review.outputs.pr_number }}
+      cancel-in-progress: ${{ github.run_attempt == '1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     steps:
-      - name: Resolve pull request for manual review
-        id: pr-context
-        if: github.event_name == 'issue_comment'
+      - name: Recheck the pull request and CI attempt before review
+        id: current
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
+        env:
+          OCR_EXPECTED_BASE_REF: ${{ needs.resolve-review.outputs.base_ref }}
+          OCR_EXPECTED_HEAD_SHA: ${{ needs.resolve-review.outputs.head_sha }}
+          OCR_EXPECTED_CI_RUN_ID: ${{ needs.resolve-review.outputs.ci_run_id }}
+          OCR_EXPECTED_CI_RUN_ATTEMPT: ${{ needs.resolve-review.outputs.ci_run_attempt }}
         with:
-          script: |
-            const { data: pr } = await github.rest.pulls.get({
-              ...context.repo,
-              pull_number: context.issue.number
-            });
-            core.setOutput('state', pr.state);
-            core.setOutput('base_ref', pr.base.ref);
-            core.setOutput('head_sha', pr.head.sha);
+          script: *check_ci
 
       - name: Create GitHub App token
         id: app-token
-        if: github.event_name == 'pull_request_target' || steps.pr-context.outputs.state == 'open'
+        if: steps.current.outputs.matches == 'true'
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ vars.OCR_APP_CLIENT_ID }}
@@ -88,7 +158,7 @@ jobs:
       # The action checks out the trusted base and reads PR head blobs through
       # Git. Keep builds and tests that execute PR code in the separate CI job.
       - name: Review pull request
-        if: github.event_name == 'pull_request_target' || steps.pr-context.outputs.state == 'open'
+        if: steps.current.outputs.matches == 'true'
         uses: alibaba/open-code-review@178543d92fecb7fcfe2da55ffcdc4486997fa75b # main, 2026-11-17
         with:
           github_token: ${{ steps.app-token.outputs.token }}
@@ -107,5 +177,6 @@ jobs:
           # App authors every new summary and finding.
           sticky_summary: 'false'
           incremental: 'false'
-          base_ref: ${{ steps.pr-context.outputs.base_ref }}
-          head_sha: ${{ steps.pr-context.outputs.head_sha }}
+          pr_number: ${{ needs.resolve-review.outputs.pr_number }}
+          base_ref: ${{ needs.resolve-review.outputs.base_ref }}
+          head_sha: ${{ needs.resolve-review.outputs.head_sha }}
