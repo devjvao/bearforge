@@ -17,20 +17,15 @@ In the repository's **Settings > Secrets and variables > Actions**, configure:
 | Variable | `OCR_LLM_MODEL` | `gpt-6.1-sol` | No; this is the workflow default |
 | Variable | `OCR_LLM_URL` | `https://api.openai.com/v1/responses` | No; this is the workflow default |
 
-The OpenAI model and endpoint have defaults; the OpenAI API key and GitHub App
-credentials must be configured before reviews can run. Review jobs use a
-read-only `GITHUB_TOKEN` for resolving PR context and checking trusted base
-content. The cancellation-only job also gets `Actions: write` so it can stop
-stale runs. A separate App installation token posts the review comments.
+The OpenAI model and endpoint have defaults. Set the OpenAI API key and GitHub
+App credentials before running reviews. The workflow uses `GITHUB_TOKEN` to
+verify CI, read Git content, and cancel stale Actions runs. A separate App
+installation token posts review comments.
 
-The workflow explicitly selects `openai-responses` and sends
-`{"reasoning":{"effort":"high"}}`. GPT-6.1 Sol requires the Responses API for
-tool calling, which OCR uses during reviews. Keep the Responses endpoint when
-using this model. The action's `llm_reasoning_effort` shortcut sends the Chat
-Completions field instead, so this workflow supplies the nested Responses field
-through `llm_extra_body`. See the
+The workflow selects `openai-responses` and sends
+`{"reasoning":{"effort":"high"}}`. Keep the Responses endpoint for GPT-6.1 Sol,
+which uses it for tool calls during reviews.
 [OpenAI model documentation](https://developers.openai.com/api/docs/models/gpt-6.1-sol)
-and [OCR action inputs](https://github.com/alibaba/open-code-review/blob/178543d92fecb7fcfe2da55ffcdc4486997fa75b/action.yml).
 
 ## GitHub App identity
 
@@ -64,55 +59,42 @@ ID or personal access token is needed. See
 and [the token action](https://github.com/actions/create-github-app-token).
 
 New review comments are authored by the App's bot account, typically
-`<app-slug>[bot]`. Existing comments retain their original author. The pinned
-OCR action cannot reliably recognize custom App comments for inline
-deduplication or sticky summary ownership, so this workflow uses
-`sticky_summary: 'false'` and `incremental: 'false'`. Each run posts a fresh App
-summary and its inline findings; a re-review can repeat findings from an earlier
-run. This keeps all existing comments and ensures each new summary is authored
-by the configured App.
+`<app-slug>[bot]`. The publisher posts a fresh summary and inline findings in
+the App's name. Existing comments keep their original author. A review requested
+again can repeat earlier findings.
 
 ## Automatic and manual reviews
 
-After this workflow is merged into the default branch, automatic reviews run
-only for non-draft PRs authored by the repository owner (`devjvao`), after the
-latest CI run succeeds for that PR's exact head, base, and merge commit. Opening
-or updating an owner PR, retargeting it, reopening it, or marking it ready can
-start CI; OCR waits for a successful run. Outside contributors' PRs do not start
-paid reviews automatically.
+OCR reviews PRs that the repository owner (`devjvao`) opens from branches in
+this repository. After the workflow is merged into the default branch, OCR
+reviews non-draft PRs automatically when CI succeeds for their current base,
+head, and test merge commit. CI also runs when a PR is edited, including when
+its target branch changes.
 
-To approve a review of a contributor's PR, or request a review again, the owner
-posts a new PR conversation comment beginning with:
+After CI succeeds, the owner can request a review, including for a draft, by
+posting a PR conversation comment beginning with:
 
 ```text
 /open-code-review
 ```
 
-Only the repository owner can request or rerun OCR reviews. Other commenters,
-including collaborators, cannot trigger them. Bot comments, regular issues, and
-unrelated comments are ignored. Manual requests can review draft PRs, but closed
-PRs are skipped. Post the command only after CI succeeds for the current PR
-snapshot. A command posted while contributor CI is running is dropped, not
-queued, and its completion does not start an automatic review; post the command
-again after that CI run succeeds. The workflow resolves and rechecks the PR's
-current base, head, and merge commit for each request. Further commits by an
-outside contributor do not start another review; the owner must wait for fresh
-CI and post a new command.
+If you post the command while CI is running, post it again after CI passes.
+If the target branch advances, update your PR branch from the target and push
+it to start fresh CI. Use **Update branch** on the PR when available. Rerunning
+an old CI run tests its original merge commit.
 
-Each review is tied to a specific successful CI run and attempt. A newer request
-for that same CI attempt replaces its previous run. A head update, target-branch
-change, or PR close cancels any active OCR run for the older snapshot, including
-while the review action is running. Ordinary comments do not cancel a review.
-Findings appear as inline comments from the configured App, with a fresh summary
-for each run. Existing inline comments are preserved. Each run reviews the full
-PR diff.
+Each review records the PR snapshot and the successful CI attempt. Head
+updates, target changes, and PR closures stop stale reviews. After a newer CI
+attempt passes verification, it can stop an active review of an older attempt.
+OCR generates findings from the verified base and head commits, then rechecks
+the current PR and CI before posting.
 
-OCR checks GitHub's CI run association against the current PR when available.
-Older CI runs qualify when that association confirms the PR, source and target
-branches, and both tested commit SHAs. New runs record the synthetic merge SHA
-in the run title as well. If GitHub omits the association, OCR requires the
-full snapshot from the title to match the PR API. CI qualifies only when
-`.github/workflows/ci.yml` is identical at the PR base and merge commits.
+OCR requires GitHub to associate the CI run with the PR. It checks the required
+jobs and reads the recorded checkout to verify which merge commit was tested.
+The merge parents must match the current base and head, and
+`.github/workflows/ci.yml` must match the base version. Older CI runs can qualify
+when GitHub still has the checkout log and can verify the exact revision.
+If the evidence has expired, run fresh CI for the current PR.
 
 ## Approving contributor test CI
 
@@ -129,11 +111,8 @@ allows users with repository write access to approve these runs; if more writers
 are added, they can approve test CI too. Owner pushes to `main` and the release
 workflow's CI checks continue to run automatically.
 
-The review workflow uses `pull_request_target` only to cancel stale OCR runs
-after a PR changes or closes. It does not check out or execute PR code in that
-job. The paid review starts from a successful CI `workflow_run`; contributor
-PRs still require an owner command. Approving test workflows does not start an
-OCR review, and `/open-code-review` does not approve test CI. See
+Approving fork test CI starts the regular CI checks. OCR eligibility is limited
+to the owner's PRs from this repository. See
 [GitHub's approval policy documentation](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#controlling-changes-from-forks-to-workflows-in-public-repositories)
 and [how to approve a workflow run](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/approve-runs-from-forks).
 
@@ -143,17 +122,13 @@ Once the credentials are configured and the workflow is merged, open a small
 owner PR and check **Actions > OpenCodeReview PR Review**. Confirm that its
 review appears and its summary and inline comments show the App's identity.
 Then post `/open-code-review` after CI succeeds and confirm the run targets the
-same base, head, and merge SHAs. For an outside PR, confirm test CI waits for
-approval and OCR skips automatically; approve the test workflow, wait for it to
-pass, then post the owner command. A command sent before CI passes is not queued.
-Raw review output and logs are uploaded as workflow artifacts by the OCR
-action. Reviews consume OpenAI API tokens,
-including when manually requested again.
+same base, head, and merge SHAs. Review output is available in workflow
+artifacts. Reviews consume OpenAI API tokens, including manual requests.
 
-The workflow pins the action to an immutable commit and the OCR CLI to `1.13.11`.
-Update both deliberately, checking the action inputs and Responses support.
+The workflow pins the OCR CLI to `1.13.11` and its GitHub comment publisher
+to an immutable commit. Check the CLI's JSON output and Responses support when
+updating either pin.
 The review uses `workflow_run` after CI and `issue_comment` for owner requests.
 The cancellation-only `pull_request_target` job uses read-only PR metadata and
-the Actions cancellation API. The review action reads trusted base content and
-PR head blobs through Git; keep execution of PR code in the separate CI
-workflow.
+the Actions cancellation API. OCR reviews the Git diff from the pinned commits.
+CI builds and executes the PR code in its own workflow.

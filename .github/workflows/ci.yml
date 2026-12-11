@@ -3,10 +3,6 @@ name: CI
 # cross-checks these values with the PR API and workflow-run association.
 run-name: >-
   ${{ github.event_name == 'pull_request'
-      && github.event.action == 'edited'
-      && github.event.changes.base == null
-      && format('CI skipped metadata edit for PR #{0}', github.event.pull_request.number)
-      || github.event_name == 'pull_request'
       && format('CI PR #{0} base-ref={1} base-sha={2} head-ref={3} head-sha={4} head-repo={5} merge-sha={6}',
           github.event.pull_request.number,
           github.event.pull_request.base.ref,
@@ -25,27 +21,22 @@ on:
 permissions:
   contents: read
 concurrency:
-  # Group CI by PR when an event needs fresh checks. Keep push, release,
-  # and PR title or body edits outside that group.
+  # Only first attempts for the same PR merge commit replace each other.
+  # Reruns, pushes, and releases use their own run IDs.
   group: >-
     ${{ github.event_name == 'pull_request'
-        && (github.event.action != 'edited' || github.event.changes.base != null)
-        && format('ci-pr-{0}', github.event.pull_request.number)
+        && github.run_attempt == '1'
+        && format('ci-pr-{0}-{1}', github.event.pull_request.number, github.sha)
         || format('ci-run-{0}', github.run_id) }}
-  cancel-in-progress: >-
-    ${{ github.event_name == 'pull_request'
-        && (github.event.action != 'edited' || github.event.changes.base != null) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 jobs:
   test:
-    if: >-
-      github.event_name != 'pull_request'
-      || github.event.action != 'edited'
-      || github.event.changes.base != null
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,10 +55,6 @@ jobs:
         run: go test -race ./...
       - run: go build ./cmd/bearforge
   scale:
-    if: >-
-      github.event_name != 'pull_request'
-      || github.event.action != 'edited'
-      || github.event.changes.base != null
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -85,10 +72,6 @@ jobs:
 
   desktop-native:
     name: Desktop native (${{ matrix.os }})
-    if: >-
-      github.event_name != 'pull_request'
-      || github.event.action != 'edited'
-      || github.event.changes.base != null
     strategy:
       fail-fast: false
       matrix:
@@ -131,10 +114,6 @@ jobs:
 
   desktop-frontend:
     name: Desktop frontend
-    if: >-
-      github.event_name != 'pull_request'
-      || github.event.action != 'edited'
-      || github.event.changes.base != null
     runs-on: windows-latest
     timeout-minutes: 10
     defaults:
