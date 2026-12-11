@@ -23,9 +23,20 @@ permissions:
 
 jobs:
   cancel-stale-reviews:
+    needs: resolve-review
     if: >-
-      github.event_name == 'pull_request_target'
-      && (github.event.action != 'edited' || github.event.changes.base != null)
+      !cancelled() && (
+        (
+          github.event_name == 'pull_request_target'
+          && github.event.pull_request.user.login == github.repository_owner
+          && github.event.pull_request.head.repo.id == github.event.repository.id
+          && (github.event.action != 'edited' || github.event.changes.base != null)
+        ) || (
+          needs.resolve-review.outputs.pr_number != ''
+          && (github.triggering_actor == github.repository_owner
+              || (github.event_name == 'workflow_run' && github.run_attempt == '1'))
+        )
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -34,18 +45,35 @@ jobs:
     steps:
       - name: Cancel OCR runs for an older pull request snapshot
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
+        continue-on-error: ${{ github.event_name != 'pull_request_target' }}
+        env:
+          OCR_PR_NUMBER: ${{ needs.resolve-review.outputs.pr_number }}
+          OCR_SNAPSHOT_ID: ${{ needs.resolve-review.outputs.snapshot_id }}
+          OCR_MERGE_SHA: ${{ needs.resolve-review.outputs.merge_sha }}
+          OCR_CI_RUN_ID: ${{ needs.resolve-review.outputs.ci_run_id }}
+          OCR_CI_RUN_NUMBER: ${{ needs.resolve-review.outputs.ci_run_number }}
+          OCR_CI_RUN_ATTEMPT: ${{ needs.resolve-review.outputs.ci_run_attempt }}
         with:
-          script: &cancel_reviews |
+          script: |
             const { createHash } = require('node:crypto');
             const pullNumber = Number(process.env.OCR_PR_NUMBER || context.payload.number);
             const replacement = {
               snapshot: process.env.OCR_SNAPSHOT_ID,
+              merge: process.env.OCR_MERGE_SHA,
               number: Number(process.env.OCR_CI_RUN_NUMBER),
               attempt: Number(process.env.OCR_CI_RUN_ATTEMPT)
             };
+            if (replacement.number) {
+              const { data: ci } = await github.rest.actions.getWorkflowRun({
+                ...context.repo,
+                run_id: Number(process.env.OCR_CI_RUN_ID)
+              });
+              if (ci.status !== 'completed' || ci.conclusion !== 'success'
+                  || ci.run_attempt !== replacement.attempt) return;
+            }
             // Job names carry the verified snapshot for this workflow attempt,
             // even for manual requests or CI runs with legacy titles.
-            const reviewJob = /^OCR PR #(\d+) snapshot=([0-9a-f]{64}) ci=(\d+)\.(\d+)$/;
+            const reviewJob = /^OCR PR #(\d+) snapshot=([0-9a-f]{64}) merge=([0-9a-f]{40}) ci=(\d+)\.(\d+)$/;
             const activeStatuses = ['queued', 'in_progress'];
             const activeRuns = await Promise.all(activeStatuses.map(status =>
               github.paginate(github.rest.actions.listWorkflowRuns, {
@@ -64,12 +92,11 @@ jobs:
                 pull_number: pullNumber
               });
               if (pr.state !== 'open' || !pr.head.repo) return null;
-              // An open PR may be waiting for GitHub to recalculate its merge.
-              if (!pr.merge_commit_sha) return undefined;
-              return createHash('sha256').update(JSON.stringify([
+              const identity = createHash('sha256').update(JSON.stringify([
                 pr.number, pr.base.ref, pr.base.sha, pr.head.ref, pr.head.sha,
-                pr.head.repo.id, pr.merge_commit_sha
+                pr.head.repo.id
               ])).digest('hex');
+              return { identity, merge: pr.merge_commit_sha };
             }
 
             for (const run of runs.values()) {
@@ -93,12 +120,14 @@ jobs:
                     || !activeStatuses.includes(currentRun.status)) continue;
 
                 const snapshot = await liveSnapshot();
-                if (snapshot === undefined) continue;
-                const older = Number(selected[3]) < replacement.number
-                  || (Number(selected[3]) === replacement.number
-                      && Number(selected[4]) < replacement.attempt);
-                const superseded = snapshot === replacement.snapshot && older;
-                if (selected[2] === snapshot && !superseded) continue;
+                const sameSnapshot = snapshot?.identity === selected[2]
+                  && (!snapshot.merge || snapshot.merge === selected[3]);
+                const older = Number(selected[4]) < replacement.number
+                  || (Number(selected[4]) === replacement.number
+                      && Number(selected[5]) < replacement.attempt);
+                const superseded = snapshot?.identity === replacement.snapshot
+                  && snapshot?.merge === replacement.merge && older;
+                if (sameSnapshot && !superseded) continue;
 
                 try {
                   await github.rest.actions.cancelWorkflowRun({ ...context.repo, run_id: run.id });
@@ -125,6 +154,7 @@ jobs:
         github.event_name == 'workflow_run'
         && github.event.workflow_run.event == 'pull_request'
         && github.event.workflow_run.conclusion == 'success'
+        && !startsWith(github.event.workflow_run.display_title, 'CI skipped metadata edit for PR #')
         && github.event.workflow_run.actor.login == github.repository_owner
         && github.event.workflow_run.triggering_actor.login == github.repository_owner
         && (github.run_attempt == '1' || github.triggering_actor == github.repository_owner)
@@ -270,8 +300,9 @@ jobs:
             );
 
             function matchesPullRequestRun(run) {
+              // listWorkflowRuns is already scoped to ci.yml. GitHub can
+              // append a ref to the path returned in the run object.
               if (run.event !== 'pull_request'
-                  || run.path !== '.github/workflows/ci.yml'
                   || run.head_branch !== pr.head.ref
                   || run.head_sha !== pr.head.sha
                   || run.head_repository?.id !== repositoryID
@@ -285,13 +316,77 @@ jobs:
               const associations = Array.isArray(run.pull_requests) ? run.pull_requests : [];
               // A title comes from the workflow itself. Require GitHub to
               // identify the PR, then corroborate the checkout below.
-              return associations.length === 1
-                && associationMatches(associations[0], pr)
+              return associations.some(association => associationMatches(association, pr))
                 && (!snapshot || snapshotMatches(snapshot, pr));
             }
 
-            const [latest] = pullRequestRuns.filter(matchesPullRequestRun)
+            async function effectiveJobs(run) {
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+                ...context.repo,
+                run_id: run.id,
+                filter: 'all',
+                per_page: 100
+              });
+              const latestJobs = new Map();
+              for (const job of jobs) {
+                const previous = latestJobs.get(job.name);
+                // A partial rerun can reuse successful jobs from earlier attempts.
+                if (job.run_attempt <= run.run_attempt && (!previous || job.run_attempt > previous.run_attempt)) {
+                  latestJobs.set(job.name, job);
+                }
+              }
+              return latestJobs;
+            }
+
+            async function checkedOutCurrentMerge(jobs) {
+              // The run head SHA is the branch tip, and GitHub's PR
+              // association tracks the live PR. Verify the actual checkout.
+              const scale = jobs.get('scale');
+              const checkout = scale?.steps?.find(step =>
+                step.number === 2 && step.conclusion === 'success'
+                && /^Run actions\/checkout@[0-9a-f]{40}$/.test(step.name));
+              if (!checkout) return false;
+
+              let jobLog;
+              try {
+                const { data } = await github.rest.actions.downloadJobLogsForWorkflowRun({
+                  ...context.repo,
+                  job_id: scale.id
+                });
+                jobLog = typeof data === 'string' ? data : new TextDecoder().decode(data);
+              } catch (error) {
+                if (error.status === 404 || error.status === 410) return false;
+                throw new Error(`Could not read CI checkout evidence (HTTP ${error.status ?? 'unknown'}).`);
+              }
+
+              // Use only the first Run group, before any PR code executes.
+              const lines = jobLog.split(/\r?\n/);
+              const runGroup = /^[0-9T:.Z-]+ ##\[group\]Run /;
+              const start = lines.findIndex(line => runGroup.test(line));
+              if (start < 0 || !lines[start].endsWith(` ##[group]${checkout.name}`)) return false;
+              const end = lines.findIndex((line, index) => index > start && runGroup.test(line));
+              if (end < 0) return false;
+              const checkoutLog = lines.slice(start + 1, end).join('\n');
+              const checkedPR = /\[command\]\/usr\/bin\/git checkout --progress --force refs\/remotes\/pull\/([1-9][0-9]*)\/merge$/m.exec(checkoutLog);
+              const checkedSHA = /\[command\]\/usr\/bin\/git log -1 --format=%H\n[0-9T:.Z-]+ ([0-9a-f]{40})$/m.exec(checkoutLog);
+              return Number(checkedPR?.[1]) === pr.number && checkedSHA?.[1] === pr.merge_commit_sha;
+            }
+
+            const candidates = pullRequestRuns.filter(matchesPullRequestRun)
               .sort((a, b) => b.run_number - a.run_number || b.run_attempt - a.run_attempt);
+            let latest;
+            let verifiedJobs;
+            for (const candidate of candidates) {
+              // A legacy title has no merge identity. Prove it before it
+              // can supersede any earlier run for the current snapshot.
+              if (!parseSnapshot(candidate.display_title)) {
+                const jobs = await effectiveJobs(candidate);
+                if (!await checkedOutCurrentMerge(jobs)) continue;
+                verifiedJobs = jobs;
+              }
+              latest = candidate;
+              break;
+            }
 
             if (!latest || latest.status !== 'completed' || latest.conclusion !== 'success') {
               core.info('Wait for CI on the current PR merge commit before requesting review. If the target branch advanced, update the PR branch first.');
@@ -312,56 +407,14 @@ jobs:
             const requiredJobs = ['scale', 'Desktop frontend',
               'test (ubuntu-latest)', 'test (macos-latest)', 'test (windows-latest)',
               'Desktop native (ubuntu-24.04)', 'Desktop native (macos-latest)', 'Desktop native (windows-latest)'];
-            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-              ...context.repo,
-              run_id: latest.id,
-              filter: 'all',
-              per_page: 100
-            });
-            const latestJobs = new Map();
-            for (const job of jobs) {
-              const previous = latestJobs.get(job.name);
-              // A partial rerun can reuse successful jobs from earlier attempts.
-              if (job.run_attempt <= latest.run_attempt && (!previous || job.run_attempt > previous.run_attempt)) {
-                latestJobs.set(job.name, job);
-              }
-            }
+            const latestJobs = verifiedJobs || await effectiveJobs(latest);
             if (!requiredJobs.every(name => latestJobs.get(name)?.conclusion === 'success')) {
               core.info('CI did not pass every required job and matrix leg for this pull request.');
               return;
             }
 
-            // GitHub's run head SHA is the branch tip, and its PR association
-            // tracks the live PR. The standard checkout step identifies the
-            // PR merge ref and commit that the owner-run workflow actually used.
-            const scale = latestJobs.get('scale');
-            const checkout = scale.steps?.find(step =>
-              step.number === 2 && step.conclusion === 'success'
-              && /^Run actions\/checkout@[0-9a-f]{40}$/.test(step.name));
-            if (!checkout) {
-              core.info('CI did not record the expected pinned checkout step.');
-              return;
-            }
-            let checkoutLog;
-            try {
-              const { data } = await github.request(
-                'GET /repos/{owner}/{repo}/actions/jobs/{job_id}/steps/{step_number}/logs', {
-                  ...context.repo,
-                  job_id: scale.id,
-                  step_number: checkout.number
-                });
-              checkoutLog = typeof data === 'string' ? data : new TextDecoder().decode(data);
-            } catch (error) {
-              if (error.status === 404 || error.status === 410) {
-                core.info('CI checkout evidence is unavailable. Run fresh CI before requesting review.');
-                return;
-              }
-              throw new Error(`Could not read CI checkout evidence (HTTP ${error.status ?? 'unknown'}).`);
-            }
-            const checkedPR = /\[command\]\/usr\/bin\/git checkout --progress --force refs\/remotes\/pull\/([1-9][0-9]*)\/merge\r?$/m.exec(checkoutLog);
-            const checkedSHA = /\[command\]\/usr\/bin\/git log -1 --format=%H\r?\n[0-9T:.Z-]+ ([0-9a-f]{40})\r?$/m.exec(checkoutLog);
-            if (Number(checkedPR?.[1]) !== pr.number || checkedSHA?.[1] !== pr.merge_commit_sha) {
-              core.info('CI did not check out the current PR merge commit. Update the PR branch and wait for fresh CI.');
+            if (!verifiedJobs && !await checkedOutCurrentMerge(latestJobs)) {
+              core.info('CI checkout evidence for this merge commit is unavailable. Update the PR branch and wait for fresh CI.');
               return;
             }
 
@@ -369,8 +422,8 @@ jobs:
             try {
               [baseCI, mergeCI, testedMerge] = await Promise.all([
                 github.rest.repos.getContent({ ...context.repo, path: '.github/workflows/ci.yml', ref: pr.base.sha }),
-                github.rest.repos.getContent({ ...context.repo, path: '.github/workflows/ci.yml', ref: checkedSHA[1] }),
-                github.rest.git.getCommit({ ...context.repo, commit_sha: checkedSHA[1] })
+                github.rest.repos.getContent({ ...context.repo, path: '.github/workflows/ci.yml', ref: pr.merge_commit_sha }),
+                github.rest.git.getCommit({ ...context.repo, commit_sha: pr.merge_commit_sha })
               ]);
             } catch (error) {
               if (error.status !== 404) throw error;
@@ -401,12 +454,13 @@ jobs:
             core.setOutput('ci_run_number', latest.run_number);
             core.setOutput('snapshot_id', require('node:crypto').createHash('sha256')
               .update(JSON.stringify([pr.number, pr.base.ref, pr.base.sha, pr.head.ref, pr.head.sha,
-                pr.head.repo.id, pr.merge_commit_sha])).digest('hex'));
+                pr.head.repo.id])).digest('hex'));
 
   code-review:
     name: >-
       OCR PR #${{ needs.resolve-review.outputs.pr_number }}
       snapshot=${{ needs.resolve-review.outputs.snapshot_id }}
+      merge=${{ needs.resolve-review.outputs.merge_sha }}
       ci=${{ needs.resolve-review.outputs.ci_run_number }}.${{ needs.resolve-review.outputs.ci_run_attempt }}
     needs: resolve-review
     # A rerun of just this job can reuse resolver outputs. Check who requested
@@ -416,18 +470,15 @@ jobs:
       && (github.triggering_actor == github.repository_owner
           || (github.event_name == 'workflow_run' && github.run_attempt == '1'))
     concurrency:
-      # Reruns can reuse resolver outputs, so keep them outside the group
-      # that can replace an active review for this CI attempt.
+      # Serialize reviews of one CI attempt. Reruns wait for active work.
       group: >-
-        ${{ github.run_attempt == '1'
-            && format('ocr-{0}-{1}-{2}', needs.resolve-review.outputs.pr_number,
-                needs.resolve-review.outputs.ci_run_id, needs.resolve-review.outputs.ci_run_attempt)
-            || format('ocr-rerun-{0}', github.run_id) }}
+        ${{ format('ocr-{0}-{1}-{2}', needs.resolve-review.outputs.pr_number,
+            needs.resolve-review.outputs.ci_run_id, needs.resolve-review.outputs.ci_run_attempt) }}
       cancel-in-progress: ${{ github.run_attempt == '1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      actions: write
+      actions: read
       contents: read
       pull-requests: read
     steps:
@@ -447,64 +498,68 @@ jobs:
         with:
           script: *check_ci
 
-      - name: Cancel reviews superseded by this CI attempt
-        if: steps.current.outputs.matches == 'true'
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
-        env:
-          OCR_PR_NUMBER: ${{ needs.resolve-review.outputs.pr_number }}
-          OCR_SNAPSHOT_ID: ${{ needs.resolve-review.outputs.snapshot_id }}
-          OCR_CI_RUN_NUMBER: ${{ needs.resolve-review.outputs.ci_run_number }}
-          OCR_CI_RUN_ATTEMPT: ${{ needs.resolve-review.outputs.ci_run_attempt }}
-        with:
-          script: *cancel_reviews
-
-      - name: Check out the verified base
-        if: steps.current.outputs.matches == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.resolve-review.outputs.base_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install the OCR CLI
-        if: steps.current.outputs.matches == 'true'
-        run: npm install --global @alibaba-group/open-code-review@1.13.11
-
-      # Review Git objects while the working tree stays on the trusted base.
-      # Publishing is separate so the snapshot can be checked again.
-      - name: Review the verified commits
+      - name: Fetch the verified commits without checking them out
+        id: review-objects
         if: steps.current.outputs.matches == 'true'
         env:
           BASE_SHA: ${{ needs.resolve-review.outputs.base_sha }}
           HEAD_SHA: ${{ needs.resolve-review.outputs.head_sha }}
+          GIT_TERMINAL_PROMPT: '0'
+        shell: bash
+        run: |
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          repo="$RUNNER_TEMP/ocr-repo"
+          git init --quiet --template= "$repo"
+          git -C "$repo" fetch --no-tags --no-recurse-submodules --no-write-fetch-head \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$BASE_SHA" "$HEAD_SHA"
+          merge_base=$(git -C "$repo" merge-base "$BASE_SHA" "$HEAD_SHA")
+          printf 'merge_base=%s\n' "$merge_base" >> "$GITHUB_OUTPUT"
+
+      - name: Install and configure the OCR CLI
+        if: steps.current.outputs.matches == 'true'
+        env:
           OCR_NO_UPDATE: '1'
           OCR_LLM_URL: ${{ vars.OCR_LLM_URL || 'https://api.openai.com/v1/responses' }}
           OCR_LLM_MODEL: ${{ vars.OCR_LLM_MODEL || 'gpt-6.1-sol' }}
-          OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
         shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = "$BASE_SHA"
-          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-            git fetch --no-tags origin "$HEAD_SHA"
-          fi
-          merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
-
+          npm install --global @alibaba-group/open-code-review@1.13.11
           ocr config set llm.url "$OCR_LLM_URL"
           ocr config set llm.model "$OCR_LLM_MODEL"
           ocr config set llm.protocol openai-responses
           ocr config set llm.auth_token_cmd 'printf "%s" "$OCR_LLM_TOKEN"'
           ocr config set llm.extra_body '{"reasoning":{"effort":"high"}}'
           ocr config set language English
-          ocr review --from "$merge_base" --to "$HEAD_SHA" \
+
+      - name: Recheck the pull request and CI attempt before generating findings
+        id: review-current
+        if: steps.current.outputs.matches == 'true'
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
+        env: *ocr_review_snapshot
+        with:
+          script: *check_ci
+
+      # Range review reads Git objects. The scratch worktree stays empty.
+      - name: Review the verified commits
+        id: review
+        if: steps.review-current.outputs.matches == 'true'
+        env:
+          MERGE_BASE: ${{ steps.review-objects.outputs.merge_base }}
+          HEAD_SHA: ${{ needs.resolve-review.outputs.head_sha }}
+          OCR_NO_UPDATE: '1'
+          OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
+        shell: bash
+        run: |
+          ocr review --repo "$RUNNER_TEMP/ocr-repo" --from "$MERGE_BASE" --to "$HEAD_SHA" \
             --format json --audience agent --timeout 15 --effort high \
             > "$RUNNER_TEMP/ocr-result.json" 2> "$RUNNER_TEMP/ocr-stderr.log"
 
-          jq -e --arg base "$merge_base" --arg head "$HEAD_SHA" \
+          jq -e --arg base "$MERGE_BASE" --arg head "$HEAD_SHA" \
             '.manifest.input | .resolved_base == $base and .resolved_head == $head' \
             "$RUNNER_TEMP/ocr-result.json" > /dev/null
 
       - name: Upload review artifacts
-        if: ${{ !cancelled() && steps.current.outputs.matches == 'true' }}
+        if: ${{ !cancelled() && (steps.review.outcome == 'success' || steps.review.outcome == 'failure') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ocr-review-result-${{ github.run_id }}-${{ github.run_attempt }}
@@ -513,7 +568,7 @@ jobs:
             ${{ runner.temp }}/ocr-stderr.log
 
       - name: Check out the pinned OCR comment publisher
-        if: steps.current.outputs.matches == 'true'
+        if: steps.review.outcome == 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: alibaba/open-code-review
@@ -525,7 +580,7 @@ jobs:
 
       - name: Create GitHub App token
         id: app-token
-        if: steps.current.outputs.matches == 'true'
+        if: steps.review.outcome == 'success'
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ vars.OCR_APP_CLIENT_ID }}
@@ -537,7 +592,7 @@ jobs:
 
       - name: Recheck the pull request and CI attempt before publishing
         id: publish-current
-        if: steps.current.outputs.matches == 'true'
+        if: steps.review.outcome == 'success'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
         env: *ocr_review_snapshot
         with:

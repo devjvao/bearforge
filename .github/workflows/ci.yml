@@ -3,6 +3,10 @@ name: CI
 # cross-checks these values with the PR API and workflow-run association.
 run-name: >-
   ${{ github.event_name == 'pull_request'
+      && github.event.action == 'edited'
+      && github.event.changes.base == null
+      && format('CI skipped metadata edit for PR #{0}', github.event.pull_request.number)
+      || github.event_name == 'pull_request'
       && format('CI PR #{0} base-ref={1} base-sha={2} head-ref={3} head-sha={4} head-repo={5} merge-sha={6}',
           github.event.pull_request.number,
           github.event.pull_request.base.ref,
@@ -21,16 +25,30 @@ on:
 permissions:
   contents: read
 concurrency:
-  # Only first attempts for the same PR merge commit replace each other.
-  # Reruns, pushes, and releases use their own run IDs.
+  # First attempts for the same PR merge commit share a group when they
+  # run checks. Metadata edits, reruns, pushes, and releases use run IDs.
   group: >-
     ${{ github.event_name == 'pull_request'
         && github.run_attempt == '1'
+        && (github.event.action != 'edited' || github.event.changes.base != null)
         && format('ci-pr-{0}-{1}', github.event.pull_request.number, github.sha)
         || format('ci-run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request'
+        && github.run_attempt == '1'
+        && (github.event.action != 'edited' || github.event.changes.base != null) }}
 jobs:
+  # Give metadata-only skips separate check names so they cannot satisfy
+  # branch protection rules for the real test jobs.
   test:
+    name: >-
+      ${{ github.event_name == 'pull_request' && github.event.action == 'edited'
+          && github.event.changes.base == null && 'Metadata edit (Go checks)'
+          || format('test ({0})', matrix.os) }}
+    if: &run-checks >-
+      github.event_name != 'pull_request'
+      || github.event.action != 'edited'
+      || github.event.changes.base != null
     strategy:
       fail-fast: false
       matrix:
@@ -55,6 +73,10 @@ jobs:
         run: go test -race ./...
       - run: go build ./cmd/bearforge
   scale:
+    name: >-
+      ${{ github.event_name == 'pull_request' && github.event.action == 'edited'
+          && github.event.changes.base == null && 'Metadata edit (scale checks)' || 'scale' }}
+    if: *run-checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -71,7 +93,11 @@ jobs:
         run: go test ./internal/app -run TestPhase2Scale60 -count=1 -timeout=12m
 
   desktop-native:
-    name: Desktop native (${{ matrix.os }})
+    name: >-
+      ${{ github.event_name == 'pull_request' && github.event.action == 'edited'
+          && github.event.changes.base == null && 'Metadata edit (native checks)'
+          || format('Desktop native ({0})', matrix.os) }}
+    if: *run-checks
     strategy:
       fail-fast: false
       matrix:
@@ -113,7 +139,10 @@ jobs:
         run: cargo build --locked --bin bearforge-tauri
 
   desktop-frontend:
-    name: Desktop frontend
+    name: >-
+      ${{ github.event_name == 'pull_request' && github.event.action == 'edited'
+          && github.event.changes.base == null && 'Metadata edit (frontend checks)' || 'Desktop frontend' }}
+    if: *run-checks
     runs-on: windows-latest
     timeout-minutes: 10
     defaults:

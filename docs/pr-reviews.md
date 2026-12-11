@@ -18,9 +18,9 @@ In the repository's **Settings > Secrets and variables > Actions**, configure:
 | Variable | `OCR_LLM_URL` | `https://api.openai.com/v1/responses` | No; this is the workflow default |
 
 The OpenAI model and endpoint have defaults. Set the OpenAI API key and GitHub
-App credentials before running reviews. The workflow uses `GITHUB_TOKEN` to
-verify CI, read Git content, and cancel stale Actions runs. A separate App
-installation token posts review comments.
+App credentials before running reviews. The review jobs use a read-only
+`GITHUB_TOKEN` to verify CI and read Git content. Only the cancellation job can
+stop Actions runs. A separate App installation token posts review comments.
 
 The workflow selects `openai-responses` and sends
 `{"reasoning":{"effort":"high"}}`. Keep the Responses endpoint for GPT-6.1 Sol,
@@ -68,8 +68,8 @@ again can repeat earlier findings.
 OCR reviews PRs that the repository owner (`devjvao`) opens from branches in
 this repository. After the workflow is merged into the default branch, OCR
 reviews non-draft PRs automatically when CI succeeds for their current base,
-head, and test merge commit. CI also runs when a PR is edited, including when
-its target branch changes.
+head, and test merge commit. Changing a PR's target branch starts fresh CI.
+Editing its title or description skips CI and OCR.
 
 After CI succeeds, the owner can request a review, including for a draft, by
 posting a PR conversation comment beginning with:
@@ -86,11 +86,12 @@ an old CI run tests its original merge commit.
 Each review records the PR snapshot and the successful CI attempt. Head
 updates, target changes, and PR closures stop stale reviews. After a newer CI
 attempt passes verification, it can stop an active review of an older attempt.
-OCR generates findings from the verified base and head commits, then rechecks
-the current PR and CI before posting.
+OCR fetches the verified base and head as Git objects. It rechecks the PR and
+CI just before generating findings and again before posting them.
 
 OCR requires GitHub to associate the CI run with the PR. It checks the required
-jobs and reads the recorded checkout to verify which merge commit was tested.
+jobs and reads the checkout section of the CI job log to verify which merge
+commit was tested.
 The merge parents must match the current base and head, and
 `.github/workflows/ci.yml` must match the base version. Older CI runs can qualify
 when GitHub still has the checkout log and can verify the exact revision.
