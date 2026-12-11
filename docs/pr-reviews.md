@@ -79,14 +79,17 @@ posting a PR conversation comment beginning with:
 ```
 
 If you post the command while CI is running, post it again after CI passes.
-To repeat a review, wait for its Actions run to finish and post a new command.
-Overlapping requests for the same CI attempt share one review.
+To repeat a review, wait for its Actions review job to finish and post a new
+command. Reviews on the same PR run one at a time. Overlapping requests for a
+CI attempt share one review.
 If the target branch advances, update your PR branch from the target and push
 it to start fresh CI. Use **Update branch** on the PR when available. Rerunning
 an old CI run tests its original merge commit.
 
 Each review records the PR snapshot and the successful CI attempt. Head
 updates, target changes, base pushes, and PR closures stop stale reviews.
+Base-push cancellation requires this workflow on the target branch. A review
+on a branch with an older workflow still checks freshness before posting.
 Converting a PR to draft stops its automatic review. After a newer CI attempt
 passes verification, it can stop an active review of an older attempt.
 OCR fetches the verified base and head as Git objects. It rechecks the PR and
@@ -126,8 +129,9 @@ Once the credentials are configured and the workflow is merged, open a small
 owner PR and check **Actions > OpenCodeReview PR Review**. Confirm that its
 review appears and its summary and inline comments show the App's identity.
 Then post `/open-code-review` after CI succeeds and confirm the run targets the
-same base, head, and merge SHAs. Review output is available in workflow
-artifacts. Reviews consume OpenAI API tokens, including manual requests.
+same base, head, and merge SHAs. The sanitized review report is available in
+workflow artifacts. Reviews consume OpenAI API tokens, including manual
+requests.
 
 The workflow verifies the SHA-256 of the OCR CLI `1.13.11` release binary
 and pins its GitHub comment publisher to an immutable commit. Check the CLI's
