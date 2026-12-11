@@ -79,19 +79,22 @@ posting a PR conversation comment beginning with:
 ```
 
 If you post the command while CI is running, post it again after CI passes.
+To repeat a review, wait for its Actions run to finish and post a new command.
+Overlapping requests for the same CI attempt share one review.
 If the target branch advances, update your PR branch from the target and push
 it to start fresh CI. Use **Update branch** on the PR when available. Rerunning
 an old CI run tests its original merge commit.
 
 Each review records the PR snapshot and the successful CI attempt. Head
-updates, target changes, and PR closures stop stale reviews. After a newer CI
-attempt passes verification, it can stop an active review of an older attempt.
+updates, target changes, base pushes, and PR closures stop stale reviews.
+Converting a PR to draft stops its automatic review. After a newer CI attempt
+passes verification, it can stop an active review of an older attempt.
 OCR fetches the verified base and head as Git objects. It rechecks the PR and
 CI just before generating findings and again before posting them.
 
 OCR requires GitHub to associate the CI run with the PR. It checks the required
-jobs and reads the checkout section of the CI job log to verify which merge
-commit was tested.
+jobs and reads the checkout verification step to identify the merge commit
+that was tested. For older runs it uses the checkout section of the CI job log.
 The merge parents must match the current base and head, and
 `.github/workflows/ci.yml` must match the base version. Older CI runs can qualify
 when GitHub still has the checkout log and can verify the exact revision.
@@ -126,10 +129,10 @@ Then post `/open-code-review` after CI succeeds and confirm the run targets the
 same base, head, and merge SHAs. Review output is available in workflow
 artifacts. Reviews consume OpenAI API tokens, including manual requests.
 
-The workflow pins the OCR CLI to `1.13.11` and its GitHub comment publisher
-to an immutable commit. Check the CLI's JSON output and Responses support when
-updating either pin.
+The workflow verifies the SHA-256 of the OCR CLI `1.13.11` release binary
+and pins its GitHub comment publisher to an immutable commit. Check the CLI's
+JSON output and Responses support when updating either pin.
 The review uses `workflow_run` after CI and `issue_comment` for owner requests.
-The cancellation-only `pull_request_target` job uses read-only PR metadata and
-the Actions cancellation API. OCR reviews the Git diff from the pinned commits.
-CI builds and executes the PR code in its own workflow.
+The cancellation job uses read-only PR metadata and the Actions cancellation
+API. OCR reviews the Git diff from the pinned commits. CI builds and executes
+the PR code in its own workflow.

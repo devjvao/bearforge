@@ -26,12 +26,14 @@ permissions:
   contents: read
 concurrency:
   # First attempts for the same PR merge commit share a group when they
-  # run checks. Metadata edits, reruns, pushes, and releases use run IDs.
+  # run checks. Owner-triggered runs use their own group for automatic OCR.
+  # Metadata edits, reruns, pushes, and releases use run IDs.
   group: >-
     ${{ github.event_name == 'pull_request'
         && github.run_attempt == '1'
         && (github.event.action != 'edited' || github.event.changes.base != null)
-        && format('ci-pr-{0}-{1}', github.event.pull_request.number, github.sha)
+        && format('ci-pr-{0}-{1}-{2}', github.event.pull_request.number, github.sha,
+            github.triggering_actor == github.repository_owner && 'owner' || 'other')
         || format('ci-run-{0}', github.run_id) }}
   cancel-in-progress: >-
     ${{ github.event_name == 'pull_request'
@@ -83,6 +85,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # OCR reads this step's name and conclusion from the CI attempt's job metadata.
+      - name: OCR CI checkout ${{ github.ref }} ${{ github.sha }}
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
