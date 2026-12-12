@@ -50,11 +50,28 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
           permission-contents: read
+          permission-issues: write
           permission-pull-requests: write
+
+      - name: Acknowledge the review request
+        id: review-ack
+        if: steps.pr-context.outputs.state == 'open'
+        continue-on-error: true
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const { data: reaction } = await github.rest.reactions.createForIssueComment({
+              ...context.repo,
+              comment_id: context.payload.comment.id,
+              content: 'eyes'
+            });
+            core.setOutput('reaction_id', reaction.id);
 
       # The action checks out the trusted base and reads PR head blobs through
       # Git. Keep builds and tests that execute PR code in the separate CI job.
       - name: Review pull request
+        id: ocr-review
         if: steps.pr-context.outputs.state == 'open'
         uses: alibaba/open-code-review@178543d92fecb7fcfe2da55ffcdc4486997fa75b # main, 2026-11-17
         with:
@@ -76,3 +93,45 @@ jobs:
           incremental: 'false'
           base_ref: ${{ steps.pr-context.outputs.base_ref }}
           head_sha: ${{ steps.pr-context.outputs.head_sha }}
+
+      - name: Update the review request reaction
+        if: >-
+          always() && (steps.review-ack.outputs.reaction_id != ''
+                       || steps.ocr-review.outcome == 'success'
+                       || steps.ocr-review.outcome == 'failure')
+        continue-on-error: true
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
+        env:
+          EYES_REACTION_ID: ${{ steps.review-ack.outputs.reaction_id }}
+          OCR_OUTCOME: ${{ steps.ocr-review.outcome }}
+          REVIEW_PUBLISHED: ${{ steps.ocr-review.outputs.summary_comment_url != '' }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const comment = { ...context.repo, comment_id: context.payload.comment.id };
+            let content;
+            if (process.env.OCR_OUTCOME === 'failure') {
+              content = 'confused';
+            } else if (process.env.OCR_OUTCOME === 'success') {
+              let state;
+              try {
+                // The pinned OCR action can publish a summary for an incomplete review.
+                const report = JSON.parse(require('node:fs').readFileSync('/tmp/ocr-result.json', 'utf8'));
+                state = report?.manifest?.terminal_state;
+              } catch {
+                core.warning('Could not verify completion from the OCR report.');
+              }
+              if (state !== 'skipped') {
+                content = state === 'complete' && process.env.REVIEW_PUBLISHED === 'true'
+                  ? 'hooray' : 'confused';
+              }
+            }
+            if (content) {
+              await github.rest.reactions.createForIssueComment({ ...comment, content });
+            }
+            if (process.env.EYES_REACTION_ID) {
+              await github.rest.reactions.deleteForIssueComment({
+                ...comment,
+                reaction_id: Number(process.env.EYES_REACTION_ID)
+              });
+            }

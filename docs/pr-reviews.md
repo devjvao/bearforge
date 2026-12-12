@@ -20,7 +20,8 @@ In the repository's **Settings > Secrets and variables > Actions**, configure:
 The OpenAI model and endpoint have defaults; the OpenAI API key and GitHub App
 credentials must be configured before reviews can run. GitHub supplies a
 read-only `GITHUB_TOKEN` for resolving PR context and checking out trusted base
-content. A separate App installation token posts the review comments.
+content. A separate App installation token posts reviews and reacts to review
+requests.
 
 The workflow explicitly selects `openai-responses` and sends
 `{"reasoning":{"effort":"high"}}`. GPT-6.1 Sol requires the Responses API for
@@ -38,8 +39,8 @@ and [OCR action inputs](https://github.com/alibaba/open-code-review/blob/178543d
    name, for example `Devjvao Code Review`, and use `https://github.com/devjvao`
    as its homepage. Disable **Active** under **Webhook**; this workflow does not
    need a webhook endpoint or event subscriptions.
-2. Grant these **Repository permissions**: **Contents: Read-only**, **Pull
-   requests: Read and write**, and the automatically included **Metadata:
+2. Grant these **Repository permissions**: **Contents: Read-only**, **Issues:
+   Read and write**, **Pull requests: Read and write**, and the automatically included **Metadata:
    Read-only**. Select **Only on this account** under where the App can be
    installed to keep it available for repositories in your account.
 3. Create the App, then copy its **Client ID** from General settings into the
@@ -55,7 +56,7 @@ and [OCR action inputs](https://github.com/alibaba/open-code-review/blob/178543d
    requests a token scoped only to Bearforge.
 
 The pinned `actions/create-github-app-token` action creates a token scoped to
-this repository with only Contents read and Pull requests write permissions.
+this repository with Contents read, Issues write, and Pull requests write.
 It revokes the token at job completion. Installation tokens last up to one hour,
 so the workflow's 30-minute limit stays within their lifetime. No installation
 ID or personal access token is needed. See
@@ -85,6 +86,10 @@ Each request resolves the PR's current base branch and head commit. Post a new
 command to review updated commits or retry a review. Each PR has one active
 review at a time. The configured App publishes a summary and inline findings
 for the full PR diff.
+
+The App adds 👀 to the command before OCR runs. It replaces 👀 with 🎉 after
+publishing a completed review, including when OCR finds no issues. A failed or
+incomplete review gets 😕.
 
 ## Approving contributor test CI
 
