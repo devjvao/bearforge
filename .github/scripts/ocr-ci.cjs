@@ -1,3 +1,19 @@
+const requiredJobs = [
+  "scale",
+  "Desktop frontend",
+  "test (ubuntu-latest)",
+  "test (macos-latest)",
+  "test (windows-latest)",
+  "Desktop native (ubuntu-24.04)",
+  "Desktop native (macos-latest)",
+  "Desktop native (windows-latest)"
+];
+// Each github-script step has its own process. Cache only completed jobs,
+// proven checkouts and verified commits; CI runs and PRs remain live.
+const completedJobs = new Map();
+const provenCheckouts = new Map();
+const verifiedMerges = new Set();
+
 module.exports = async function checkCI({ github, context, core }) {
   const upstream = context.payload.workflow_run;
   const titlePattern = /^CI PR #([1-9][0-9]*) base-ref=([^ ]+) base-sha=([0-9a-f]{40}) head-ref=([^ ]+) head-sha=([0-9a-f]{40}) head-repo=([1-9][0-9]*) merge-sha=([0-9a-f]{40})$/;
@@ -16,16 +32,6 @@ module.exports = async function checkCI({ github, context, core }) {
       headRepoId: Number(match[6]),
       mergeSha: match[7]
     };
-  }
-
-  function associatedPRNumber(run) {
-    const associated = (run.pull_requests || []).map(pr => Number(pr.number));
-    if (associated.length === 1) return associated[0];
-    // Legacy CI titles can come from the pull request itself.
-    const title = run.display_title || '';
-    const number = parseSnapshot(title)?.prNumber
-      || Number(/^CI for PR #([1-9][0-9]*) targeting /.exec(title)?.[1]);
-    return associated.includes(number) ? number : 0;
   }
 
   function snapshotMatches(snapshot, pr) {
@@ -61,7 +67,15 @@ module.exports = async function checkCI({ github, context, core }) {
       && Number(association.base?.repo?.id) === pr.base.repo?.id;
   }
 
-  const pullNumber = upstream ? associatedPRNumber(upstream) : context.issue.number;
+  async function associatedPRNumber(run) {
+    const associated = (run.pull_requests || []).map(pr => Number(pr.number));
+    if (associated.length === 1) return associated[0];
+    if (!associated.length || cancelledFirstAttempt(run)) return 0;
+    const checkout = await checkedOutMerge(await effectiveJobs(run));
+    return associated.includes(checkout?.prNumber) ? checkout.prNumber : 0;
+  }
+
+  const pullNumber = upstream ? await associatedPRNumber(upstream) : context.issue.number;
   if (!Number.isSafeInteger(pullNumber) || pullNumber < 1) {
     core.info('The CI run did not identify one pull request.');
     return;
@@ -92,18 +106,6 @@ module.exports = async function checkCI({ github, context, core }) {
     return;
   }
 
-  const pullRequestRuns = await github.paginate(
-    github.rest.actions.listWorkflowRuns,
-    {
-      ...context.repo,
-      workflow_id: 'ci.yml',
-      event: 'pull_request',
-      branch: pr.head.ref,
-      head_sha: pr.head.sha,
-      per_page: 100
-    }
-  );
-
   function matchesPullRequestRun(run) {
     // listWorkflowRuns is already scoped to ci.yml. GitHub can
     // append a ref to the path returned in the run object.
@@ -112,33 +114,56 @@ module.exports = async function checkCI({ github, context, core }) {
         || run.head_sha !== pr.head.sha
         || run.head_repository?.id !== repositoryID
         || (upstream && (run.actor?.login?.toLowerCase() !== owner
-            || run.triggering_actor?.login?.toLowerCase() !== owner))
-        || /^CI skipped metadata edit for PR #[1-9][0-9]*$/.test(run.display_title || '')) {
+            || run.triggering_actor?.login?.toLowerCase() !== owner))) {
       return false;
     }
 
-    const snapshot = parseSnapshot(run.display_title);
     const associations = Array.isArray(run.pull_requests) ? run.pull_requests : [];
-    // A title comes from the workflow itself. Require GitHub to
-    // identify the PR, then corroborate the checkout below.
-    return associations.some(association => associationMatches(association, pr))
-      && (!snapshot || snapshotMatches(snapshot, pr));
+    return associations.some(association => associationMatches(association, pr));
+  }
+
+  async function listCandidates() {
+    const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+      ...context.repo,
+      workflow_id: 'ci.yml',
+      event: 'pull_request',
+      branch: pr.head.ref,
+      head_sha: pr.head.sha,
+      per_page: 100
+    });
+    return runs.filter(matchesPullRequestRun)
+      .sort((a, b) => b.run_number - a.run_number || b.run_attempt - a.run_attempt);
   }
 
   async function effectiveJobs(run) {
+    const cacheKey = `${repositoryID}:${run.id}:${run.run_attempt}`;
+    if (run.status === 'completed' && completedJobs.has(cacheKey)) {
+      return completedJobs.get(cacheKey);
+    }
+    const params = { ...context.repo, run_id: run.id, per_page: 100 };
     const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-      ...context.repo,
-      run_id: run.id,
-      filter: 'all',
-      per_page: 100
+      ...params, filter: 'all'
     });
     const latestJobs = new Map();
-    for (const job of jobs) {
-      const previous = latestJobs.get(job.name);
-      // A partial rerun can reuse successful jobs from earlier attempts.
-      if (job.run_attempt <= run.run_attempt && (!previous || job.run_attempt > previous.run_attempt)) {
-        latestJobs.set(job.name, job);
+    // A partial rerun can reuse successful jobs from earlier attempts.
+    if (jobs.some(job => !Number.isSafeInteger(job.run_attempt))) {
+      for (let attempt = 1; attempt <= run.run_attempt; attempt++) {
+        const attemptJobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+          ...params, attempt_number: attempt
+        });
+        for (const job of attemptJobs) latestJobs.set(job.name, job);
       }
+    } else {
+      for (const job of jobs) {
+        const previous = latestJobs.get(job.name);
+        if (job.run_attempt <= run.run_attempt && (!previous || job.run_attempt > previous.run_attempt)) {
+          latestJobs.set(job.name, job);
+        }
+      }
+    }
+    if (run.status === 'completed' && latestJobs.size
+        && [...latestJobs.values()].every(job => job.status === 'completed')) {
+      completedJobs.set(cacheKey, latestJobs);
     }
     return latestJobs;
   }
@@ -147,11 +172,17 @@ module.exports = async function checkCI({ github, context, core }) {
     // The run head SHA is the branch tip, and GitHub's PR
     // association tracks the live PR. Verify the actual checkout.
     const scale = jobs.get('scale');
+    const cacheKey = `${repositoryID}:${scale?.id}`;
+    if (scale?.status === 'completed' && provenCheckouts.has(cacheKey)) {
+      return provenCheckouts.get(cacheKey);
+    }
     const recorded = scale?.steps?.find(step => step.name.startsWith('OCR CI checkout '));
     if (recorded) {
       const match = /^OCR CI checkout refs\/pull\/([1-9][0-9]*)\/merge ([0-9a-f]{40})$/.exec(recorded.name);
-      return recorded.conclusion === 'success' && Number(match?.[1]) === pr.number
-        ? match[2] : null;
+      if (recorded.conclusion !== 'success' || !match) return null;
+      const result = { prNumber: Number(match[1]), mergeSha: match[2], modern: true };
+      if (scale.status === 'completed') provenCheckouts.set(cacheKey, result);
+      return result;
     }
 
     // Legacy CI did not record checkout evidence in the step metadata.
@@ -182,11 +213,35 @@ module.exports = async function checkCI({ github, context, core }) {
     const checkoutLog = lines.slice(start + 1, end).join('\n');
     const checkedPR = /\[command\]\/usr\/bin\/git checkout --progress --force refs\/remotes\/pull\/([1-9][0-9]*)\/merge$/m.exec(checkoutLog);
     const checkedSHA = /\[command\]\/usr\/bin\/git log -1 --format=%H\n[0-9T:.Z-]+ ([0-9a-f]{40})$/m.exec(checkoutLog);
-    return Number(checkedPR?.[1]) === pr.number ? checkedSHA?.[1] ?? null : null;
+    if (!checkedPR || !checkedSHA) return null;
+    const result = { prNumber: Number(checkedPR[1]), mergeSha: checkedSHA[1], modern: false };
+    if (scale.status === 'completed') provenCheckouts.set(cacheKey, result);
+    return result;
   }
 
-  const candidates = pullRequestRuns.filter(matchesPullRequestRun)
-    .sort((a, b) => b.run_number - a.run_number || b.run_attempt - a.run_attempt);
+  function skippedMetadataEdit(jobs) {
+    return !jobs.has('scale') && jobs.get('Metadata edit (scale checks)')?.conclusion === 'skipped';
+  }
+
+  async function selectCandidate(candidates) {
+    for (const run of candidates) {
+      // A cancelled first attempt may have stopped before checkout.
+      if (cancelledFirstAttempt(run)) continue;
+      const jobs = await effectiveJobs(run);
+      if (skippedMetadataEdit(jobs)) continue;
+      const checkout = await checkedOutMerge(jobs);
+      if (checkout) {
+        if (checkout.prNumber !== pr.number || checkout.mergeSha !== pr.merge_commit_sha) continue;
+        // Only the modern checkout marker ties the title to our CI definition.
+        const snapshot = checkout.modern && parseSnapshot(run.display_title);
+        if (snapshot && !snapshotMatches(snapshot, pr)) continue;
+      }
+      return { run, jobs, checkout };
+    }
+    return null;
+  }
+
+  const candidates = await listCandidates();
   const cancellationWakeUp = upstream && cancelledFirstAttempt(upstream);
   const cancelledRun = cancellationWakeUp
     ? candidates.find(candidate => candidate.id === upstream.id && cancelledFirstAttempt(candidate))
@@ -196,26 +251,8 @@ module.exports = async function checkCI({ github, context, core }) {
     return;
   }
 
-  let latest;
-  let verifiedJobs;
-  for (const candidate of candidates) {
-    // A cancelled first attempt may have stopped before checkout.
-    if (cancelledFirstAttempt(candidate)) continue;
-    let jobs;
-    if (!parseSnapshot(candidate.display_title)) {
-      jobs = await effectiveJobs(candidate);
-      const merge = await checkedOutMerge(jobs);
-      if (!merge) {
-        core.info('Checkout evidence for the newest possible CI run is unavailable. Wait for CI on the current merge commit.');
-        return;
-      }
-      if (merge !== pr.merge_commit_sha) continue;
-    }
-    verifiedJobs = jobs;
-    latest = candidate;
-    break;
-  }
-
+  const selected = await selectCandidate(candidates);
+  const latest = selected?.run;
   if (!latest || latest.status !== 'completed' || latest.conclusion !== 'success') {
     core.info('Wait for CI on the current PR merge commit before requesting review. If the target branch advanced, update the PR branch first.');
     return;
@@ -236,40 +273,40 @@ module.exports = async function checkCI({ github, context, core }) {
     return;
   }
 
-  const requiredJobs = ['scale', 'Desktop frontend',
-    'test (ubuntu-latest)', 'test (macos-latest)', 'test (windows-latest)',
-    'Desktop native (ubuntu-24.04)', 'Desktop native (macos-latest)', 'Desktop native (windows-latest)'];
-  const latestJobs = verifiedJobs || await effectiveJobs(latest);
-  if (!requiredJobs.every(name => latestJobs.get(name)?.conclusion === 'success')) {
+  if (!requiredJobs.every(name => selected.jobs.get(name)?.conclusion === 'success')) {
     core.info('CI did not pass every required job and matrix leg for this pull request.');
     return;
   }
 
-  if (!verifiedJobs && await checkedOutMerge(latestJobs) !== pr.merge_commit_sha) {
+  if (!selected.checkout) {
     core.info('CI checkout evidence for this merge commit is unavailable. Update the PR branch and wait for fresh CI.');
     return;
   }
 
-  let baseCI, mergeCI, testedMerge;
-  try {
-    [baseCI, mergeCI, testedMerge] = await Promise.all([
-      github.rest.repos.getContent({ ...context.repo, path: '.github/workflows/ci.yml', ref: pr.base.sha }),
-      github.rest.repos.getContent({ ...context.repo, path: '.github/workflows/ci.yml', ref: pr.merge_commit_sha }),
-      github.rest.git.getCommit({ ...context.repo, commit_sha: pr.merge_commit_sha })
-    ]);
-  } catch (error) {
-    if (error.status !== 404) throw error;
-    core.info('The tested merge commit or CI definition is no longer available.');
-    return;
-  }
-  const parents = testedMerge.data.parents;
-  if (parents.length !== 2 || parents[0].sha !== pr.base.sha || parents[1].sha !== pr.head.sha) {
-    core.info('CI must test the current base and head together.');
-    return;
-  }
-  if (baseCI.data.type !== 'file' || mergeCI.data.type !== 'file' || baseCI.data.sha !== mergeCI.data.sha) {
-    core.info('The pull request changes .github/workflows/ci.yml. Review it locally before merging.');
-    return;
+  const mergeKey = JSON.stringify([repositoryID, pr.base.sha, pr.head.sha, pr.merge_commit_sha]);
+  if (!verifiedMerges.has(mergeKey)) {
+    let baseCI, mergeCI, testedMerge;
+    try {
+      [baseCI, mergeCI, testedMerge] = await Promise.all([
+        github.rest.repos.getContent({ ...context.repo, path: '.github/workflows/ci.yml', ref: pr.base.sha }),
+        github.rest.repos.getContent({ ...context.repo, path: '.github/workflows/ci.yml', ref: pr.merge_commit_sha }),
+        github.rest.git.getCommit({ ...context.repo, commit_sha: pr.merge_commit_sha })
+      ]);
+    } catch (error) {
+      if (error.status !== 404) throw error;
+      core.info('The tested merge commit or CI definition is no longer available.');
+      return;
+    }
+    const parents = testedMerge.data.parents;
+    if (parents.length !== 2 || parents[0].sha !== pr.base.sha || parents[1].sha !== pr.head.sha) {
+      core.info('CI must test the current base and head together.');
+      return;
+    }
+    if (baseCI.data.type !== 'file' || mergeCI.data.type !== 'file' || baseCI.data.sha !== mergeCI.data.sha) {
+      core.info('The pull request changes .github/workflows/ci.yml. Review it locally before merging.');
+      return;
+    }
+    verifiedMerges.add(mergeKey);
   }
 
   let current;
@@ -284,6 +321,14 @@ module.exports = async function checkCI({ github, context, core }) {
       || current.status !== 'completed' || current.conclusion !== 'success'
       || !matchesPullRequestRun(current)) {
     core.info('The verified CI run or attempt changed before review.');
+    return;
+  }
+
+  const reselected = await selectCandidate(await listCandidates());
+  if (!reselected?.checkout || reselected.run.id !== latest.id
+      || reselected.run.run_attempt !== latest.run_attempt
+      || reselected.run.status !== 'completed' || reselected.run.conclusion !== 'success') {
+    core.info('The latest matching CI run or attempt changed during validation.');
     return;
   }
 
