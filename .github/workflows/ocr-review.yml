@@ -1,58 +1,24 @@
 name: OpenCodeReview PR Review
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
     types: [created]
 
 permissions:
   contents: read
 
-# Only owner-authorized requests share a PR's group. Outside PR events and
-# ordinary comments must not cancel an active review. Check the triggering
-# actor as well so another writer cannot rerun an owner's paid review.
-concurrency:
-  group: >-
-    ${{
-      github.triggering_actor == github.repository_owner
-      && (
-        (
-          github.event_name == 'pull_request_target'
-          && github.event.pull_request.user.login == github.repository_owner
-          && !github.event.pull_request.draft
-        )
-        || (
-          github.event_name == 'issue_comment'
-          && github.event.issue.pull_request
-          && github.event.comment.user.type != 'Bot'
-          && github.event.comment.user.login == github.repository_owner
-          && startsWith(github.event.comment.body, '/open-code-review')
-        )
-      )
-      && format('ocr-{0}', github.event.pull_request.number || github.event.issue.number)
-      || format('ocr-noop-{0}', github.run_id)
-    }}
-  cancel-in-progress: true
-
 jobs:
   code-review:
     if: >-
-      github.triggering_actor == github.repository_owner
-      && (
-        (
-          github.event_name == 'pull_request_target'
-          && github.event.pull_request.user.login == github.repository_owner
-          && !github.event.pull_request.draft
-        )
-        || (
-          github.event_name == 'issue_comment'
-          && github.event.issue.pull_request
-          && github.event.comment.user.type != 'Bot'
-          && github.event.comment.user.login == github.repository_owner
-          && startsWith(github.event.comment.body, '/open-code-review')
-        )
-      )
+      github.run_attempt == '1'
+      && github.triggering_actor == github.repository_owner
+      && github.event.issue.pull_request
+      && github.event.comment.user.type != 'Bot'
+      && github.event.comment.user.login == github.repository_owner
+      && github.event.comment.body == '/open-code-review'
+    concurrency:
+      group: ocr-${{ github.event.issue.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -61,10 +27,11 @@ jobs:
     steps:
       - name: Resolve pull request for manual review
         id: pr-context
-        if: github.event_name == 'issue_comment'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
         with:
           script: |
+            // Actions expression comparisons are case-insensitive.
+            if (context.payload.comment.body !== '/open-code-review') return;
             const { data: pr } = await github.rest.pulls.get({
               ...context.repo,
               pull_number: context.issue.number
@@ -75,7 +42,7 @@ jobs:
 
       - name: Create GitHub App token
         id: app-token
-        if: github.event_name == 'pull_request_target' || steps.pr-context.outputs.state == 'open'
+        if: steps.pr-context.outputs.state == 'open'
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ vars.OCR_APP_CLIENT_ID }}
@@ -83,12 +50,29 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
           permission-contents: read
+          permission-issues: write
           permission-pull-requests: write
+
+      - name: Acknowledge the review request
+        id: review-ack
+        if: steps.pr-context.outputs.state == 'open'
+        continue-on-error: true
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const { data: reaction } = await github.rest.reactions.createForIssueComment({
+              ...context.repo,
+              comment_id: context.payload.comment.id,
+              content: 'eyes'
+            });
+            core.setOutput('reaction_id', reaction.id);
 
       # The action checks out the trusted base and reads PR head blobs through
       # Git. Keep builds and tests that execute PR code in the separate CI job.
       - name: Review pull request
-        if: github.event_name == 'pull_request_target' || steps.pr-context.outputs.state == 'open'
+        id: ocr-review
+        if: steps.pr-context.outputs.state == 'open'
         uses: alibaba/open-code-review@178543d92fecb7fcfe2da55ffcdc4486997fa75b # main, 2026-11-17
         with:
           github_token: ${{ steps.app-token.outputs.token }}
@@ -109,3 +93,45 @@ jobs:
           incremental: 'false'
           base_ref: ${{ steps.pr-context.outputs.base_ref }}
           head_sha: ${{ steps.pr-context.outputs.head_sha }}
+
+      - name: Update the review request reaction
+        if: >-
+          always() && (steps.review-ack.outputs.reaction_id != ''
+                       || steps.ocr-review.outcome == 'success'
+                       || steps.ocr-review.outcome == 'failure')
+        continue-on-error: true
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
+        env:
+          EYES_REACTION_ID: ${{ steps.review-ack.outputs.reaction_id }}
+          OCR_OUTCOME: ${{ steps.ocr-review.outcome }}
+          REVIEW_PUBLISHED: ${{ steps.ocr-review.outputs.summary_comment_url != '' }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const comment = { ...context.repo, comment_id: context.payload.comment.id };
+            let content;
+            if (process.env.OCR_OUTCOME === 'failure') {
+              content = 'confused';
+            } else if (process.env.OCR_OUTCOME === 'success') {
+              let state;
+              try {
+                // The pinned OCR action can publish a summary for an incomplete review.
+                const report = JSON.parse(require('node:fs').readFileSync('/tmp/ocr-result.json', 'utf8'));
+                state = report?.manifest?.terminal_state;
+              } catch {
+                core.warning('Could not verify completion from the OCR report.');
+              }
+              if (state !== 'skipped') {
+                content = state === 'complete' && process.env.REVIEW_PUBLISHED === 'true'
+                  ? 'hooray' : 'confused';
+              }
+            }
+            if (content) {
+              await github.rest.reactions.createForIssueComment({ ...comment, content });
+            }
+            if (process.env.EYES_REACTION_ID) {
+              await github.rest.reactions.deleteForIssueComment({
+                ...comment,
+                reaction_id: Number(process.env.EYES_REACTION_ID)
+              });
+            }

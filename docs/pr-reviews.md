@@ -1,4 +1,4 @@
-# Automated pull request reviews
+# On-demand pull request reviews
 
 Bearforge uses [OpenCodeReview](https://github.com/alibaba/open-code-review) to
 review GitHub pull requests with GPT-6.1 Sol (`gpt-6.1-sol`). Both OCR's review
@@ -20,7 +20,8 @@ In the repository's **Settings > Secrets and variables > Actions**, configure:
 The OpenAI model and endpoint have defaults; the OpenAI API key and GitHub App
 credentials must be configured before reviews can run. GitHub supplies a
 read-only `GITHUB_TOKEN` for resolving PR context and checking out trusted base
-content. A separate App installation token posts the review comments.
+content. A separate App installation token posts reviews and reacts to review
+requests.
 
 The workflow explicitly selects `openai-responses` and sends
 `{"reasoning":{"effort":"high"}}`. GPT-6.1 Sol requires the Responses API for
@@ -38,8 +39,8 @@ and [OCR action inputs](https://github.com/alibaba/open-code-review/blob/178543d
    name, for example `Devjvao Code Review`, and use `https://github.com/devjvao`
    as its homepage. Disable **Active** under **Webhook**; this workflow does not
    need a webhook endpoint or event subscriptions.
-2. Grant these **Repository permissions**: **Contents: Read-only**, **Pull
-   requests: Read and write**, and the automatically included **Metadata:
+2. Grant these **Repository permissions**: **Contents: Read-only**, **Issues:
+   Read and write**, **Pull requests: Read and write**, and the automatically included **Metadata:
    Read-only**. Select **Only on this account** under where the App can be
    installed to keep it available for repositories in your account.
 3. Create the App, then copy its **Client ID** from General settings into the
@@ -55,7 +56,7 @@ and [OCR action inputs](https://github.com/alibaba/open-code-review/blob/178543d
    requests a token scoped only to Bearforge.
 
 The pinned `actions/create-github-app-token` action creates a token scoped to
-this repository with only Contents read and Pull requests write permissions.
+this repository with Contents read, Issues write, and Pull requests write.
 It revokes the token at job completion. Installation tokens last up to one hour,
 so the workflow's 30-minute limit stays within their lifetime. No installation
 ID or personal access token is needed. See
@@ -71,32 +72,24 @@ summary and its inline findings; a re-review can repeat findings from an earlier
 run. This keeps all existing comments and ensures each new summary is authored
 by the configured App.
 
-## Automatic and manual reviews
+## Requesting a review
 
-After this workflow is merged into the default branch, automatic reviews run
-only for PRs authored by the repository owner (`devjvao`), when the owner opens
-them, pushes new commits, reopens them, or marks them ready for review. Draft PRs
-are skipped automatically. Outside contributors' PRs do not start paid reviews.
-
-To approve a review of a contributor's PR, or request a review again, the owner
-posts a new PR conversation comment beginning with:
+Once the workflow is on the default branch, the repository owner (`devjvao`)
+can review an open PR, including a draft, by posting this exact text as a new
+comment in the PR's Conversation tab:
 
 ```text
 /open-code-review
 ```
 
-Only the repository owner can request or rerun OCR reviews. Other commenters,
-including collaborators, cannot trigger them. Bot comments, regular issues, and
-unrelated comments are ignored. Manual requests can review draft PRs, but closed
-PRs are skipped. The workflow resolves the PR's current base branch and head
-commit for each manual request. Further commits by an outside contributor do not
-start another review; the owner must post a new command to approve another run.
+Each request resolves the PR's current base branch and head commit. Post a new
+command to review updated commits or retry a review. Each PR has one active
+review at a time. The configured App publishes a summary and inline findings
+for the full PR diff.
 
-Each PR has one active review; a new review request cancels its previous run.
-Ordinary comments and outside PR events do not cancel a running review. Findings
-appear as inline comments from the configured App, with a fresh summary for
-each run. Existing inline comments are preserved. Each run reviews the full PR
-diff.
+The App adds 👀 to the command before OCR runs. It replaces 👀 with 🎉 after
+publishing a completed review, including when OCR finds no issues. A failed or
+incomplete review gets 😕.
 
 ## Approving contributor test CI
 
@@ -113,26 +106,20 @@ allows users with repository write access to approve these runs; if more writers
 are added, they can approve test CI too. Owner pushes to `main` and the release
 workflow's CI checks continue to run automatically.
 
-GitHub's fork approval setting does not gate `pull_request_target`, which OCR
-uses. That is why OCR separately requires an owner command for contributor PRs.
-Approving test workflows does not start an OCR review, and `/open-code-review`
-does not approve test CI. See
+Test workflow approval and `/open-code-review` are independent. See
 [GitHub's approval policy documentation](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#controlling-changes-from-forks-to-workflows-in-public-repositories)
 and [how to approve a workflow run](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/approve-runs-from-forks).
 
 ## Validation and maintenance
 
-Once the credentials are configured and the workflow is merged, open a small
-owner PR and check **Actions > OpenCodeReview PR Review**. Confirm that its review appears,
-that both its summary and inline comments show the App's identity, then post
-`/open-code-review` and confirm a second run targets the current PR.
-For an outside PR, confirm test CI waits for approval and OCR skips automatically;
-approve the test workflows and post the owner command to run each separately.
+Once the credentials are configured and the workflow is merged, post
+`/open-code-review` on a small open PR and check **Actions > OpenCodeReview PR Review**.
+Confirm that it reviews the current PR and publishes under the App's identity.
 Raw review output and logs are uploaded as workflow artifacts by the OCR action.
 Reviews consume OpenAI API tokens, including when manually requested again.
 
 The workflow pins the action to an immutable commit and the OCR CLI to `1.13.11`.
 Update both deliberately, checking the action inputs and Responses support.
-It uses `pull_request_target` so fork PRs can be reviewed with the configured
-credentials. The action checks out trusted base content and reads PR head blobs
+It uses `issue_comment` for new PR conversation comments. The action checks out
+trusted base content and reads PR head blobs
 through Git; keep execution of PR code in the separate CI workflow.
