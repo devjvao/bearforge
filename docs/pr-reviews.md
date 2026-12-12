@@ -66,10 +66,11 @@ again can repeat earlier findings.
 ## Automatic and manual reviews
 
 OCR reviews PRs that the repository owner (`devjvao`) opens from branches in
-this repository. After the workflow is merged into the default branch, OCR
-reviews non-draft PRs automatically when CI succeeds for their current base,
-head, and test merge commit. Changing a PR's target branch starts fresh CI.
-Editing its title or description skips CI and OCR.
+this repository into `main`, the trusted default branch. OCR reviews non-draft
+PRs automatically when CI succeeds for their current base, head, and test
+merge commit. Marking a draft ready can use CI that already passed for that
+snapshot. Changing a PR's target branch starts fresh CI. Editing its title or
+description skips CI and OCR.
 
 After CI succeeds, the owner can request a review, including for a draft, by
 posting a PR conversation comment beginning with:
@@ -79,17 +80,17 @@ posting a PR conversation comment beginning with:
 ```
 
 If you post the command while CI is running, post it again after CI passes.
-To repeat a review, wait for its Actions review job to finish and post a new
+To repeat a review, wait for its publication to finish and post a new
 command. Reviews on the same PR run one at a time. Overlapping requests for a
-CI attempt share one review.
+CI attempt share one review. A later request can finish an interrupted
+publication using the saved review report.
 If the target branch advances, update your PR branch from the target and push
 it to start fresh CI. Use **Update branch** on the PR when available. Rerunning
 an old CI run tests its original merge commit.
 
 Each review records the PR snapshot and the successful CI attempt. Head
 updates, target changes, base pushes, and PR closures stop stale reviews.
-Base-push cancellation requires this workflow on the target branch. A review
-on a branch with an older workflow still checks freshness before posting.
+The push event on `main` cancels reviews for an earlier base commit.
 Converting a PR to draft stops its automatic review. After a newer CI attempt
 passes verification, it can stop an active review of an older attempt.
 OCR fetches the verified base and head as Git objects. It rechecks the PR and
@@ -140,7 +141,8 @@ requests.
 The workflow verifies the SHA-256 of the OCR CLI `1.13.11` release binary
 and pins its GitHub comment publisher to an immutable commit. Check the CLI's
 JSON output and Responses support when updating either pin.
-The review uses `workflow_run` after CI and `issue_comment` for owner requests.
+The review uses `workflow_run` after CI, `pull_request_target` when a draft
+becomes ready, and `issue_comment` for owner requests.
 The cancellation job uses read-only PR metadata and the Actions cancellation
 API. OCR reviews the Git diff from the pinned commits. CI builds and executes
 the PR code in its own workflow.

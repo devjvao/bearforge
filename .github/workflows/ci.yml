@@ -1,17 +1,15 @@
 name: CI
-# The run title records the immutable PR snapshot that CI checked out. OCR
-# cross-checks these values with the PR API and workflow-run association.
+# The run title records the checked-out PR commit IDs. The checkout step
+# records full branch names separately so long refs cannot exceed the title limit.
 run-name: >-
   ${{ github.event_name == 'pull_request'
       && github.event.action == 'edited'
       && github.event.changes.base == null
       && format('CI skipped metadata edit for PR #{0}', github.event.pull_request.number)
       || github.event_name == 'pull_request'
-      && format('CI PR #{0} base-ref={1} base-sha={2} head-ref={3} head-sha={4} head-repo={5} merge-sha={6}',
+      && format('CI PR #{0} base-sha={1} head-sha={2} head-repo={3} merge-sha={4}',
           github.event.pull_request.number,
-          github.event.pull_request.base.ref,
           github.event.pull_request.base.sha,
-          github.event.pull_request.head.ref,
           github.event.pull_request.head.sha,
           github.event.pull_request.head.repo.id,
           github.sha)
@@ -20,26 +18,26 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    types: [opened, synchronize, reopened, edited]
   workflow_call:
 permissions:
   contents: read
 concurrency:
-  # First attempts for the same PR merge commit and base ref share a group when they
-  # run checks. Owner-triggered runs use their own group for automatic OCR.
-  # Metadata edits, reruns, pushes, and releases use run IDs.
+  # First attempts for the same PR merge commit share a group. Owner-triggered
+  # runs use their own group for automatic OCR. Retargets use run IDs in case
+  # two base branches share a commit. Metadata edits, reruns, pushes, and
+  # releases also use run IDs.
   group: >-
     ${{ github.event_name == 'pull_request'
         && github.run_attempt == '1'
-        && (github.event.action != 'edited' || github.event.changes.base != null)
-        && format('ci-pr-{0}-{1}-{2}-{3}', github.event.pull_request.number,
-            github.event.pull_request.base.ref, github.sha,
+        && github.event.action != 'edited'
+        && format('ci-pr-{0}-{1}-{2}', github.event.pull_request.number, github.sha,
             github.triggering_actor == github.repository_owner && 'owner' || 'other')
         || format('ci-run-{0}', github.run_id) }}
   cancel-in-progress: >-
     ${{ github.event_name == 'pull_request'
         && github.run_attempt == '1'
-        && (github.event.action != 'edited' || github.event.changes.base != null) }}
+        && github.event.action != 'edited' }}
 jobs:
   # Give metadata-only skips separate check names so they cannot satisfy
   # branch protection rules for the real test jobs.
@@ -89,8 +87,13 @@ jobs:
       # OCR reads this step's name and conclusion from the CI attempt's job metadata.
       - name: OCR CI checkout ${{ github.ref }} ${{ github.sha }}
         if: github.event_name == 'pull_request'
+        env:
+          OCR_CI_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          OCR_CI_HEAD_REF: ${{ github.event.pull_request.head.ref }}
         shell: bash
-        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'OCR CI snapshot base-ref=%s head-ref=%s\n' "$OCR_CI_BASE_REF" "$OCR_CI_HEAD_REF"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
