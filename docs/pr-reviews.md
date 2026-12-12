@@ -103,6 +103,10 @@ The merge parents must match the current base and head, and
 when GitHub still has the checkout log and can verify the exact revision.
 If the evidence has expired, run fresh CI for the current PR.
 
+For a PR that changes `.github/workflows/ci.yml`, review the changes with the
+local OCR CLI before merging. GitHub can run the PR's CI, but the hosted OCR
+gate requires the workflow definition already approved on the base branch.
+
 ## Approving contributor test CI
 
 The repository's **Settings > Actions > General > Approval for running fork pull

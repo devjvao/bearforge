@@ -25,14 +25,15 @@ on:
 permissions:
   contents: read
 concurrency:
-  # First attempts for the same PR merge commit share a group when they
+  # First attempts for the same PR merge commit and base ref share a group when they
   # run checks. Owner-triggered runs use their own group for automatic OCR.
   # Metadata edits, reruns, pushes, and releases use run IDs.
   group: >-
     ${{ github.event_name == 'pull_request'
         && github.run_attempt == '1'
         && (github.event.action != 'edited' || github.event.changes.base != null)
-        && format('ci-pr-{0}-{1}-{2}', github.event.pull_request.number, github.sha,
+        && format('ci-pr-{0}-{1}-{2}-{3}', github.event.pull_request.number,
+            github.event.pull_request.base.ref, github.sha,
             github.triggering_actor == github.repository_owner && 'owner' || 'other')
         || format('ci-run-{0}', github.run_id) }}
   cancel-in-progress: >-
