@@ -27,6 +27,44 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(40);
 const ADVISORY_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 const DETACHED_STATUS_MARKER: &str = "(detached)";
 
+#[derive(Clone, Copy)]
+pub(crate) struct GitRead<'a> {
+    cancel: &'a AtomicBool,
+    timeout: Duration,
+    deadline: Option<Instant>,
+}
+
+impl<'a> GitRead<'a> {
+    fn preflight(cancel: &'a AtomicBool) -> Self {
+        Self {
+            cancel,
+            timeout: GIT_TIMEOUT,
+            deadline: None,
+        }
+    }
+
+    pub(crate) fn advisory(cancel: &'a AtomicBool, deadline: Option<Instant>) -> Self {
+        Self {
+            cancel,
+            timeout: ADVISORY_COMMAND_TIMEOUT,
+            deadline,
+        }
+    }
+
+    fn check(self, operation: &str) -> Result<(), String> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(format!("Git {operation} was canceled."));
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(format!("Git {operation} timed out."));
+        }
+        Ok(())
+    }
+}
+
 pub struct Git(PathBuf, Option<(PathBuf, GitGrantBinding)>);
 
 #[derive(Default)]
@@ -40,6 +78,11 @@ pub struct Observation {
 }
 
 impl Git {
+    #[cfg(all(test, unix))]
+    pub(crate) fn for_test_program(program: PathBuf) -> Self {
+        Self(program, None)
+    }
+
     pub fn find() -> Option<Self> {
         let name = if cfg!(windows) { "git.exe" } else { "git" };
         let path = std::env::var_os("PATH")?;
@@ -55,15 +98,23 @@ impl Git {
     }
 
     pub(crate) fn verify_worktree_paths(&self, checkout: &Path, bare: &Path) -> Result<(), String> {
-        let data = self.inspect_clone(
-            checkout,
-            &[
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-                "--show-toplevel",
-            ],
-        )?;
+        self.verify_worktree_paths_cancellable(checkout, bare, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn verify_worktree_paths_cancellable(
+        &self,
+        checkout: &Path,
+        bare: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let mut command = self.isolated_command();
+        command.arg("-C").arg(checkout).args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--show-toplevel",
+        ]);
+        let data = Self::read_command_cancellable(command, "rev-parse", cancel)?;
         let paths = std::str::from_utf8(&data)
             .map_err(|_| "Git returned non-UTF-8 checkout paths.".to_owned())?;
         let (common, top) = strip_line_end(paths)
@@ -92,10 +143,27 @@ impl Git {
     }
 
     pub fn status(&self, checkout: &Path, cancel: &AtomicBool) -> Result<Observation, String> {
+        self.status_using_index(checkout, None, cancel)
+    }
+
+    fn status_using_index(
+        &self,
+        checkout: &Path,
+        alternate_index: Option<&Path>,
+        cancel: &AtomicBool,
+    ) -> Result<Observation, String> {
+        let command_at_checkout = || match alternate_index {
+            Some(index) => self.checkout_verification_command(checkout, index),
+            None => {
+                let mut command = self.command();
+                command.arg("-C").arg(checkout);
+                command
+            }
+        };
         // Status may call clean/process drivers to compare modified files. Keep
         // Git's attribute matching, but fail closed if conversion is needed.
-        let mut config = self.command();
-        config.arg("-C").arg(checkout).args([
+        let mut config = command_at_checkout();
+        config.args([
             "config",
             "--null",
             "--includes",
@@ -103,7 +171,7 @@ impl Git {
             r"^filter\..*\.(clean|process)$",
         ]);
         Self::check_read_cancel(cancel)?;
-        let configured = Self::read_command_output(config, "config")?;
+        let configured = Self::read_command_output_cancellable(config, "config", cancel)?;
         if !configured.status.success() && configured.status.code() != Some(1) {
             return Err("Could not verify Git filters for read-only status.".into());
         }
@@ -131,8 +199,7 @@ impl Git {
             }
         }
 
-        let mut command = self.command();
-        command.arg("-C").arg(checkout);
+        let mut command = command_at_checkout();
         for (driver, (clean, process)) in drivers {
             if !clean && !process {
                 continue;
@@ -149,12 +216,17 @@ impl Git {
                 "--branch",
                 "--no-renames",
                 "--untracked-files=normal",
-                // Report parent index changes to gitlinks without scanning nested working files.
-                "--ignore-submodules=dirty",
+                if alternate_index.is_some() {
+                    // Recovery has already compared gitlinks in the real index.
+                    "--ignore-submodules=all"
+                } else {
+                    // Report parent index changes without scanning nested files.
+                    "--ignore-submodules=dirty"
+                },
             ])
             .stderr(Stdio::piped());
         Self::check_read_cancel(cancel)?;
-        let output = Self::read_command_output(command, "status")?;
+        let output = Self::read_command_output_cancellable(command, "status", cancel)?;
         if !output.status.success() {
             if output
                 .stderr
@@ -177,7 +249,7 @@ impl Git {
                 .arg("-C")
                 .arg(checkout)
                 .args(["symbolic-ref", "--quiet", "HEAD"]);
-            let head = Self::read_command_output(symbolic_ref, "symbolic-ref")?;
+            let head = Self::read_command_output_cancellable(symbolic_ref, "symbolic-ref", cancel)?;
             match head.status.code() {
                 Some(0) if head.stdout.trim_ascii_end() == b"refs/heads/(detached)" => {
                     observation.detached = false;
@@ -193,6 +265,33 @@ impl Git {
             }
         }
         Ok(observation)
+    }
+
+    fn checkout_verification_command(&self, checkout: &Path, index: &Path) -> Command {
+        let mut command = self.isolated_command();
+        command
+            .arg("-C")
+            .arg(checkout)
+            .env("GIT_INDEX_FILE", index)
+            .args([
+                "-c",
+                "core.sparseCheckout=false",
+                "-c",
+                "index.sparse=false",
+                "-c",
+                "core.splitIndex=false",
+                "-c",
+                "core.ignoreStat=false",
+                "-c",
+                "filter.lfs.smudge=",
+                "-c",
+                "filter.lfs.clean=",
+                "-c",
+                "filter.lfs.process=",
+                "-c",
+                "filter.lfs.required=false",
+            ]);
+        command
     }
 
     fn check_read_cancel(cancel: &AtomicBool) -> Result<(), String> {
@@ -245,8 +344,28 @@ impl Git {
         Ok(output.stdout)
     }
 
+    fn read_command_cancellable(
+        command: Command,
+        operation: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
+        let output = Self::read_command_output_cancellable(command, operation, cancel)?;
+        if !output.status.success() {
+            return Err(format!("Git {operation} failed ({}).", output.status));
+        }
+        Ok(output.stdout)
+    }
+
     fn read_command_output(command: Command, operation: &str) -> Result<GitOutput, String> {
         Self::read_command_input(command, operation, None)
+    }
+
+    fn read_command_output_cancellable(
+        command: Command,
+        operation: &str,
+        cancel: &AtomicBool,
+    ) -> Result<GitOutput, String> {
+        Self::read_captured_command(command, operation, None, Some(GitRead::preflight(cancel)))
     }
 
     fn read_command_input(
@@ -254,8 +373,17 @@ impl Git {
         operation: &str,
         input: Option<&[u8]>,
     ) -> Result<GitOutput, String> {
+        Self::read_captured_command(command, operation, input, None)
+    }
+
+    fn read_captured_command(
+        command: Command,
+        operation: &str,
+        input: Option<&[u8]>,
+        read: Option<GitRead<'_>>,
+    ) -> Result<GitOutput, String> {
         let (status, stdout, stderr) =
-            Self::read_command_with(command, operation, input, |reader| {
+            Self::read_command_with_control(command, operation, input, read, |reader| {
                 read_output(reader, OUTPUT_LIMIT + 1)
             })?;
         if stdout.len() as u64 > OUTPUT_LIMIT {
@@ -270,24 +398,33 @@ impl Git {
         })
     }
 
-    fn read_command_with<T: Send + 'static>(
+    fn read_command_with_mutation_cancel<T: Send + 'static>(
         command: Command,
         operation: &str,
-        input: Option<&[u8]>,
+        cancel: &AtomicBool,
         read_stdout: impl FnOnce(std::process::ChildStdout) -> io::Result<T> + Send + 'static,
     ) -> Result<(std::process::ExitStatus, T, Vec<u8>), String> {
-        Self::read_command_with_cancellation(command, operation, input, None, read_stdout)
+        Self::read_command_with_control(
+            command,
+            operation,
+            None,
+            Some(GitRead::preflight(cancel)),
+            read_stdout,
+        )
     }
 
-    fn read_command_with_cancellation<T: Send + 'static>(
+    fn read_command_with_control<T: Send + 'static>(
         mut command: Command,
         operation: &str,
         input: Option<&[u8]>,
-        cancel: Option<&AtomicBool>,
+        read: Option<GitRead<'_>>,
         read_stdout: impl FnOnce(std::process::ChildStdout) -> io::Result<T> + Send + 'static,
     ) -> Result<(std::process::ExitStatus, T, Vec<u8>), String> {
         if input.is_some() {
             command.stdin(Stdio::piped());
+        }
+        if let Some(read) = read {
+            read.check(operation)?;
         }
         let (mut child, group) = local_clone::spawn_group(&mut command)
             .map_err(|error| format!("Could not start Git: {error}"))?;
@@ -312,7 +449,7 @@ impl Git {
             .stderr
             .take()
             .map(|reader| std::thread::spawn(move || read_output(reader, 1024)));
-        let status = match wait_for_read(&mut child, cancel) {
+        let status = match wait_for_read(&mut child, read) {
             Ok(Some(status)) => status,
             response => {
                 drop(group);
@@ -320,9 +457,7 @@ impl Git {
                 let _ = child.wait();
                 return Err(match response {
                     Ok(None) => format!("Git {operation} timed out."),
-                    Err(error)
-                        if cancel.is_some() && error.kind() == io::ErrorKind::Interrupted =>
-                    {
+                    Err(error) if read.is_some() && error.kind() == io::ErrorKind::Interrupted => {
                         format!("Git {operation} was canceled.")
                     }
                     Err(error) => format!("Could not wait for Git {operation}: {error}"),
@@ -344,6 +479,9 @@ impl Git {
                 .map_err(|_| "Could not read Git diagnostics.".to_owned())?,
             None => Vec::new(),
         };
+        if let Some(read) = read {
+            read.check(operation)?;
+        }
         Ok((status, bytes, stderr))
     }
 }
@@ -361,16 +499,19 @@ struct GitOutput {
     stderr: Vec<u8>,
 }
 
-fn wait_for_read(child: &mut Child, cancel: Option<&AtomicBool>) -> io::Result<Option<ExitStatus>> {
-    let Some(cancel) = cancel else {
+fn wait_for_read(child: &mut Child, read: Option<GitRead<'_>>) -> io::Result<Option<ExitStatus>> {
+    let Some(read) = read else {
         return child.wait_timeout(GIT_TIMEOUT);
     };
-    let started = Instant::now();
+    let command_deadline = Instant::now() + read.timeout;
+    let deadline = read
+        .deadline
+        .map_or(command_deadline, |deadline| deadline.min(command_deadline));
     loop {
-        if cancel.load(Ordering::Acquire) {
+        if read.cancel.load(Ordering::Acquire) {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
-        let remaining = ADVISORY_COMMAND_TIMEOUT.saturating_sub(started.elapsed());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(None);
         }

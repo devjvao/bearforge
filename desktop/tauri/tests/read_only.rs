@@ -105,8 +105,19 @@ fn observes_managed_worktree_without_refreshing_its_index() {
     let initial = store.workspace_status(&workspace.id).unwrap();
     assert_eq!(initial.rows[0].status, RowStatus::Clean);
     assert_eq!(initial.rows[1].status, RowStatus::Missing);
+    let clean_observation =
+        serde_json::to_value(&initial.rows[0]).unwrap()["checkoutObservationStarted"]
+            .as_u64()
+            .expect("verified checkout must have an observation start");
+    let missing = serde_json::to_value(&initial.rows[1]).unwrap();
+    assert!(missing.get("checkoutObservationStarted").is_none());
     fs::write(checkout.join("tracked.txt"), "local changes").unwrap();
     let changed = store.workspace_status(&workspace.id).unwrap();
+    let changed_observation =
+        serde_json::to_value(&changed.rows[0]).unwrap()["checkoutObservationStarted"]
+            .as_u64()
+            .expect("verified checkout must have an observation start");
+    assert!(changed_observation > clean_observation);
     assert_eq!(changed.rows[0].status, RowStatus::Dirty);
     assert_eq!(changed.rows[0].branch, "review");
     assert_eq!(changed.rows[0].head.len(), 40);
@@ -340,6 +351,20 @@ fn missing_checkout_distinguishes_a_registration_at_its_saved_path() {
     let stale = store.workspace_status(&workspace.id).unwrap();
     assert_eq!(stale.rows[0].status, RowStatus::Missing);
     assert_row_issue(&stale.rows[0], "checkout", "stale_registration", &checkout);
+    let admin_head = bare.join("worktrees/api/HEAD");
+    let preserved_admin_head = root.join("saved-registration-head");
+    fs::rename(&admin_head, &preserved_admin_head).unwrap();
+    let unverified = store.workspace_status(&workspace.id).unwrap();
+    assert_eq!(unverified.rows[0].status, RowStatus::Missing);
+    assert_row_issue(
+        &unverified.rows[0],
+        "checkout",
+        "registration_unverified",
+        &checkout,
+    );
+    assert!(unverified.rows[0].detail.contains("registration metadata"));
+    assert!(!admin_head.exists());
+    fs::rename(&preserved_admin_head, &admin_head).unwrap();
     fs::rename(&moved, &checkout).unwrap();
     let restored = store.workspace_status(&workspace.id).unwrap();
     assert_eq!(restored.rows[0].status, RowStatus::Dirty);
@@ -480,6 +505,19 @@ fn checkout_rows_follow_the_original_bare_directory_identity() {
     fs::rename(&bare, root.join("replacement.git")).unwrap();
     fs::rename(&original, &bare).unwrap();
 
+    let head = bare.join("HEAD");
+    let preserved_head = root.join("saved-bare-head");
+    fs::rename(&head, &preserved_head).unwrap();
+    let damaged = store.workspace_status(&workspace.id).unwrap();
+    assert_eq!(damaged.rows[0].status, RowStatus::Error);
+    assert_row_issue(&damaged.rows[0], "bare", "invalid_git", &expected);
+    assert_eq!(
+        store.list_repositories().unwrap()[0].issue,
+        damaged.rows[0].issue
+    );
+    assert!(!head.exists());
+    fs::rename(&preserved_head, &head).unwrap();
+
     let restored = store.workspace_status(&workspace.id).unwrap();
     assert_eq!(restored.rows[0].status, RowStatus::Clean);
     assert!(restored.rows[0].issue.is_none());
@@ -535,6 +573,12 @@ fn refreshing_modified_filtered_content_never_writes_an_object() {
     );
     assert_eq!(status.rows[0].status, RowStatus::Error);
     assert!(status.rows[0].detail.contains("filter"));
+    assert_row_issue(
+        &status.rows[0],
+        "checkout",
+        "status_unavailable",
+        &workspace.folder.join("api"),
+    );
 
     // A higher-precedence empty value turns this cleaner off in Git.
     git(&bare, &["config", "--add", "filter.record.clean", ""]);

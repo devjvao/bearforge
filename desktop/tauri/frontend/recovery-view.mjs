@@ -1,5 +1,19 @@
 import { displayFolder } from './workspace-session.mjs';
 
+const resumeLabels = {
+  repair: 'Resume repair',
+  import: 'Resume import',
+  add: 'Resume adding worktree',
+  clone: 'Resume clone',
+};
+
+const pauseLabels = {
+  repair: 'Pause repair',
+  add: 'Pause worktree addition',
+  import: 'Pause import',
+  clone: 'Pause clone',
+};
+
 function fieldPair(label, value) {
   const pair = document.createElement('div');
   const term = document.createElement('dt');
@@ -11,23 +25,36 @@ function fieldPair(label, value) {
   return pair;
 }
 
+function recoveryDetails(kind, record, workspaceName) {
+  const destination = displayFolder(record.destination ?? '');
+  if (kind === 'repair') {
+    const title = record.kind === 'relocate' ? 'Relocate workspace'
+      : ['Recreate checkout', record.repositoryId].filter(Boolean).join(' · ');
+    return { title, fields: [['Workspace', workspaceName(record.workspaceId)], ['Destination', destination]] };
+  }
+  if (kind === 'add') {
+    const title = record.repositoryId ? 'Add worktree · ' + record.repositoryId : 'Unrecognized operation';
+    return {
+      title,
+      fields: [['Workspace', workspaceName(record.workspaceId)], ['Branch', record.branch], ['Checkout folder', destination]],
+    };
+  }
+  let title = 'Unrecognized operation';
+  if (kind === 'import') title = 'Import repositories';
+  else if (record.repositoryId) title = 'Clone · ' + record.repositoryId;
+  const source = record.sourceKind === 'remote' ? record.source : displayFolder(record.source ?? '');
+  return { title, fields: [['Source', source], ['Bare destination', destination]] };
+}
+
 function recoveryRow(kind, record, workspaceName) {
-  const add = kind === 'add';
-  const repair = kind === 'repair';
   const row = document.createElement('article');
   row.className = 'recovery-row';
   row.setAttribute('role', 'listitem');
   const title = document.createElement('strong');
-  title.textContent = repair ? record.kind === 'relocate' ? 'Relocate workspace'
-    : ['Recreate checkout', record.repositoryId].filter(Boolean).join(' · ')
-    : record.repositoryId
-    ? (add ? 'Add worktree · ' : 'Clone · ') + record.repositoryId : 'Unrecognized operation';
+  const details = recoveryDetails(kind, record, workspaceName);
+  title.textContent = details.title;
   const paths = document.createElement('dl');
-  const fields = repair ? [['Workspace', workspaceName(record.workspaceId)], ['Destination', displayFolder(record.destination ?? '')]]
-    : add
-    ? [['Workspace', workspaceName(record.workspaceId)], ['Branch', record.branch], ['Checkout folder', displayFolder(record.destination ?? '')]]
-    : [['Source', record.sourceKind === 'remote' ? record.source : displayFolder(record.source ?? '')], ['Bare destination', displayFolder(record.destination ?? '')]];
-  for (const [label, value] of [...fields, ['Operation ID', record.id]]) {
+  for (const [label, value] of [...details.fields, ['Operation ID', record.id]]) {
     if (!value) continue;
     paths.append(fieldPair(label, value));
   }
@@ -35,7 +62,6 @@ function recoveryRow(kind, record, workspaceName) {
   detail.textContent = record.detail || '';
   row.append(title, paths, detail);
   if (kind === 'import') {
-    title.textContent = 'Import repositories';
     detail.append(...(record.rows || []).map(item => {
       const line = document.createElement('span');
       line.className = 'import-progress';
@@ -49,7 +75,7 @@ function recoveryRow(kind, record, workspaceName) {
     button.className = 'button';
     button.dataset.resumeId = record.id;
     button.dataset.workflow = kind;
-    button.textContent = repair ? 'Resume repair' : kind === 'import' ? 'Resume import' : add ? 'Resume adding worktree' : 'Resume clone';
+    button.textContent = resumeLabels[kind] ?? resumeLabels.clone;
     row.append(button);
   }
   if (kind === 'clone' && record.canAbandon) {
@@ -163,8 +189,8 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
     elements['recovery-feedback'].toggleAttribute('data-error', recent.failed);
     elements['stop-recovery'].hidden = !running;
     elements['stop-recovery'].disabled = !!running?.pausing;
-    elements['stop-recovery'].textContent = repairs.state.requestId ? 'Pause repair'
-      : additions.state.requestId ? 'Pause worktree addition' : imports.state.requestId ? 'Pause import' : 'Pause clone';
+    const pauseKind = Object.keys(pauseLabels).find(kind => sessions[kind].state.requestId);
+    elements['stop-recovery'].textContent = pauseLabels[pauseKind ?? 'clone'];
     const status = elements['operations-status'];
     status.textContent = issue || (loading ? 'Checking for unfinished operations…'
       : pending ? '' : 'No unfinished operations.');

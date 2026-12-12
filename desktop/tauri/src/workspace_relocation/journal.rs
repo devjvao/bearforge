@@ -1,19 +1,23 @@
 use std::{
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
 };
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    RecoveryOperation, RecoveryOperationKind, WorkspaceError, WorkspaceStore, operation_file,
+    RecoveryOperation, RecoveryOperationKind, WorkspaceError, WorkspaceStore,
+    operation_file::{self, BoundPending},
     recovery_operation::{fingerprint, pending_ids},
     state::{Registry, valid_uuid},
     storage::{self, DirectoryIdentity, OpenDirectory},
 };
 
-use super::{WorkspaceRelocationReview, stale_review, still_matches};
+use super::{
+    RelocationMemberDirectory, WorkspaceRelocationReview, check_cancel,
+    relocation_members_still_match, stale_review, still_matches,
+};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,9 +50,10 @@ impl WorkspaceStore {
         {
             return Err(stale_review());
         }
-        let _lock = Registry::lock(&data.path)?;
-        self.revalidate_workspace_relocation(&review)?;
-        let (mut registry, revision) = Registry::read_with_revision(&data.path)?;
+        let _lock = Registry::lock_open(&data)?;
+        progress("Rechecking the reviewed workspace");
+        self.revalidate_workspace_relocation_cancellable(&review, cancel)?;
+        let (mut registry, revision) = Registry::read_with_revision_open(&data)?;
         if revision != review.registry_revision || !still_matches(&data) {
             return Err(stale_review());
         }
@@ -58,9 +63,10 @@ impl WorkspaceStore {
             .ok_or_else(stale_review)?;
         let workspace_identity = workspace.identity.clone();
         workspace.folder = review.observed_path.clone();
+        let id = Uuid::new_v4().to_string();
         let record = Record {
             version: 1,
-            id: Uuid::new_v4().to_string(),
+            id: id.clone(),
             workspace_id: review.workspace_id.clone(),
             data_path: data.path.clone(),
             data_identity: data.identity.clone(),
@@ -72,8 +78,10 @@ impl WorkspaceStore {
             members: member_fingerprint(&review)?,
         };
         check_cancel(cancel)?;
-        operation_file::save(&data.path, &filename(&record.id), &record, true)?;
-        self.finish_workspace_relocation(&data, &record, cancel, &progress)
+        let record = Record::validate(record, &id)?;
+        let pending = BoundPending::create(&data)?;
+        pending.save(&filename(&record.id), &record, true)?;
+        self.finish_workspace_relocation(&data, &pending, &record, cancel, &progress)
     }
 
     /// Resume a journaled relocation without repeating a published update.
@@ -89,37 +97,47 @@ impl WorkspaceStore {
         }
         let data = storage::open_directory(self.data_dir()).map_err(|_| stale_review())?;
         let name = filename(id);
-        let path = operation_file::inspect_only_pending(&data.path, &name)?;
-        let record = Record::read(&path, id)?;
-        if data.identity != record.data_identity
-            || !storage::paths_equal(&data.path, &record.data_path)
-        {
+        let pending = BoundPending::open(&data)?;
+        pending.inspect_only(&name)?;
+        let record = Record::read_bound(&pending, id)?;
+        if !record.matches_data(&data) {
             return Err(stale_review());
         }
-        let _lock = Registry::lock(&data.path)?;
-        let path = operation_file::only_pending(&data.path, &name)?;
-        if Record::read(&path, id)? != record {
+        let _lock = Registry::lock_open(&data)?;
+        pending.sync_for_replay(&name)?;
+        if Record::read_bound(&pending, id)? != record {
             return Err(stale_review());
         }
-        self.finish_workspace_relocation(&data, &record, cancel, &progress)
+        self.finish_workspace_relocation(&data, &pending, &record, cancel, &progress)
     }
 
     pub fn list_workspace_relocations(&self) -> Result<Vec<RecoveryOperation>, WorkspaceError> {
         let data = self.data_dir();
         pending_ids(data, RecoveryOperationKind::Relocate).map(|ids| {
+            let active_data = storage::open_directory(data).ok();
             ids.into_iter()
                 .map(|id| {
                     let path = data.join("operations/pending").join(filename(&id));
                     match Record::read(&path, &id) {
-                        Ok(record) => RecoveryOperation {
-                            id,
-                            kind: RecoveryOperationKind::Relocate,
-                            workspace_id: Some(record.workspace_id),
-                            repository_id: None,
-                            destination: Some(record.destination),
-                            detail: "Relocate the original workspace folder.".into(),
-                            can_resume: true,
-                        },
+                        Ok(record) => {
+                            let can_resume = active_data
+                                .as_ref()
+                                .is_some_and(|directory| record.matches_data(directory));
+                            let detail = if can_resume {
+                                "Relocate the original workspace folder."
+                            } else {
+                                "Resume this relocation with its original application data. Keep this record for inspection."
+                            };
+                            RecoveryOperation {
+                                id,
+                                kind: RecoveryOperationKind::Relocate,
+                                workspace_id: Some(record.workspace_id),
+                                repository_id: None,
+                                destination: Some(record.destination),
+                                detail: detail.into(),
+                                can_resume,
+                            }
+                        }
                         Err(error) => RecoveryOperation {
                             id,
                             kind: RecoveryOperationKind::Relocate,
@@ -138,20 +156,20 @@ impl WorkspaceStore {
     fn finish_workspace_relocation(
         &self,
         data: &OpenDirectory,
+        pending: &BoundPending<'_>,
         record: &Record,
         cancel: &AtomicBool,
         progress: &impl Fn(&str),
     ) -> Result<(), WorkspaceError> {
         let destination =
             storage::open_directory(&record.destination).map_err(|_| stale_review())?;
-        if data.identity != record.data_identity
-            || !storage::paths_equal(&data.path, &record.data_path)
+        if !record.matches_data(data)
             || destination.identity != record.workspace_identity
             || !storage::paths_equal(&destination.path, &record.destination)
         {
             return Err(stale_review());
         }
-        let (mut registry, bytes) = Registry::read_with_revision(&data.path)?;
+        let (mut registry, bytes) = Registry::read_with_revision_open(data)?;
         if !record.published(&registry, &bytes)? {
             progress("Applying workspace location");
             check_cancel(cancel)?;
@@ -163,54 +181,89 @@ impl WorkspaceStore {
             if fingerprint(&registry.encoded()?) != record.after {
                 return Err(stale_review());
             }
-            registry.publish(&data.path, || {
-                self.verify_workspace_relocation(data, &destination, record, &record.before)?;
-                check_cancel(cancel)
+            registry.publish_open(data, || {
+                let member_directories = self.verify_unpublished_relocation(
+                    data,
+                    pending,
+                    &destination,
+                    record,
+                    cancel,
+                )?;
+                check_cancel(cancel)?;
+                Ok(member_directories)
             })?;
         }
 
         progress("Finalizing workspace relocation");
         check_cancel(cancel)?;
-        self.verify_workspace_relocation(data, &destination, record, &record.after)?;
-        check_cancel(cancel)?;
-        operation_file::remove(&data.path, &filename(&record.id))
-    }
-
-    fn verify_workspace_relocation(
-        &self,
-        data: &OpenDirectory,
-        destination: &OpenDirectory,
-        record: &Record,
-        expected_revision: &str,
-    ) -> Result<(), WorkspaceError> {
+        // The published registry revision proves that the relocation took
+        // effect. Git may have advanced since then, including in a different
+        // worktree of a repository in the relocated workspace.
+        let (published_registry, published_bytes) = Registry::read_with_revision_open(data)?;
         let name = filename(&record.id);
-        let path = operation_file::inspect_only_pending(&data.path, &name)?;
-        if &Record::read(&path, &record.id)? != record {
-            return Err(stale_review());
-        }
-        let review = self.inspect_workspace_relocation(
-            &record.workspace_id,
-            &destination.path,
-            Some((&record.saved_path, &name)),
-        )?;
-        if !review.can_confirm()
-            || review.data_identity != data.identity
-            || !storage::paths_equal(&review.data_path, &data.path)
-            || fingerprint(&review.registry_revision) != expected_revision
-            || member_fingerprint(&review)? != record.members
+        pending.inspect_only(&name)?;
+        if !record.published(&published_registry, &published_bytes)?
+            || &Record::read_bound(pending, &record.id)? != record
             || !still_matches(data)
-            || !still_matches(destination)
-            || &Record::read(&path, &record.id)? != record
+            || !still_matches(&destination)
         {
             return Err(stale_review());
         }
-        Ok(())
+        check_cancel(cancel)?;
+        pending.remove(&name)
+    }
+
+    fn verify_unpublished_relocation(
+        &self,
+        data: &OpenDirectory,
+        pending: &BoundPending<'_>,
+        destination: &OpenDirectory,
+        record: &Record,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<RelocationMemberDirectory>, WorkspaceError> {
+        let name = filename(&record.id);
+        pending.inspect_only(&name)?;
+        if &Record::read_bound(pending, &record.id)? != record {
+            return Err(stale_review());
+        }
+        let inspection = self.inspect_workspace_relocation(
+            &record.workspace_id,
+            &destination.path,
+            Some((&record.saved_path, &name)),
+            cancel,
+        )?;
+        let review = &inspection.review;
+        if !review.can_confirm()
+            || review.data_identity != data.identity
+            || !storage::paths_equal(&review.data_path, &data.path)
+            || fingerprint(&review.registry_revision) != record.before
+            || member_fingerprint(review)? != record.members
+            || !still_matches(data)
+            || !still_matches(destination)
+            || &Record::read_bound(pending, &record.id)? != record
+            || fingerprint(&Registry::read_with_revision_open(data)?.1) != record.before
+            || !relocation_members_still_match(&inspection.member_directories, cancel)?
+        {
+            return Err(stale_review());
+        }
+        Ok(inspection.member_directories)
     }
 }
 
 impl Record {
+    fn matches_data(&self, data: &OpenDirectory) -> bool {
+        data.identity == self.data_identity && storage::paths_equal(&data.path, &self.data_path)
+    }
+
     fn read(path: &Path, expected_id: &str) -> Result<Self, WorkspaceError> {
-        let record: Self = operation_file::read(path)?;
+        Self::validate(operation_file::read(path)?, expected_id)
+    }
+
+    fn read_bound(pending: &BoundPending<'_>, expected_id: &str) -> Result<Self, WorkspaceError> {
+        Self::validate(pending.read_record(&filename(expected_id))?, expected_id)
+    }
+
+    fn validate(record: Self, expected_id: &str) -> Result<Self, WorkspaceError> {
         let safe_path = |path: &Path| {
             path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
         };
@@ -223,7 +276,9 @@ impl Record {
             || !safe_path(&record.data_path)
             || !safe_path(&record.saved_path)
             || !safe_path(&record.destination)
-            || storage::paths_equal(&record.saved_path, &record.destination)
+            // Filesystem aliasing is checked through the reviewed paths. A
+            // case-only spelling change can be a real relocation.
+            || record.saved_path == record.destination
             || !digest(&record.before)
             || !digest(&record.after)
             || !digest(&record.members)
@@ -252,9 +307,7 @@ impl Record {
         } else {
             &self.saved_path
         };
-        if workspace.identity != self.workspace_identity
-            || !storage::paths_equal(&workspace.folder, path)
-        {
+        if workspace.identity != self.workspace_identity || &workspace.folder != path {
             return Err(stale_review());
         }
         Ok(published)
@@ -272,6 +325,35 @@ fn member_fingerprint(review: &WorkspaceRelocationReview) -> Result<String, Work
         .map_err(|_| invalid_record())
 }
 
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_only_destination_is_a_valid_relocation_record() {
+        let id = Uuid::new_v4().to_string();
+        let identity = DirectoryIdentity {
+            volume: 1,
+            file: 2,
+            created: 0,
+        };
+        let record = Record {
+            version: 1,
+            id: id.clone(),
+            workspace_id: "workspace".into(),
+            data_path: PathBuf::from(r"C:\data"),
+            data_identity: identity.clone(),
+            saved_path: PathBuf::from(r"C:\workspaces\saved"),
+            destination: PathBuf::from(r"C:\workspaces\Saved"),
+            workspace_identity: identity,
+            before: fingerprint(b"before"),
+            after: fingerprint(b"after"),
+            members: fingerprint(b"members"),
+        };
+        assert!(Record::validate(record, &id).is_ok());
+    }
+}
+
 fn filename(id: &str) -> String {
     format!("relocate-{id}.json")
 }
@@ -281,14 +363,4 @@ fn invalid_record() -> WorkspaceError {
         "workspace_recovery_record",
         "The workspace relocation record could not be verified. Keep it for inspection.",
     )
-}
-
-fn check_cancel(cancel: &AtomicBool) -> Result<(), WorkspaceError> {
-    if cancel.load(Ordering::Acquire) {
-        return Err(WorkspaceError::new(
-            "workspace_recovery_canceled",
-            "Workspace relocation was paused. Check Operations and recovery to resume a pending relocation.",
-        ));
-    }
-    Ok(())
 }

@@ -21,6 +21,42 @@ fn listing_a_fresh_registry_does_not_create_app_data() {
 }
 
 #[test]
+fn losing_registry_after_workspace_creation_requires_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let data = root.join("app-data");
+    let store = WorkspaceStore::new(data.clone());
+    let saved_folder = root.join("saved-workspace");
+    let new_folder = root.join("new-workspace");
+    fs::create_dir(&saved_folder).unwrap();
+    fs::create_dir(&new_folder).unwrap();
+    let saved = store
+        .create_workspace(review_empty(&store, &saved_folder))
+        .unwrap();
+    let reviewed = review_empty(&store, &new_folder);
+    let registry = data.join("state.json");
+    let backup = root.join("registry-backup.json");
+    let saved_bytes = fs::read(&registry).unwrap();
+    fs::rename(&registry, &backup).unwrap();
+
+    let fresh = WorkspaceStore::new(data.clone());
+    assert_eq!(
+        fresh.list_workspaces().unwrap_err().code(),
+        "registry_missing"
+    );
+    assert_eq!(
+        fresh.create_workspace(reviewed).unwrap_err().code(),
+        "registry_missing"
+    );
+    assert!(!registry.exists());
+    assert_eq!(fs::read(&backup).unwrap(), saved_bytes);
+    assert_eq!(fs::read_dir(&new_folder).unwrap().count(), 0);
+
+    fs::rename(backup, registry).unwrap();
+    assert_eq!(fresh.open_workspace(&saved.id).unwrap().id, saved.id);
+}
+
+#[test]
 fn a_missing_registry_with_operation_evidence_keeps_recovery_available() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

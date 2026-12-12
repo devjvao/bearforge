@@ -1,5 +1,5 @@
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
     io,
     os::windows::{
@@ -85,6 +85,25 @@ pub(super) fn open_directory(path: &Path, for_bare_storage: bool) -> io::Result<
     })
 }
 
+pub(super) fn open_child_file(parent: &OpenDirectory, name: &OsStr) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(parent.path.join(name))?;
+    let path = final_path(file.as_raw_handle())?;
+    if !path
+        .parent()
+        .is_some_and(|actual| super::paths_equal(actual, &parent.path))
+        || !parent.is_current()
+    {
+        return Err(io::Error::other(
+            "The directory path changed during inspection.",
+        ));
+    }
+    Ok(file)
+}
+
 fn handle_information(native: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // The open File owns the handle. The API writes to a valid information buffer.
@@ -116,6 +135,10 @@ fn file_identity(info: &BY_HANDLE_FILE_INFORMATION) -> DirectoryIdentity {
             info.ftCreationTime.dwLowDateTime,
         ),
     }
+}
+
+pub(super) fn opened_file_identity(file: &File) -> io::Result<DirectoryIdentity> {
+    Ok(file_identity(&handle_information(file.as_raw_handle())?))
 }
 
 pub(crate) fn entry_identity(path: &Path) -> io::Result<DirectoryIdentity> {

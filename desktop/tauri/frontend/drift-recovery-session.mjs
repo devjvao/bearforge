@@ -1,8 +1,15 @@
 import { messageFor } from './workspace-session.mjs';
 
+const reviewCommands = new Map([
+  ['backup', 'choose_recovery_backup'],
+  ['locate', 'choose_workspace_relocation'],
+]);
+
 export function createDriftRecoverySession(invoke, onChange = () => {}, applyRepair) {
   const state = { target: null, loading: false, applying: false, review: null, error: '' };
   let request = 0;
+  let backupRequestId = null;
+  let backupStart = Promise.resolve();
 
   async function revoke(token) {
     if (!token) return;
@@ -10,9 +17,18 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
     catch { /* A superseding picker or confirmation may have consumed the token. */ }
   }
 
+  async function cancelBackup(requestId) {
+    try { await invoke('cancel_recovery_backup_review', { requestId }); }
+    catch { /* The backup review may already have finished. */ }
+  }
+
   function close() {
     if (!state.target || state.applying) return;
     void revoke(state.review?.token);
+    if (backupRequestId !== null) {
+      void cancelBackup(backupRequestId);
+      backupRequestId = null;
+    }
     ++request;
     Object.assign(state, { target: null, loading: false, review: null, error: '' });
     onChange();
@@ -24,14 +40,27 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
     Object.assign(state, { target: { kind, ...args }, loading: true, review: null, error: '' });
     onChange();
 
-    const command = kind === 'backup' ? 'choose_recovery_backup'
-      : kind === 'locate' ? 'choose_workspace_relocation' : 'review_missing_checkout';
+    const command = reviewCommands.get(kind) ?? 'review_missing_checkout';
     try {
-      const review = await invoke(command, args);
+      let payload = args;
+      if (kind === 'backup') {
+        // Reserve tokens in order so a delayed allocation cannot replace a newer review.
+        const start = backupStart.then(() => current === request ? invoke('begin_recovery_backup_review') : null);
+        backupStart = start.catch(() => {});
+        const requestId = await start;
+        if (current !== request) {
+          if (requestId !== null) void cancelBackup(requestId);
+          return;
+        }
+        backupRequestId = requestId;
+        payload = { ...args, requestId };
+      }
+      const review = await invoke(command, payload);
       if (current !== request) {
         await revoke(review?.token);
         return;
       }
+      backupRequestId = null;
       if (kind !== 'recreate' && review === null) {
         close();
         return;
@@ -50,6 +79,7 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
       state.error = messageFor(error, 'Could not review recovery. Start the review again.');
     } finally {
       if (current === request) {
+        backupRequestId = null;
         state.loading = false;
         onChange();
       }
@@ -68,6 +98,7 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
       state.applying = false;
       close();
     } catch (error) {
+      void revoke(review.token);
       state.review = { ...review, token: null };
       state.error = messageFor(error, 'Could not finish recovery. Open Operations and recovery to check for a pending repair.');
       state.applying = false;

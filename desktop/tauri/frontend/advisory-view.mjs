@@ -9,7 +9,7 @@ const titles = {
 
 const guidance = {
   unmanaged_clone: 'Choose a different workspace for the managed checkout or move this clone before adding a worktree at this path.',
-  unmanaged_linked_worktree: 'Inspect this checkout or choose another branch when adding a worktree.',
+  unmanaged_linked_worktree: 'Choose a different workspace if this checkout occupies the managed destination. If the branch is registered at another path, choose a different branch.',
   unregistered_bare: 'Choose a different repository ID, or use Local folder in Clone repository to copy it to a new managed destination.',
   origin_changed: 'Verify the saved origin separately before using this repository.',
 };
@@ -46,16 +46,22 @@ export function bindAdvisoryView(elements, scope, session) {
   const rows = elements[`${scope}-advisory-rows`];
   let shownResult;
 
-  check.addEventListener('click', session.check);
+  check.addEventListener('click', () => {
+    if (!check.disabled && !session.state.checking) void session.check();
+  });
   cancel.addEventListener('click', () => {
-    session.cancel();
-    check.focus();
+    if (!cancel.hidden) session.cancel();
   });
 
   return available => {
     const { checking, canceled, result, error: message } = session.state;
     panel.hidden = !available;
-    check.disabled = !available || checking;
+    check.disabled = !available;
+    if (available && checking) check.setAttribute('aria-disabled', 'true');
+    else check.removeAttribute('aria-disabled');
+    if (available && !checking && (canceled || result || message) && document.activeElement === cancel) {
+      check.focus();
+    }
     cancel.hidden = !available || !checking;
     const shown = available ? result : null;
     if (shownResult !== shown) {

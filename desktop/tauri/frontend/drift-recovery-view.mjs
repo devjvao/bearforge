@@ -1,6 +1,12 @@
 import { displayFolder } from './workspace-session.mjs';
 
 const unavailableKinds = new Set(['missing', 'replaced', 'inaccessible']);
+const missingCheckoutKinds = new Set(['missing', 'stale_registration', 'registration_unverified']);
+const reviewText = {
+  locate: { title: 'Locate original workspace', loading: 'Choose the original workspace folder.' },
+  backup: { title: 'Review recovery backup', loading: 'Choose a backup to inspect.' },
+  recreate: { title: 'Recreate missing checkout review', loading: 'Checking the saved checkout and local Git state…' },
+};
 
 export function canReviewRegistryBackup(code) {
   return code === 'registry_missing' || code === 'invalid_registry';
@@ -11,8 +17,7 @@ export function canLocateOriginal(issue) {
 }
 
 export function canReviewMissingCheckout(row) {
-  return row?.issue?.asset === 'checkout' &&
-    (row.issue.kind === 'missing' || row.issue.kind === 'stale_registration');
+  return row?.issue?.asset === 'checkout' && missingCheckoutKinds.has(row.issue.kind);
 }
 
 export function backupGuidance(issue) {
@@ -50,7 +55,13 @@ const path = value => value ? displayFolder(value) : 'Unavailable';
 const observedBranch = ({ observedBranch, observedHead, observedDetached }) =>
   observedBranch || (observedDetached ?? !!observedHead ? 'Detached HEAD' : 'Unavailable');
 
-const verification = verified => verified ? 'Verified' : 'Unverified';
+const verification = verified => verified === true ? 'Verified' : 'Unverified';
+
+function directoryIdentityText(matches) {
+  if (matches === true) return 'Original directory verified';
+  if (matches === false) return 'Different directory identity';
+  return 'Unverified';
+}
 
 function appendBranchFacts(body, review) {
   appendFacts(body, [
@@ -85,7 +96,7 @@ function renderLocate(body, review) {
     ['Selected folder', path(review.observedPath)],
     ['Saved directory identity', review.savedIdentity],
     ['Selected directory identity', review.observedIdentity],
-    ['Identity check', review.identityMatch ? 'Original directory verified' : 'Different directory identity'],
+    ['Identity check', directoryIdentityText(review.identityMatch)],
   ]);
   appendNotes(body, 'Review blockers', review.blockers);
   for (const member of review.members ?? []) {
@@ -109,17 +120,19 @@ function renderCheckout(body, review) {
     ['Observed checkout', path(review.observedPath)],
     ['Managed bare repository', path(review.barePath)],
   ];
-  if (review.workspaceIdentityVerified != null) facts.push(['Workspace identity', verification(review.workspaceIdentityVerified)]);
-  if (review.bareIdentityVerified != null) facts.push(['Bare repository identity', verification(review.bareIdentityVerified)]);
+  if (typeof review.workspaceIdentityVerified === 'boolean') facts.push(['Workspace identity', verification(review.workspaceIdentityVerified)]);
+  if (typeof review.bareIdentityVerified === 'boolean') facts.push(['Bare repository identity', verification(review.bareIdentityVerified)]);
   appendFacts(body, facts);
   appendBranchFacts(body, review);
   appendRegistrations(body, review.registrations);
-  appendNotes(body, 'Review blockers', review.blockers);
+  const blockers = [...(review.blockers ?? [])];
+  if (review.confirmationUnavailable) blockers.push(review.confirmationUnavailable);
+  appendNotes(body, 'Review blockers', blockers);
 }
 
 function renderBackup(body, review) {
   const facts = [['Saved location', path(review.savedPath)], ['Selected backup', path(review.observedPath)]];
-  if (review.identityMatch != null) facts.push(['Directory identity', review.identityMatch ? 'Original directory verified' : 'Different directory identity']);
+  if (typeof review.identityMatch === 'boolean') facts.push(['Directory identity', directoryIdentityText(review.identityMatch)]);
   appendFacts(body, facts);
   appendNotes(body, 'Review blockers', review.blockers);
   for (const repository of review.repositories ?? []) {
@@ -128,7 +141,7 @@ function renderBackup(body, review) {
     appendFacts(section, [
       ['Saved bare repository', path(repository.savedPath)],
       ['Selected bare repository', path(repository.observedPath)],
-      ['Directory identity', repository.identityMatch == null ? 'Unverified' : repository.identityMatch ? 'Original directory verified' : 'Different directory identity'],
+      ['Directory identity', directoryIdentityText(repository.identityMatch)],
     ]);
     appendNotes(section, 'Review blockers', repository.blockers);
     body.append(section);
@@ -136,7 +149,7 @@ function renderBackup(body, review) {
   for (const member of review.members ?? []) {
     const section = element('section', '', 'drift-recovery-member');
     section.append(element('h3', member.repositoryId));
-    appendFacts(section, [['Workspace', member.workspacePath || member.workspaceId], ['Checkout', path(member.path)]]);
+    appendFacts(section, [['Workspace', member.workspacePath ? path(member.workspacePath) : member.workspaceId], ['Checkout', path(member.path)]]);
     appendBranchFacts(section, member);
     appendRegistrations(section, member.registrations);
     appendNotes(section, 'Review blockers', member.blockers);
@@ -144,23 +157,57 @@ function renderBackup(body, review) {
   }
 }
 
+function focusAvailable(node) {
+  if (!node?.isConnected || node === document.body || node.disabled || !node.getClientRects().length) return false;
+  node.focus();
+  return document.activeElement === node;
+}
+
 export function bindDriftRecoveryView(elements, session, operation = {}) {
   const by = name => elements[`drift-recovery-${name}`];
   const dialog = by('dialog');
   by('close').addEventListener('click', () => session.close());
   by('confirm').addEventListener('click', () => void session.confirm());
-  by('pause').addEventListener('click', () => void operation.pause?.());
+  by('pause').addEventListener('click', () => {
+    if (session.state.applying && operation.active?.()) void operation.pause?.();
+  });
   dialog.addEventListener('cancel', event => {
     event.preventDefault();
     session.close();
   });
 
   let shownReview;
+  let shownTarget;
+  let opener;
+  let wasApplying = false;
   return () => {
     const { target, loading, applying, review, error } = session.state;
+    const reviewStatus = by('review-status');
+    if (!target || loading || applying || error) {
+      if (reviewStatus.textContent) reviewStatus.textContent = '';
+    } else if (review && shownReview !== review) {
+      const blocked = review.confirmationUnavailable || review.blockers?.length ||
+        review.members?.some(member => member.blockers?.length) ||
+        review.repositories?.some(repository => repository.blockers?.length);
+      reviewStatus.textContent = blocked ? 'Review ready. Blockers found.' : 'Review ready.';
+    }
     const facts = by('facts');
     if (!target) {
-      if (dialog.open) dialog.close();
+      if (dialog.open) {
+        const targetAtClose = shownTarget;
+        const originalOpener = opener;
+        const succeeded = wasApplying;
+        dialog.close();
+        // The app can render replacement worktree rows later in this turn.
+        queueMicrotask(() => {
+          if (dialog.open || session.state.target) return;
+          if (!succeeded && focusAvailable(originalOpener)) return;
+          (operation.focusTargets?.(targetAtClose, succeeded) ?? []).some(focusAvailable);
+        });
+      }
+      shownTarget = undefined;
+      opener = undefined;
+      wasApplying = false;
       if (shownReview) facts.replaceChildren();
       shownReview = undefined;
       return;
@@ -168,19 +215,20 @@ export function bindDriftRecoveryView(elements, session, operation = {}) {
 
     const locating = target.kind === 'locate';
     const backup = target.kind === 'backup';
-    by('title').textContent = locating ? 'Locate original workspace' : backup ? 'Review recovery backup' : 'Recreate missing checkout review';
+    const text = Object.hasOwn(reviewText, target.kind) ? reviewText[target.kind] : reviewText.recreate;
+    by('title').textContent = text.title;
     by('loading').hidden = !loading && !applying;
-    by('loading').textContent = applying ? operation.progress?.() || 'Applying the reviewed repair…'
-      : locating ? 'Choose the original workspace folder.' : backup ? 'Choose a backup to inspect.' : 'Checking the saved checkout and local Git state…';
+    by('loading').textContent = applying ? operation.progress?.() || 'Applying the reviewed repair…' : text.loading;
     by('error').hidden = !error;
     by('error').textContent = error;
+    by('resume-hint').hidden = !error || !operation.pending?.(target);
     facts.hidden = !review;
     by('close').disabled = !!applying;
     by('confirm').hidden = backup || !review?.canConfirm || !review.token;
     by('confirm').disabled = !!applying;
     by('confirm').textContent = locating ? 'Use original folder' : 'Recreate checkout';
-    by('pause').hidden = !applying || !operation.pause;
-    by('pause').disabled = !!operation.pausing?.();
+    by('pause').hidden = !applying || !operation.pause || !operation.active?.();
+    by('pause').disabled = by('pause').hidden || !!operation.pausing?.();
     if (shownReview !== review) {
       facts.replaceChildren();
       if (review) {
@@ -193,6 +241,11 @@ export function bindDriftRecoveryView(elements, session, operation = {}) {
       }
       shownReview = review;
     }
-    if (!dialog.open) dialog.showModal();
+    shownTarget = target;
+    wasApplying = applying;
+    if (!dialog.open) {
+      opener = document.activeElement;
+      dialog.showModal();
+    }
   };
 }

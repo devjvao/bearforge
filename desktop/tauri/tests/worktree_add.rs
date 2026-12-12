@@ -173,6 +173,37 @@ fn local_branch_attaches_offline_and_a_restart_reads_the_registered_worktree() {
     assert!(fresh.review_worktree_add(&f.id, "api", "main").is_err());
 }
 
+#[test]
+fn advisories_recognize_the_added_checkout_by_its_pending_identity() {
+    use bearforge_tauri::{AdvisoryKind, AdvisoryScope};
+
+    let f = Setup::new();
+    let id = f.pause("main", "Registering workspace member");
+    let journal = f
+        .store
+        .data_dir()
+        .join(format!("operations/pending/add-{id}.json"));
+    let checkpoint = fs::read(&journal).unwrap();
+    let cancel = AtomicBool::new(false);
+    let scan = || {
+        f.store
+            .scan_path_advisories(AdvisoryScope::Workspace(&f.id), &cancel)
+            .unwrap()
+    };
+    let owned = scan();
+    assert!(owned.advisories.is_empty(), "{owned:?}");
+    assert!(!owned.inaccessible, "{owned:?}");
+
+    let destination = f.workspace.join("api");
+    fs::rename(&destination, f.root.join("preserved-checkout")).unwrap();
+    git(&f.workspace, &["init", "-q", "api"]);
+    let replacement = scan();
+    assert_eq!(replacement.advisories.len(), 1, "{replacement:?}");
+    assert_eq!(replacement.advisories[0].kind, AdvisoryKind::UnmanagedClone);
+    assert_eq!(replacement.advisories[0].path, destination);
+    assert_eq!(fs::read(journal).unwrap(), checkpoint);
+}
+
 const POINTER: &str = "version https://git-lfs.github.com/spec/v1\noid sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nsize 3\n";
 
 fn lfs_fixture(f: &Setup, local: bool) -> String {
@@ -1084,15 +1115,52 @@ fn legacy_catalog_pins_the_verified_bare_directory_only_when_add_succeeds() {
         .unwrap();
     fs::write(&registry_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
     let before = f.registry();
+    let row = f.store.list_repositories().unwrap().remove(0);
+    let issue = serde_json::to_value(row).unwrap()["issue"].clone();
+    assert_eq!(issue["asset"], "bare");
+    assert_eq!(issue["kind"], "identity_unverified");
     let review = f.review("main");
     assert_eq!(f.registry(), before);
     f.confirm(review);
+    assert!(f.store.list_repositories().unwrap()[0].issue.is_none());
     let after: serde_json::Value = serde_json::from_slice(&f.registry()).unwrap();
     assert_eq!(after["repositories"]["api"]["identity"], old_identity);
     assert_eq!(
         after["workspaces"][&f.id]["members"]["api"]["branch"],
         "main"
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn managed_bare_without_search_access_is_inaccessible() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Setup::new();
+    f.confirm(f.review("main"));
+    let before = f.registry();
+    let original = fs::metadata(&f.bare).unwrap().permissions();
+    fs::set_permissions(
+        &f.bare,
+        fs::Permissions::from_mode(original.mode() & !0o111),
+    )
+    .unwrap();
+    let denied = fs::metadata(f.bare.join("HEAD"))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+    let library = f.store.list_repositories();
+    let status = f.store.workspace_status(&f.id);
+    fs::set_permissions(&f.bare, original).unwrap();
+
+    if denied {
+        let entry = library.unwrap().remove(0);
+        let issue = entry
+            .issue
+            .expect("Git cannot access a child of the bare directory");
+        assert_eq!(issue.asset, bearforge_tauri::PathAsset::Bare);
+        assert_eq!(issue.kind, bearforge_tauri::PathIssueKind::Inaccessible);
+        assert_eq!(status.unwrap().rows[0].issue.as_ref(), Some(&issue));
+    }
+    assert_eq!(f.registry(), before);
 }
 
 #[test]

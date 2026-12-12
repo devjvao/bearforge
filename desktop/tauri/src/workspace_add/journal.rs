@@ -78,6 +78,16 @@ impl Reservation {
             .is_some_and(|tail| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_alphanumeric()))
     }
 
+    pub(crate) fn open_before_publication(
+        &self,
+        parent: &Path,
+        destination: &Path,
+    ) -> Result<OpenDirectory, WorkspaceError> {
+        let stage = parent.join(&self.name);
+        let path = if exists(&stage)? { &stage } else { destination };
+        matching(path, &self.identity, "reserved checkout")
+    }
+
     pub(crate) fn publish(
         &self,
         parent: &Path,
@@ -136,6 +146,11 @@ impl Record {
 
     fn read(path: &Path, id: &str) -> Result<Self, WorkspaceError> {
         let record: Self = operation_file::read(path)?;
+        record.validate(id)
+    }
+
+    fn validate(self, id: &str) -> Result<Self, WorkspaceError> {
+        let record = self;
         let p = &record.plan;
         let s = &p.summary;
         let stage_ok = match &record.phase {
@@ -227,6 +242,36 @@ impl Record {
             can_resume: true,
         }
     }
+}
+
+pub(crate) fn pending_advisory_checkout(
+    pending: &operation_file::BoundPending<'_>,
+    name: &str,
+    workspace_id: &str,
+    root: &OpenDirectory,
+) -> Result<Option<(PathBuf, DirectoryIdentity)>, WorkspaceError> {
+    let Some(id) = name
+        .strip_prefix("add-")
+        .and_then(|name| name.strip_suffix(".json"))
+        .filter(|id| valid_uuid(id))
+    else {
+        return Ok(None);
+    };
+    let record: Record = pending.read_record(name)?;
+    let record = record.validate(id)?;
+    let plan = record.plan;
+    if plan.summary.workspace_id != workspace_id
+        || plan.workspace_identity != root.identity
+        || !storage::paths_equal(&plan.summary.workspace_folder, &root.path)
+    {
+        return Ok(None);
+    }
+    let identity = match record.phase {
+        Phase::Reserved { reservation } => reservation.identity,
+        Phase::Attaching { identity } | Phase::Verified { identity } => identity,
+        _ => return Ok(None),
+    };
+    Ok(Some((plan.summary.destination, identity)))
 }
 
 pub(super) fn list(data: &Path) -> Result<Vec<WorktreeAddOperation>, WorkspaceError> {

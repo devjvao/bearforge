@@ -66,6 +66,26 @@ fn pause_relocation_at(store: &WorkspaceStore, review: WorkspaceRelocationReview
 }
 
 #[test]
+fn relocation_pause_during_locked_review_creates_no_operation() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let store = WorkspaceStore::new(data.clone());
+    let saved = workspace(&store, &root.join("saved"));
+    let observed = root.join("observed");
+    fs::rename(&saved.folder, &observed).unwrap();
+    let registry = fs::read(data.join("state.json")).unwrap();
+    let review = store
+        .review_workspace_relocation(&saved.id, &observed)
+        .unwrap();
+
+    pause_relocation_at(&store, review, "Rechecking the reviewed workspace");
+
+    assert_eq!(fs::read(data.join("state.json")).unwrap(), registry);
+    assert!(store.list_workspace_relocations().unwrap().is_empty());
+}
+
+#[test]
 fn review_keeps_the_saved_claim_and_proves_only_the_original_directory() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
@@ -224,6 +244,81 @@ fn relocation_resumes_before_or_after_publication_and_preserves_the_old_occupant
 }
 
 #[test]
+fn published_relocation_can_finalize_after_another_checkout_advances() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let store = WorkspaceStore::new(data.clone());
+    let saved = workspace(&store, &root.join("saved"));
+    let storage = root.join("storage");
+    fs::create_dir(&storage).unwrap();
+    store
+        .confirm_bare_storage(store.review_bare_storage(&storage).unwrap())
+        .unwrap();
+    let seed = root.join("seed");
+    git(&root, &["init", "-q", "--initial-branch=main", "seed"]);
+    fs::write(seed.join("tracked"), b"initial").unwrap();
+    git(&seed, &["add", "tracked"]);
+    commit(&seed, "initial");
+    let cancel = AtomicBool::new(false);
+    let clone = store.review_clone(&seed, "api").unwrap();
+    store.confirm_clone(clone, &cancel, |_| {}).unwrap();
+    let add = store.review_worktree_add(&saved.id, "api", "main").unwrap();
+    store.confirm_worktree_add(add, &cancel, |_| {}).unwrap();
+    let bare = storage.join("api.git");
+    let other = root.join("other");
+    git(
+        &bare,
+        &["worktree", "add", "-b", "other", "../../other", "main"],
+    );
+    let observed = root.join("observed");
+    fs::rename(&saved.folder, &observed).unwrap();
+    git(&bare, &["worktree", "repair", "../../observed/api"]);
+
+    let review = store
+        .review_workspace_relocation(&saved.id, &observed)
+        .unwrap();
+    assert!(review.can_confirm(), "{review:?}");
+    pause_relocation_at(&store, review, "Finalizing workspace relocation");
+    let state_path = data.join("state.json");
+    let published = fs::read(&state_path).unwrap();
+    let other_tip = git(&other, &["rev-parse", "HEAD"]);
+    fs::write(other.join("tracked"), b"external change").unwrap();
+    git(&other, &["add", "tracked"]);
+    commit(&other, "advance other checkout");
+    let advanced_tip = git(&other, &["rev-parse", "HEAD"]);
+    assert_ne!(other_tip, advanced_tip);
+
+    let restarted = WorkspaceStore::new(data);
+    let pending = restarted.list_workspace_relocations().unwrap();
+    let id = &pending[0].id;
+    let mut changed_revision = published.clone();
+    changed_revision.push(b'\n');
+    fs::write(&state_path, &changed_revision).unwrap();
+    assert_eq!(
+        restarted
+            .resume_workspace_relocation(id, &cancel, |_| {})
+            .unwrap_err()
+            .code(),
+        "workspace_recovery_stale"
+    );
+    assert_eq!(fs::read(&state_path).unwrap(), changed_revision);
+    assert_eq!(restarted.list_workspace_relocations().unwrap().len(), 1);
+
+    fs::write(&state_path, &published).unwrap();
+    restarted
+        .resume_workspace_relocation(id, &cancel, |_| {})
+        .unwrap();
+    assert_eq!(fs::read(state_path).unwrap(), published);
+    assert_eq!(
+        restarted.open_workspace(&saved.id).unwrap().folder,
+        observed
+    );
+    assert_eq!(git(&other, &["rev-parse", "HEAD"]), advanced_tip);
+    assert!(restarted.list_workspace_relocations().unwrap().is_empty());
+}
+
+#[test]
 fn a_replaced_destination_after_confirmation_keeps_the_relocation_record() {
     for stop_at in [
         "Applying workspace location",
@@ -300,6 +395,16 @@ fn copied_app_data_cannot_authorize_confirmation_or_resume() {
         copy_pending.join(&filename),
     )
     .unwrap();
+    let copied_operations = copied_store.list_workspace_relocations().unwrap();
+    assert_eq!(copied_operations.len(), 1);
+    assert_eq!(&copied_operations[0].id, id);
+    assert_eq!(copied_operations[0].destination.as_ref(), Some(&observed));
+    assert!(!copied_operations[0].can_resume);
+    assert!(
+        copied_operations[0]
+            .detail
+            .contains("original application data")
+    );
     assert_eq!(
         copied_store
             .resume_workspace_relocation(id, &cancel, |_| {})
@@ -426,6 +531,99 @@ fn original_workspace_flags_a_nested_registered_workspace_that_moved_with_it() {
 }
 
 #[test]
+fn missing_nested_workspace_does_not_block_relocating_its_parent() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(root.join("data"));
+    let saved = workspace(&store, &root.join("saved"));
+    let child = workspace(&store, &saved.folder.join("nested"));
+    fs::remove_dir(&child.folder).unwrap();
+    let observed = root.join("observed");
+    fs::rename(&saved.folder, &observed).unwrap();
+
+    let review = store
+        .review_workspace_relocation(&saved.id, &observed)
+        .unwrap();
+    assert!(review.can_confirm(), "{review:?}");
+    store
+        .confirm_workspace_relocation(review, &AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(store.open_workspace(&saved.id).unwrap().folder, observed);
+    assert_eq!(
+        store.open_workspace(&child.id).unwrap_err().code(),
+        "invalid_folder"
+    );
+}
+
+#[test]
+fn case_only_relocation_can_resume_when_the_original_spelling_is_absent() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let store = WorkspaceStore::new(data.clone());
+    let saved = workspace(&store, &root.join("saved"));
+    let aside = root.join("aside");
+    let observed = root.join("Saved");
+    fs::rename(&saved.folder, &aside).unwrap();
+    fs::rename(aside, &observed).unwrap();
+    if saved.folder.is_dir() {
+        return; // This fixture exercises a case-sensitive filesystem.
+    }
+
+    let review = store
+        .review_workspace_relocation(&saved.id, &observed)
+        .unwrap();
+    assert!(review.can_confirm(), "{review:?}");
+    pause_relocation_at(&store, review, "Applying workspace location");
+    let restarted = WorkspaceStore::new(data);
+    let operations = restarted.list_workspace_relocations().unwrap();
+    assert_eq!(operations.len(), 1);
+    assert!(operations[0].can_resume);
+    restarted
+        .resume_workspace_relocation(&operations[0].id, &AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(
+        restarted.open_workspace(&saved.id).unwrap().folder,
+        observed
+    );
+    assert!(restarted.list_workspace_relocations().unwrap().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn unicode_case_rename_can_be_rebound_to_its_canonical_spelling() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(root.join("data"));
+    let saved = workspace(&store, &root.join("báré"));
+    let aside = root.join("aside");
+    let observed = root.join("BÁRÉ");
+    fs::rename(&saved.folder, &aside).unwrap();
+    fs::rename(aside, &observed).unwrap();
+    if !saved.folder.is_dir() {
+        return; // This fixture exercises a case-insensitive filesystem.
+    }
+
+    let child = workspace(&store, &observed.join("nested"));
+    assert_eq!(
+        store.open_workspace(&saved.id).unwrap_err().code(),
+        "workspace_changed"
+    );
+    let review = store
+        .review_workspace_relocation(&saved.id, &observed)
+        .unwrap();
+    assert!(review.can_confirm(), "{review:?}");
+    store
+        .confirm_workspace_relocation(review, &AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(store.open_workspace(&saved.id).unwrap().folder, observed);
+    assert_eq!(
+        store.open_workspace(&child.id).unwrap().folder,
+        child.folder
+    );
+}
+
+#[test]
 #[cfg(windows)]
 fn original_workspace_cannot_be_located_beneath_case_aliased_bare_storage() {
     let fixture = tempfile::tempdir().unwrap();
@@ -539,7 +737,59 @@ fn review_distinguishes_stale_registration_from_verified_repaired_checkout() {
             .unwrap()
             .contains("index")
     );
-    fs::rename(index_aside, index).unwrap();
+    fs::rename(index_aside, &index).unwrap();
+
+    let good_index = fs::read(&index).unwrap();
+    let truncated_index = &good_index[..8];
+    fs::write(&index, truncated_index).unwrap();
+    let corrupt_index = store
+        .review_workspace_relocation(&saved.id, &observed)
+        .unwrap();
+    assert_eq!(fs::read(&index).unwrap(), truncated_index);
+    fs::write(&index, &good_index).unwrap();
+
+    let redirected = root.join("redirected-checkout");
+    fs::create_dir(&redirected).unwrap();
+    let common_config = fs::read(bare.join("config")).unwrap();
+    git(&bare, &["config", "extensions.worktreeConfig", "true"]);
+    git(&checkout, &["config", "--worktree", "core.bare", "false"]);
+    git(
+        &checkout,
+        &[
+            "config",
+            "--worktree",
+            "core.worktree",
+            redirected.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        fs::canonicalize(git(&checkout, &["rev-parse", "--show-toplevel"])).unwrap(),
+        redirected
+    );
+    let redirected_checkout = store
+        .review_workspace_relocation(&saved.id, &observed)
+        .unwrap();
+    fs::remove_file(bare.join("worktrees/api/config.worktree")).unwrap();
+    fs::write(bare.join("config"), common_config).unwrap();
+
+    let corrupt_index = serde_json::to_value(corrupt_index).unwrap();
+    let redirected_checkout = serde_json::to_value(redirected_checkout).unwrap();
+    assert!(
+        corrupt_index["members"][0]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason
+                .as_str()
+                .is_some_and(|reason| reason.contains("index")))
+            && !redirected_checkout["members"][0]["blockers"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+        "corrupt index: {corrupt_index}, redirected checkout: {redirected_checkout}"
+    );
+    assert_eq!(fs::read(data.join("state.json")).unwrap(), state);
+    assert!(store.list_workspace_relocations().unwrap().is_empty());
 
     git(&checkout, &["switch", "-c", "other"]);
     assert_eq!(
@@ -581,6 +831,10 @@ fn review_distinguishes_stale_registration_from_verified_repaired_checkout() {
     );
     let private_history = git(&checkout, &["reflog", "show", "--format=%H", private_ref]);
     assert_eq!(private_history, head);
+    fs::write(checkout.join("tracked"), b"staged change").unwrap();
+    git(&checkout, &["add", "tracked"]);
+    fs::write(checkout.join("tracked"), b"unstaged change").unwrap();
+    let staged_index = fs::read(&index).unwrap();
     let refs = git(&bare, &["show-ref"]);
     let registrations = git(&bare, &["worktree", "list", "--porcelain"]);
     let review = store
@@ -603,6 +857,11 @@ fn review_distinguishes_stale_registration_from_verified_repaired_checkout() {
     assert_eq!(
         fs::read(checkout.join("untracked")).unwrap(),
         b"private work"
+    );
+    assert_eq!(fs::read(&index).unwrap(), staged_index);
+    assert_eq!(
+        fs::read(checkout.join("tracked")).unwrap(),
+        b"unstaged change"
     );
     assert!(store.list_workspace_relocations().unwrap().is_empty());
 }

@@ -1,3 +1,5 @@
+use std::sync::{MutexGuard, atomic::Ordering};
+
 use bearforge_tauri::{
     CheckoutRecoveryReview, RecoveryBackupReview, RecoveryOperation, RecoveryOperationKind,
     WorkspaceRelocationReview,
@@ -6,7 +8,11 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State, ipc::InvokeError};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::{DesktopState, select_folder, selection, workspace_read_error};
+use crate::{
+    DesktopState, desktop_requests::RequestSlot, select_folder, selection, workspace_read_error,
+};
+
+const BACKUP_CANCELED: &str = "The backup review was canceled.";
 
 pub(crate) enum RepairReview {
     Relocate(WorkspaceRelocationReview),
@@ -178,15 +184,45 @@ pub(crate) enum BackupScope {
     Registry,
 }
 
+fn backup_requests(state: &DesktopState) -> Result<MutexGuard<'_, RequestSlot>, String> {
+    state
+        .backup_requests
+        .lock()
+        .map_err(|_| "Could not access the current backup review.".into())
+}
+
+#[tauri::command]
+pub(crate) fn begin_recovery_backup_review(
+    state: State<'_, DesktopState>,
+) -> Result<String, String> {
+    Ok(backup_requests(&state)?.begin())
+}
+
+#[tauri::command]
+pub(crate) fn cancel_recovery_backup_review(
+    state: State<'_, DesktopState>,
+    request_id: String,
+) -> Result<(), String> {
+    backup_requests(&state)?.finish(&request_id);
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn choose_recovery_backup(
     app: AppHandle,
     state: State<'_, DesktopState>,
     scope: BackupScope,
     repository_id: Option<String>,
+    request_id: String,
 ) -> Result<Option<RecoveryBackupReview>, InvokeError> {
+    let cancel = backup_requests(&state)?
+        .token(&request_id)
+        .ok_or(BACKUP_CANCELED)?;
     let store = state.store.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        if cancel.load(Ordering::Acquire) {
+            return Err(BACKUP_CANCELED.into());
+        }
         let path = match scope {
             BackupScope::Repository => select_folder(&app, "Choose a bare repository backup")?,
             BackupScope::Storage => select_folder(&app, "Choose a bare storage backup")?,
@@ -201,22 +237,32 @@ pub(crate) async fn choose_recovery_backup(
                 })
                 .transpose()?,
         };
+        if cancel.load(Ordering::Acquire) {
+            return Err(BACKUP_CANCELED.into());
+        }
         let Some(path) = path else {
             return Ok(None);
         };
         match scope {
-            BackupScope::Repository => store.review_repository_backup(
+            BackupScope::Repository => store.review_repository_backup_with_cancel(
                 repository_id
                     .as_deref()
                     .ok_or("Choose a saved repository first.")?,
                 &path,
+                &cancel,
             ),
-            BackupScope::Storage => store.review_storage_backup(&path),
-            BackupScope::Registry => store.review_registry_backup(&path),
+            BackupScope::Storage => store.review_storage_backup_with_cancel(&path, &cancel),
+            BackupScope::Registry => store.review_registry_backup_with_cancel(&path, &cancel),
         }
         .map(Some)
         .map_err(workspace_read_error)
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string());
+    let mut requests = backup_requests(&state)?;
+    if requests.token(&request_id).is_none() {
+        return Err(BACKUP_CANCELED.into());
+    }
+    requests.finish(&request_id);
+    result?
 }

@@ -12,6 +12,8 @@ const registryBackup = document.getElementById('review-catalog-registry-backup')
 const recheck = document.getElementById('recheck-repositories');
 let request = 0;
 let catalog;
+let storageStatusIssue;
+let catalogRegistryUnavailable = false;
 let openWorkspace;
 let openBackup;
 const filter = document.getElementById('repository-filter');
@@ -91,15 +93,27 @@ function renderCatalog() {
   const matches = entries.filter(entry => entry.id.toLowerCase().includes(query) ||
     entry.workspaces?.some(workspace => workspace.name.toLowerCase().includes(query)));
   rows.replaceChildren(...matches.map(entry => repositoryRow(entry, savedIds)));
-  const issue = entries.find(entry => entry.issue?.asset === 'storage')?.issue;
-  storageIssue.hidden = !issue;
-  storageBackup.hidden = !backupGuidance(issue);
-  storageIssue.textContent = issue ? [pathIssueSummary(issue), backupGuidance(issue)].filter(Boolean).join(' ') : '';
-  recheck.hidden = !entries.length;
+  renderCatalogStorageIssue();
   count.textContent = matches.length === entries.length ? String(entries.length) : matches.length + ' of ' + entries.length;
   count.hidden = false;
   state.hidden = matches.length > 0;
   state.textContent = entries.length ? 'No repositories match this filter.' : 'No bare repositories in the desktop catalog yet.';
+}
+
+function renderCatalogStorageIssue() {
+  const catalogIssue = catalog?.entries.find(entry => entry.issue?.asset === 'storage')?.issue;
+  const issue = catalogRegistryUnavailable ? null : (catalogIssue ?? storageStatusIssue);
+  const guidance = backupGuidance(issue);
+  storageIssue.hidden = !issue;
+  storageBackup.hidden = !guidance;
+  storageIssue.textContent = issue ? [pathIssueSummary(issue), guidance].filter(Boolean).join(' ') : '';
+  recheck.hidden = !issue && !catalog?.entries.length;
+}
+
+export function setRepositoryStorageIssue(issue) {
+  if (storageStatusIssue === issue) return;
+  storageStatusIssue = issue;
+  renderCatalogStorageIssue();
 }
 
 export function setRepositoryWorkspaceOpener(open) {
@@ -139,13 +153,24 @@ export async function loadRepositoryLibrary() {
       }
     }
     if (current !== request) return;
+    catalogRegistryUnavailable = false;
     catalog = {entries, savedIds};
     renderCatalog();
   } catch (error) {
     if (current !== request) return;
-    if (!catalog) state.hidden = true;
+    catalog = null;
+    catalogRegistryUnavailable = canReviewRegistryBackup(error?.code);
+    rows.replaceChildren();
+    count.textContent = '';
+    count.hidden = true;
+    state.hidden = true;
+    renderCatalogStorageIssue();
+    if (reassignment) {
+      reassignment.stale = true;
+      closeReassignment();
+    }
     errorMessage.textContent = messageFor(error, 'Could not read the repository catalog.');
-    registryBackup.hidden = !canReviewRegistryBackup(error?.code);
+    registryBackup.hidden = !catalogRegistryUnavailable;
     errorPanel.hidden = false;
   } finally {
     if (current === request) {
@@ -154,8 +179,6 @@ export async function loadRepositoryLibrary() {
     }
   }
 }
-
-document.getElementById('retry-repositories').addEventListener('click', loadRepositoryLibrary);
 
 function renderReassignment() {
   const { options, busy, message } = reassignment;
@@ -198,7 +221,7 @@ function closeReassignment() {
 
 async function applyReassignment(authorize) {
   const review = reassignment;
-  if (!review?.options || review.busy) return;
+  if (!review?.options || review.busy || review.stale) return;
   const account = review.options.accounts.find(item => item.id === select.value);
   if (!account || account.authorized === authorize) return;
   review.busy = true;
@@ -225,7 +248,8 @@ async function applyReassignment(authorize) {
     review.message = String(error);
   }
   review.busy = false;
-  renderReassignment();
+  if (review.stale) closeReassignment();
+  else renderReassignment();
 }
 
 select.addEventListener('change', () => { reassignment.message = ''; renderReassignment(); });

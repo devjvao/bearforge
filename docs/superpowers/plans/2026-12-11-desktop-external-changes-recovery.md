@@ -60,6 +60,242 @@ A checkout moved with `git worktree move` still appears missing at its saved pat
 
 Confirmed workspace relocation and checkout recreation use resumable journals. Backup reviews provide manual restore guidance for verified original folders and compatible registry backups. Replacements with different folder identities and unresolved Git effects stay blocked for inspection.
 
+## OCR follow-up
+
+### Batch A. Filesystem identity and operation boundaries
+
+- [x] Keep checkout reservation publication bound to the verified source and parent. [OCR 46](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554544)
+
+- [x] Bind checkout Git writes to the verified bare repository and checkout directories, or refuse the write when that guarantee is unavailable. [OCR 49](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554558)
+
+- [x] Parse a bounded, verified config snapshot without following links. [OCR 57](https://github.com/devjvao/bearforge/pull/36#discussion_r4896563796)
+
+- [x] Open linked-worktree administration directories and metadata relative to verified handles. [OCR 58](https://github.com/devjvao/bearforge/pull/36#discussion_r4896564125)
+
+- [x] Reject a substituted non-directory at Unix directory open. [OCR 76](https://github.com/devjvao/bearforge/pull/36#discussion_r4896569264)
+
+- [x] Revalidate the clone conflict candidate and storage root before a Git probe. [OCR 77](https://github.com/devjvao/bearforge/pull/36#discussion_r4896569519)
+
+- [x] Recheck every inspected member at the workspace relocation publication boundary and retain handles that protect against renames. [OCR 87](https://github.com/devjvao/bearforge/pull/36#discussion_r4896572499)
+
+- [x] Bind recovery locks, journal updates, registry publication, and journal cleanup to verified app-data directories. [OCR 88](https://github.com/devjvao/bearforge/pull/36#discussion_r4896572872)
+
+Automatic checkout recreation is available on Windows, where the app holds the verified folders and their ancestors against renames during writes. On Linux and macOS, checkout recovery offers read-only review, manual recovery guidance, and verification-only resume for existing records. Pending records that still require checkout writes remain available for inspection.
+
+### Batch B. Git configuration and metadata trust
+
+- [x] Honor the main worktree’s local bare configuration when `extensions.worktreeConfig` is active while rejecting redirected metadata. [OCR 42](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554534)
+
+- [x] Detect branch aliases on the active ref backend and filesystem before authorizing checkout recreation. [OCR 43](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554536)
+
+- [x] Validate advisory symbolic refs and detached object IDs using the repository’s object format. [OCR 60](https://github.com/devjvao/bearforge/pull/36#discussion_r4896564644)
+
+- [x] Verify local origin aliases are traversable before publishing a clone and keep the exact-path match for a moved source. [OCR 61](https://github.com/devjvao/bearforge/pull/36#discussion_r4896564887)
+
+- [x] Distinguish a missing local branch from a fatal ref lookup failure. [OCR 62](https://github.com/devjvao/bearforge/pull/36#discussion_r4896565279)
+
+- [x] Prevent an unreviewed content filter from becoming active in the new linked worktree’s configuration. [OCR 63](https://github.com/devjvao/bearforge/pull/36#discussion_r4896565483)
+
+- [x] Keep incomplete Git administrative entries with surviving private metadata visible as recovery blockers. [OCR 64](https://github.com/devjvao/bearforge/pull/36#discussion_r4896565794)
+
+- [x] Require the object store paths used for backup verification to stay inside the verified candidate. [OCR 69](https://github.com/devjvao/bearforge/pull/36#discussion_r4896567256)
+
+- [x] Reject unverified config includes before running backup Git probes. [OCR 71](https://github.com/devjvao/bearforge/pull/36#discussion_r4896567809)
+
+- [x] Verify that the candidate’s active ref storage stays within the backup before running Git probes. [OCR 73](https://github.com/devjvao/bearforge/pull/36#discussion_r4896568392)
+
+- [x] Reject linked refs directories when probing an occupied clone destination. [OCR 78](https://github.com/devjvao/bearforge/pull/36#discussion_r4896569751)
+
+### Batch C. Path claims and checkout viability
+
+- [x] Distinguish case-distinct advisory candidates on filesystems where both entries can exist. [OCR 36](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554515)
+
+- [x] Verify that the Git registration backlink names the actual checkout instead of a case-distinct sibling. [OCR 59](https://github.com/devjvao/bearforge/pull/36#discussion_r4896564423)
+
+- [x] Keep a verified workspace accessible or relocatable after a non-ASCII case-only rename. [OCR 80](https://github.com/devjvao/bearforge/pull/36#discussion_r4896570345)
+
+- [x] Block a parent workspace relocation when a nested saved workspace moved with it or still conflicts with the destination. [OCR 81](https://github.com/devjvao/bearforge/pull/36#discussion_r4896570618)
+
+- [x] Check every prospective relocated checkout against other saved workspace roots. [OCR 82](https://github.com/devjvao/bearforge/pull/36#discussion_r4896570913)
+
+- [x] Account for resolved ancestor aliases when checking workspace and checkout overlaps. [OCR 83](https://github.com/devjvao/bearforge/pull/36#discussion_r4896571164)
+
+- [x] Verify that Git uses the located checkout as its effective working-tree root before relocation. [OCR 85](https://github.com/devjvao/bearforge/pull/36#discussion_r4896571810)
+
+- [x] Validate the checkout index read-only and preserve staged and unstaged changes during relocation. [OCR 86](https://github.com/devjvao/bearforge/pull/36#discussion_r4896572173)
+
+- [x] Use consistent path equivalence for workspace relocation review, publication, and journal replay. [OCR 91](https://github.com/devjvao/bearforge/pull/36#discussion_r4896573707)
+
+### Batch D. Journal progress and finalization
+
+- [x] Verify tracked checkout paths on resume even when index flags hide missing files. [OCR 45](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554542)
+
+- [x] Check checkout path case collisions before publishing the reserved destination. [OCR 47](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554545)
+
+- [x] Allow retry of proven no-effect Git failures and preserve records with uncertain effects. [OCR 50](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554564)
+
+- [x] Verify the reviewed commit’s index and materialized checkout before marking a successful Git command verified. [OCR 51](https://github.com/devjvao/bearforge/pull/36#discussion_r4896561970)
+
+- [x] Persist the verified checkout and Git registration before advancing the journal to Verified. [OCR 52](https://github.com/devjvao/bearforge/pull/36#discussion_r4896562275)
+
+- [x] Finalize a verified checkout while preserving subsequent commits and edits. [OCR 53](https://github.com/devjvao/bearforge/pull/36#discussion_r4896562535)
+
+- [x] Show copied relocation records as inspectable and disable Resume when their app-data binding differs. [OCR 89](https://github.com/devjvao/bearforge/pull/36#discussion_r4896573145)
+
+- [x] Finish a published relocation without requiring historical Git observations to stay unchanged. [OCR 90](https://github.com/devjvao/bearforge/pull/36#discussion_r4896573487)
+
+- [x] Assert that read-only checkout review creates no checkout-recovery journal. [OCR 97](https://github.com/devjvao/bearforge/pull/36#discussion_r4896575571)
+
+### Batch E. Cancellation and deadlines
+
+- [x] Enforce one advisory deadline across all candidate and Git probes and report deadline exhaustion as a capped scan. [OCR 33](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554508)
+
+- [x] Carry the operation cancellation flag through checkout confirmation revalidation and its Git reads. [OCR 44](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554540)
+
+- [x] Honor Pause during final checkout preflight and immediately before Git starts writing, leaving a resumable journal. [OCR 48](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554552)
+
+- [x] Cancel the matching backup review worker when its review closes or is superseded. [OCR 54](https://github.com/devjvao/bearforge/pull/36#discussion_r4896562876)
+
+- [x] Honor Pause during locked workspace relocation verification and report cancellation separately from changed evidence. [OCR 84](https://github.com/devjvao/bearforge/pull/36#discussion_r4896571490)
+
+### Batch F. Registry loss and backup review
+
+- [x] Check candidate storage writability before recommending a move back. [OCR 65](https://github.com/devjvao/bearforge/pull/36#discussion_r4896566030)
+
+- [x] Report checkouts whose Git registrations survive but whose memberships are absent from the registry backup. [OCR 66](https://github.com/devjvao/bearforge/pull/36#discussion_r4896566437)
+
+- [x] Require a final check of the active registry and pending journals after closing the app before restoring a registry backup. [OCR 67](https://github.com/devjvao/bearforge/pull/36#discussion_r4896566707)
+
+- [x] Compare a candidate repository’s origin with the saved registry value. [OCR 68](https://github.com/devjvao/bearforge/pull/36#discussion_r4896567031)
+
+- [x] Verify that saved-branch objects are available locally before recommending a restore. [OCR 70](https://github.com/devjvao/bearforge/pull/36#discussion_r4896567543)
+
+- [x] Account for other linked worktrees before recommending a repository or storage move. [OCR 72](https://github.com/devjvao/bearforge/pull/36#discussion_r4896568048)
+
+- [x] Interpret relative worktree registration paths at the saved repository location. [OCR 74](https://github.com/devjvao/bearforge/pull/36#discussion_r4896568643)
+
+- [x] Verify the candidate’s checkout index with a read-only Git check. [OCR 75](https://github.com/devjvao/bearforge/pull/36#discussion_r4896568977)
+
+- [x] Keep durable evidence of registry initialization after ordinary writes so a missing registry enters recovery. [OCR 79](https://github.com/devjvao/bearforge/pull/36#discussion_r4896570085)
+
+- [x] Assert positive move-back guidance for both valid repository and storage backups. [OCR 101](https://github.com/devjvao/bearforge/pull/36#discussion_r4896576900)
+
+### Batch G. Read-only diagnostics
+
+- [x] Preserve actionable storage I/O errors and explain the required access. [OCR 37](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554520)
+
+- [x] Identify a replacement storage root before checking writable access. [OCR 38](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554525)
+
+- [x] Recheck storage root identity after a bare repository lookup, including failed lookups. [OCR 39](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554528)
+
+- [x] Check search permission on the verified bare directory. [OCR 40](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554530)
+
+- [x] Report a legacy repository without a saved identity as unverified. [OCR 41](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554531)
+
+- [x] Diagnose damaged managed bare metadata before diagnosing its checkout. [OCR 92](https://github.com/devjvao/bearforge/pull/36#discussion_r4896574045)
+
+- [x] Distinguish a failed worktree registration lookup from a verified absent registration. [OCR 93](https://github.com/devjvao/bearforge/pull/36#discussion_r4896574346)
+
+- [x] Explain when checkout status is unavailable without mislabeling the Git state. [OCR 94](https://github.com/devjvao/bearforge/pull/36#discussion_r4896574667)
+
+### Batch H. Advisory scope and classification
+
+- [x] Bind each advisory request to the saved folder shown when the user starts the scan. [OCR 2](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554361)
+
+- [x] Explain the effect of an occupied checkout destination when suggesting ways to proceed. [OCR 3](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554365)
+
+- [x] Hide stale workspace advisories and disable the scan when registry reads fail. [OCR 8](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554389)
+
+- [x] Identify repositories and worktrees owned by pending Bearforge operations. [OCR 32](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554506)
+
+- [x] Exclude redirected working-tree metadata from ordinary clone advisories. [OCR 34](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554510)
+
+- [x] Recognize confined standalone clones that use a separate Git directory. [OCR 35](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554512)
+
+- [x] Handle a valid unset core.bare using the verified location and repository metadata. [OCR 55](https://github.com/devjvao/bearforge/pull/36#discussion_r4896563199)
+
+### Batch I. Workspace and PR observation order
+
+- [x] Order PR and local checkout observations by verification time. [OCR 9](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554393)
+
+- [x] Avoid presenting an older checkout observation as the current state in PR results. [OCR 23](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554459)
+
+- [x] Preserve a newer workspace diagnosis when an older status scan finishes later. [OCR 29](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554490)
+
+- [x] Reconcile diagnoses with the first authoritative status updates during refresh. [OCR 30](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554493)
+
+- [x] Refresh the active workspace folder when relocation publishes before journal finalization. [OCR 31](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554499)
+
+- [x] Exercise opening the relocated workspace and verify its new detail path. [OCR 95](https://github.com/devjvao/bearforge/pull/36#discussion_r4896574901)
+
+- [x] Cover a fresh PR observation arriving after an older worktree snapshot. [OCR 102](https://github.com/devjvao/bearforge/pull/36#discussion_r4896576904)
+
+### Batch J. Catalog retry and registry errors
+
+- [x] Retry related storage and catalog reads together after a registry failure. [OCR 12](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554407)
+
+- [x] Keep storage recovery actions visible when the configured folder is missing and the catalog is empty. [OCR 26](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554475)
+
+- [x] Prevent failed catalog refreshes from leaving actions on stale rows enabled. [OCR 27](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554483)
+
+- [x] Exercise the transition from verified storage to failed registry reads in the browser fixture. [OCR 96](https://github.com/devjvao/bearforge/pull/36#discussion_r4896575270)
+
+- [x] Assert that catalog and storage sessions retain the registry error code. [OCR 100](https://github.com/devjvao/bearforge/pull/36#discussion_r4896576586)
+
+### Batch K. Repair dialog lifecycle
+
+- [x] Tie Pause availability to an active repair request while follow-up reads finish. [OCR 5](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554376)
+
+- [x] Keep the repaired repository selected when it leaves the Needs attention filter. [OCR 6](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554384)
+
+- [x] Revoke a repair review token that is still live after a failed confirmation. [OCR 13](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554412)
+
+- [x] Show recovery and Resume guidance alongside native repair errors. [OCR 14](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554414)
+
+- [x] Keep the repair dialog controls in sync with operation completion and refresh. [OCR 20](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554440)
+
+- [x] Exercise native-shaped repository backup responses and a mismatching repository ID. [OCR 98](https://github.com/devjvao/bearforge/pull/36#discussion_r4896575911)
+
+- [x] Assert that confirming a read-only backup never calls the repair handler. [OCR 99](https://github.com/devjvao/bearforge/pull/36#discussion_r4896576168)
+
+### Batch L. Accessibility and small windows
+
+- [x] Keep keyboard focus available throughout an advisory scan and when it finishes. [OCR 4](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554370)
+
+- [x] Restore focus to a suitable workspace or repository control after a repair reload. [OCR 10](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554396)
+
+- [x] Format saved workspace paths in backup evidence for display. [OCR 16](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554423)
+
+- [x] Handle a recovery dialog opener that was replaced during the workspace reload. [OCR 17](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554431)
+
+- [x] Announce completed backup and recovery reviews to assistive technology. [OCR 19](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554437)
+
+- [x] Keep progress, errors, and actions visible when long recovery evidence scrolls. [OCR 21](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554445)
+
+- [x] Keep catalog rows reachable within the smallest supported window when advisories are open. [OCR 28](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554487)
+
+### Batch M. Style cleanup
+
+- [x] Use strict checks for an unassigned advisory request ID. [OCR 1](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554344)
+
+- [x] Use explicit branches for the workspace status description. [OCR 7](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554387)
+
+- [x] Use strict absence checks for counts while preserving zero. [OCR 11](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554402)
+
+- [x] Use explicit states and boolean checks for backup evidence. [OCR 15](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554421)
+
+- [x] Use per-kind text for recovery review titles and progress. [OCR 18](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554434)
+
+- [x] Use strict absence checks for observation timestamps while preserving zero. [OCR 22](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554450)
+
+- [x] Group recovery operation titles and fields by workflow. [OCR 24](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554466)
+
+- [x] Use workflow labels and command lookups in the recovery views and session. [OCR 25](https://github.com/devjvao/bearforge/pull/36#discussion_r4896554471)
+
+### Already addressed
+
+- [x] Reject multiple origin values through the control-character check on Git’s NUL-delimited output. [OCR 56](https://github.com/devjvao/bearforge/pull/36#discussion_r4896563596)
+
 ## Validation
 
 Use throwaway roots and local Git fixtures. The automated paths are the Rust integration suites, the controller tests in `desktop/tauri/tests/*.mjs`, and a native Windows smoke run with a dedicated Tauri app data directory. Before each prospective fix, add a case that reproduces the current gap. Keep native checks for list, open, refresh, occupancy, recovery entry points and restore behavior. Re-run the native test/build matrix before shipping filesystem changes to Linux or macOS.

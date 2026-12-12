@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs,
     io::ErrorKind,
@@ -11,11 +11,13 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    WorkspaceError, WorkspaceStore, bare_storage,
-    git::Git,
+    WorkspaceError, WorkspaceStore,
+    git::{Git, GitRead},
     state::{Registry, valid_repository_id},
     storage::{self, OpenDirectory},
 };
+
+mod pending;
 
 const ADVISORY_ENTRY_LIMIT: usize = 256;
 const ADVISORY_SCAN_BUDGET: Duration = Duration::from_secs(15);
@@ -59,22 +61,65 @@ impl WorkspaceStore {
         scope: AdvisoryScope<'_>,
         cancel: &AtomicBool,
     ) -> Result<AdvisoryScan, WorkspaceError> {
+        self.scan_path_advisories_with_folder(scope, None, cancel)
+    }
+
+    pub fn scan_path_advisories_at(
+        &self,
+        scope: AdvisoryScope<'_>,
+        expected_folder: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<AdvisoryScan, WorkspaceError> {
+        self.scan_path_advisories_with_folder(scope, Some(expected_folder), cancel)
+    }
+
+    fn scan_path_advisories_with_folder(
+        &self,
+        scope: AdvisoryScope<'_>,
+        expected_folder: Option<&Path>,
+        cancel: &AtomicBool,
+    ) -> Result<AdvisoryScan, WorkspaceError> {
+        let deadline = Instant::now() + ADVISORY_SCAN_BUDGET;
         check_cancel(cancel)?;
         let registry = Registry::read(self.data_dir())?;
+        if let Some(expected) = expected_folder {
+            let saved = match scope {
+                AdvisoryScope::Workspace(id) => {
+                    registry.workspaces.get(id).map(|saved| &saved.folder)
+                }
+                AdvisoryScope::Storage => registry.bare_storage.as_ref().map(|saved| &saved.folder),
+            };
+            if saved.is_none_or(|folder| folder.as_os_str() != expected.as_os_str()) {
+                return Err(WorkspaceError::new(
+                    "advisory_folder_changed",
+                    "The saved folder changed. Refresh its location before checking again.",
+                ));
+            }
+        }
         match scope {
             AdvisoryScope::Workspace(id) => {
                 let (_, members, root) = Self::members_with_directory_in_registry(&registry, id)?;
-                let excluded: BTreeSet<_> = members
+                let pending =
+                    pending::Destinations::load(self.data_dir(), scope, &root, cancel, deadline)?;
+                let saved_children = members
                     .iter()
-                    .map(|member| entry_key(OsStr::new(&member.repository)))
+                    .map(|member| OsStr::new(&member.repository))
                     .chain(registry.workspaces.values().filter_map(|record| {
-                        record
-                            .folder
-                            .parent()
-                            .filter(|parent| storage::paths_equal(parent, &root.path))?;
-                        record.folder.file_name().map(entry_key)
-                    }))
-                    .collect();
+                        record.folder.parent().filter(|parent| {
+                            *parent == root.path.as_path()
+                                || (storage::paths_equal(parent, &root.path)
+                                    && storage::open_directory(parent)
+                                        .is_ok_and(|directory| directory.identity == root.identity))
+                        })?;
+                        record.folder.file_name()
+                    }));
+                let mut excluded: BTreeMap<OsString, Vec<&OsStr>> = BTreeMap::new();
+                for name in saved_children {
+                    excluded
+                        .entry(name.to_ascii_lowercase())
+                        .or_default()
+                        .push(name);
+                }
                 let workspace_identities: BTreeSet<_> = registry
                     .workspaces
                     .values()
@@ -87,25 +132,49 @@ impl WorkspaceStore {
                 let mut scan = scan_entries(
                     &root,
                     cancel,
+                    deadline,
                     |path| {
-                        path.file_name()
-                            .is_some_and(|name| !excluded.contains(&entry_key(name)))
+                        path.file_name().is_some_and(|name| {
+                            !excluded
+                                .get(&name.to_ascii_lowercase())
+                                .is_some_and(|saved| saved.contains(&name))
+                        })
                     },
-                    |checkout| {
+                    |checkout, read| {
                         // Match the saved root even when its case spelling changed on disk.
-                        if workspace_identities.contains(&checkout.identity) {
+                        if workspace_identities.contains(&checkout.identity)
+                            || pending.contains(checkout)
+                        {
                             return Ok(None);
                         }
-                        inspect_workspace_child(
+                        let checkout_name = checkout
+                            .path
+                            .file_name()
+                            .ok_or("The checkout has no directory name.")?;
+                        if let Some(aliases) = excluded.get(&checkout_name.to_ascii_lowercase()) {
+                            for name in aliases {
+                                if scan_expired(cancel, deadline)
+                                    .map_err(|error| error.to_string())?
+                                {
+                                    return Ok(None);
+                                }
+                                if matches_child(&root, name, checkout)? {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                        inspect_workspace_child_with_read(
                             &registry,
+                            &root,
                             storage_root.as_ref(),
                             checkout,
                             &git,
-                            cancel,
+                            read,
                         )
                     },
                 )?;
-                scan.inaccessible |= storage_unavailable;
+                scan.capped |= pending.capped;
+                scan.inaccessible |= storage_unavailable || pending.inaccessible;
                 Ok(scan)
             }
             AdvisoryScope::Storage => {
@@ -116,13 +185,28 @@ impl WorkspaceStore {
                     )
                 })?;
                 let root = saved.open()?;
+                let pending =
+                    pending::Destinations::load(self.data_dir(), scope, &root, cancel, deadline)?;
                 let git = find_git()?;
-                scan_entries(
+                let mut scan = scan_entries(
                     &root,
                     cancel,
+                    deadline,
                     |path| bare_entry_name(path).is_some(),
-                    |directory| inspect_storage_child(&registry, directory, &git, cancel),
-                )
+                    |directory, read| {
+                        inspect_storage_child(
+                            &registry,
+                            &root,
+                            directory,
+                            &git,
+                            read,
+                            pending.contains(directory),
+                        )
+                    },
+                )?;
+                scan.capped |= pending.capped;
+                scan.inaccessible |= pending.inaccessible;
+                Ok(scan)
             }
         }
     }
@@ -131,22 +215,35 @@ impl WorkspaceStore {
 fn scan_entries(
     root: &OpenDirectory,
     cancel: &AtomicBool,
+    deadline: Instant,
     eligible: impl Fn(&Path) -> bool,
-    inspect: impl Fn(&OpenDirectory) -> Result<Option<Advisory>, String>,
+    inspect: impl Fn(&OpenDirectory, GitRead<'_>) -> Result<Option<Advisory>, String>,
 ) -> Result<AdvisoryScan, WorkspaceError> {
     check_cancel(cancel)?;
     check_root(root)?;
+    let read = GitRead::advisory(cancel, Some(deadline));
     let mut scan = AdvisoryScan::default();
-    let started = Instant::now();
-    let entries = fs::read_dir(&root.path).map_err(|error| {
-        WorkspaceError::new(
-            "advisory_unavailable",
-            format!("Could not list the saved folder ({error})."),
-        )
-    })?;
-    for (index, entry) in entries.enumerate() {
-        check_cancel(cancel)?;
-        if index == ADVISORY_ENTRY_LIMIT || started.elapsed() >= ADVISORY_SCAN_BUDGET {
+    if scan_expired(cancel, deadline)? {
+        scan.capped = true;
+        return Ok(scan);
+    }
+    let mut entries = fs::read_dir(&root.path)
+        .map_err(|error| {
+            WorkspaceError::new(
+                "advisory_unavailable",
+                format!("Could not list the saved folder ({error})."),
+            )
+        })?
+        .enumerate();
+    loop {
+        if scan_expired(cancel, deadline)? {
+            scan.capped = true;
+            break;
+        }
+        let Some((index, entry)) = entries.next() else {
+            break;
+        };
+        if index == ADVISORY_ENTRY_LIMIT {
             scan.capped = true;
             break;
         }
@@ -159,10 +256,19 @@ fn scan_entries(
             continue;
         }
         check_root(root)?;
-        let observed = open_candidate(&path).and_then(|candidate| match candidate {
-            Some(directory) => inspect(&directory),
-            None => Ok(None),
-        });
+        if scan_expired(cancel, deadline)? {
+            scan.capped = true;
+            break;
+        }
+        let observed =
+            open_candidate(root, &entry.file_name()).and_then(|candidate| match candidate {
+                Some(directory) => inspect(&directory, read),
+                None => Ok(None),
+            });
+        if scan_expired(cancel, deadline)? {
+            scan.capped = true;
+            break;
+        }
         match observed {
             Ok(Some(advisory)) => scan.advisories.push(advisory),
             Ok(None) => (),
@@ -172,7 +278,13 @@ fn scan_entries(
     check_cancel(cancel)?;
     check_root(root)?;
     scan.advisories.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    scan.capped |= scan_expired(cancel, deadline)?;
     Ok(scan)
+}
+
+fn scan_expired(cancel: &AtomicBool, deadline: Instant) -> Result<bool, WorkspaceError> {
+    check_cancel(cancel)?;
+    Ok(Instant::now() >= deadline)
 }
 
 fn check_root(root: &OpenDirectory) -> Result<(), WorkspaceError> {
@@ -187,24 +299,68 @@ fn check_root(root: &OpenDirectory) -> Result<(), WorkspaceError> {
     ))
 }
 
-fn open_candidate(path: &Path) -> Result<Option<OpenDirectory>, String> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+fn open_candidate(parent: &OpenDirectory, name: &OsStr) -> Result<Option<OpenDirectory>, String> {
+    let path = parent.path.join(name);
+    let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
     if !metadata.is_dir() || storage::is_link(&metadata) {
         return Ok(None);
     }
-    let directory = storage::open_directory(path).map_err(|error| error.to_string())?;
-    if !storage::paths_equal(&directory.path, path) {
+    let directory = parent.open_child(name).map_err(|error| error.to_string())?;
+    if !storage::paths_equal(&directory.path, &path) || !parent.is_current() {
         return Err("The entry changed during inspection.".into());
     }
     Ok(Some(directory))
 }
 
+fn matches_child(
+    parent: &OpenDirectory,
+    name: &OsStr,
+    observed: &OpenDirectory,
+) -> Result<bool, String> {
+    if observed.path.file_name() == Some(name) {
+        return Ok(true);
+    }
+    // A folded spelling is only a candidate. On a case-sensitive directory
+    // it can name a separate entry, even on Windows.
+    match parent.open_child(name) {
+        Ok(saved) => Ok(saved.identity == observed.identity),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub(crate) fn inspect_workspace_child(
     registry: &Registry,
+    workspace: &OpenDirectory,
     storage_root: Option<&OpenDirectory>,
     checkout: &OpenDirectory,
     git: &Git,
     cancel: &AtomicBool,
+) -> Result<Option<Advisory>, String> {
+    inspect_workspace_child_with_read(
+        registry,
+        workspace,
+        storage_root,
+        checkout,
+        git,
+        GitRead::advisory(cancel, None),
+    )
+}
+
+fn inspect_workspace_child_with_read(
+    registry: &Registry,
+    workspace: &OpenDirectory,
+    storage_root: Option<&OpenDirectory>,
+    checkout: &OpenDirectory,
+    git: &Git,
+    read: GitRead<'_>,
 ) -> Result<Option<Advisory>, String> {
     let gitfile = checkout.path.join(".git");
     let metadata = match fs::symlink_metadata(&gitfile) {
@@ -215,26 +371,36 @@ pub(crate) fn inspect_workspace_child(
     if storage::is_link(&metadata) {
         return Ok(None);
     }
-    if metadata.is_dir() {
-        let Some(git_dir) = open_candidate(&gitfile)? else {
-            return Ok(None);
-        };
-        return Ok(git
-            .is_standalone_repository(&git_dir.path, false, cancel)?
+    let ordinary_clone = |git_dir: &OpenDirectory| {
+        Ok(git
+            .advisory_repository_at(git_dir, Some(checkout), read)?
             .then(|| Advisory {
                 kind: AdvisoryKind::UnmanagedClone,
                 path: checkout.path.clone(),
                 branch: None,
                 repository_id: None,
-            }));
+            }))
+    };
+    if metadata.is_dir() {
+        let Some(git_dir) = open_candidate(checkout, OsStr::new(".git"))? else {
+            return Ok(None);
+        };
+        return ordinary_clone(&git_dir);
     }
-    let Some(storage_root) = storage_root.filter(|_| metadata.is_file()) else {
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let target = Git::advisory_gitfile_target(checkout)?;
+    if let Some(git_dir) = Git::advisory_workspace_gitdir(workspace, &target, read)? {
+        return ordinary_clone(&git_dir);
+    }
+    let Some(storage_root) = storage_root else {
         return Ok(None);
     };
-    let Some(bare) = Git::worktree_bare_hint(&checkout.path)? else {
+    let Some(bare_hint) = Git::worktree_bare_hint_for_target(&target) else {
         return Ok(None);
     };
-    let Some((parent, id)) = bare.parent().zip(bare_entry_name(&bare)) else {
+    let Some((parent, id)) = bare_hint.parent().zip(bare_entry_name(bare_hint)) else {
         return Ok(None);
     };
     if !Git::same_advisory_path(parent, &storage_root.path)?
@@ -243,10 +409,23 @@ pub(crate) fn inspect_workspace_child(
     {
         return Ok(None);
     }
-    check_root(storage_root).map_err(|error| error.to_string())?;
-    let bare = bare_storage::observe_repository(registry, storage_root, &id)
-        .map_err(|issue| issue.message)?;
-    let branch = git.verified_linked_branch(&checkout.path, &bare.path, cancel)?;
+    let hinted_root = storage::open_directory(parent).map_err(|error| error.to_string())?;
+    if hinted_root.identity != storage_root.identity {
+        return Ok(None);
+    }
+    let hinted_name = bare_hint
+        .file_name()
+        .ok_or("The Git directory has no directory name.")?;
+    let Some(bare) = open_candidate(storage_root, hinted_name)? else {
+        return Ok(None);
+    };
+    if !matches_child(storage_root, OsStr::new(&format!("{id}.git")), &bare)? {
+        return Ok(None);
+    }
+    registry
+        .verify_repository_identity(&id, &bare.identity)
+        .map_err(|error| error.to_string())?;
+    let branch = git.verified_linked_branch_with_read(checkout, &bare, read)?;
     Ok(Some(Advisory {
         kind: AdvisoryKind::UnmanagedLinkedWorktree,
         path: checkout.path.clone(),
@@ -257,22 +436,26 @@ pub(crate) fn inspect_workspace_child(
 
 fn inspect_storage_child(
     registry: &Registry,
+    root: &OpenDirectory,
     directory: &OpenDirectory,
     git: &Git,
-    cancel: &AtomicBool,
+    read: GitRead<'_>,
+    pending_owned: bool,
 ) -> Result<Option<Advisory>, String> {
     let Some(id) = bare_entry_name(&directory.path) else {
         return Ok(None);
     };
-    let (kind, repository_id) = if let Some(origin) = registry.repository_origin(&id) {
+    let (kind, repository_id) = if let Some(origin) = registry.repository_origin(&id)
+        && matches_child(root, OsStr::new(&format!("{id}.git")), directory)?
+    {
         registry
             .verify_repository_identity(&id, &directory.identity)
             .map_err(|error| error.to_string())?;
-        if git.managed_origin_matches(&directory.path, origin, cancel)? {
+        if git.managed_origin_matches_with_read(directory, origin, read)? {
             return Ok(None);
         }
         (AdvisoryKind::OriginChanged, Some(id))
-    } else if git.is_standalone_repository(&directory.path, true, cancel)? {
+    } else if !pending_owned && git.advisory_repository_at(directory, None, read)? {
         (AdvisoryKind::UnregisteredBare, None)
     } else {
         return Ok(None);
@@ -286,16 +469,11 @@ fn inspect_storage_child(
 }
 
 fn bare_entry_name(path: &Path) -> Option<String> {
-    let name = entry_key(path.file_name()?);
-    let prefix = name.to_str()?.strip_suffix(".git")?;
-    (!prefix.is_empty()).then(|| prefix.to_owned())
-}
-
-fn entry_key(name: &OsStr) -> OsString {
+    let name = path.file_name()?.to_str()?;
     #[cfg(windows)]
-    return name.to_ascii_lowercase();
-    #[cfg(not(windows))]
-    name.to_os_string()
+    let name = name.to_ascii_lowercase();
+    let prefix = name.strip_suffix(".git")?;
+    (!prefix.is_empty()).then(|| prefix.to_ascii_lowercase())
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), WorkspaceError> {
@@ -325,8 +503,9 @@ mod tests {
         let result = scan_entries(
             &root,
             &cancel,
+            Instant::now() + ADVISORY_SCAN_BUDGET,
             |_| true,
-            |candidate| {
+            |candidate, _| {
                 cancel.store(true, Ordering::Release);
                 Ok(Some(Advisory {
                     kind: AdvisoryKind::UnmanagedClone,
@@ -337,5 +516,104 @@ mod tests {
             },
         );
         assert_eq!(result.unwrap_err().code(), "advisory_cancelled");
+    }
+
+    #[cfg(unix)]
+    fn slow_git_fixture() -> (tempfile::TempDir, OpenDirectory, Git, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let script = root.join("git");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+case "$*" in
+    *--get-regexp*) printf 'shape\n' >> "$0.calls"; printf 'core.bare\ntrue\0extensions.worktreeconfig\ntrue\0' ;;
+    *'--get core.bare') printf 'worktree\n' >> "$0.calls"; sleep 10; printf 'true\n' ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let entries = root.join("entries");
+        for name in ["first.git", "second.git"] {
+            let candidate = entries.join(name);
+            fs::create_dir_all(candidate.join("objects")).unwrap();
+            fs::create_dir(candidate.join("refs")).unwrap();
+            fs::write(candidate.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            fs::write(
+                candidate.join("config"),
+                b"[core]\n\tbare = true\n[extensions]\n\tworktreeConfig = true\n",
+            )
+            .unwrap();
+            fs::write(
+                candidate.join("config.worktree"),
+                b"[core]\n\tbare = true\n",
+            )
+            .unwrap();
+        }
+        (
+            fixture,
+            storage::open_directory(&entries).unwrap(),
+            Git::for_test_program(script),
+            root.join("git.calls"),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_git_probe_uses_remaining_scan_budget() {
+        let (_fixture, root, git, calls) = slow_git_fixture();
+        let cancel = AtomicBool::new(false);
+        let registry = Registry::default();
+        let started = Instant::now();
+        let scan = scan_entries(
+            &root,
+            &cancel,
+            started + Duration::from_secs(1),
+            |_| true,
+            |candidate, read| inspect_storage_child(&registry, &root, candidate, &git, read, false),
+        )
+        .unwrap();
+        assert!(scan.capped, "{scan:?}");
+        assert!(!scan.inaccessible, "{scan:?}");
+        assert!(scan.advisories.is_empty(), "{scan:?}");
+        assert_eq!(fs::read_to_string(calls).unwrap(), "shape\nworktree\n");
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_interrupts_an_active_advisory_git_probe() {
+        let (_fixture, root, git, calls) = slow_git_fixture();
+        let cancel = AtomicBool::new(false);
+        let registry = Registry::default();
+        let result = std::thread::scope(|scope| {
+            let canceler = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !fs::read_to_string(&calls).is_ok_and(|calls| calls.ends_with("worktree\n")) {
+                    assert!(Instant::now() < deadline, "Git probe did not start");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.store(true, Ordering::Release);
+            });
+            let started = Instant::now();
+            let result = scan_entries(
+                &root,
+                &cancel,
+                started + ADVISORY_SCAN_BUDGET,
+                |_| true,
+                |candidate, read| {
+                    inspect_storage_child(&registry, &root, candidate, &git, read, false)
+                },
+            );
+            canceler.join().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            result
+        });
+        assert_eq!(result.unwrap_err().code(), "advisory_cancelled");
+        assert_eq!(fs::read_to_string(calls).unwrap(), "shape\nworktree\n");
     }
 }

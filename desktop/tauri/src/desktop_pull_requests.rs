@@ -179,6 +179,7 @@ mod tests {
         PullRequestObservation {
             repository_id: repository.into(),
             branch: Some("feature".into()),
+            checkout_observation: Some(1),
             observed_at: 100,
             pull_requests: vec![ProviderPullRequest {
                 number,

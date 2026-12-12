@@ -1,9 +1,11 @@
 use bearforge_tauri::{FolderInspection, WorkspaceStore};
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
 };
 
 fn git(path: &Path, args: &[&str]) -> String {
@@ -45,6 +47,65 @@ struct Fixture {
     checkout: PathBuf,
     bare: PathBuf,
     head: String,
+}
+
+#[cfg(windows)]
+#[test]
+fn recreation_pause_during_locked_review_creates_no_operation() {
+    let f = Fixture::new();
+    git(&f.bare, &["worktree", "remove", "../../workspace/api"]);
+    let review = f
+        .store
+        .review_checkout_recovery(&f.workspace_id, "api")
+        .unwrap();
+    let cancel = AtomicBool::new(false);
+    let error = f
+        .store
+        .confirm_checkout_recovery(review, &cancel, |phase| {
+            if phase == "Rechecking the reviewed checkout" {
+                cancel.store(true, Ordering::Release);
+            }
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), "checkout_recovery_cancelled");
+    assert!(f.store.list_checkout_recoveries().unwrap().is_empty());
+    assert!(!f.checkout.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn recreation_pause_after_the_checkout_checkpoint_keeps_the_empty_reservation() {
+    let f = Fixture::new();
+    git(&f.bare, &["worktree", "remove", "../../workspace/api"]);
+    let reviewed_registrations = git(&f.bare, &["worktree", "list", "--porcelain"]);
+    let review = f
+        .store
+        .review_checkout_recovery(&f.workspace_id, "api")
+        .unwrap();
+    let cancel = AtomicBool::new(false);
+    let error = f
+        .store
+        .confirm_checkout_recovery(review, &cancel, |phase| {
+            if phase == "Preparing the reviewed checkout" {
+                let operation = f.store.list_checkout_recoveries().unwrap().remove(0);
+                assert!(operation.detail.contains("verify the interrupted checkout"));
+                cancel.store(true, Ordering::Release);
+            }
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), "checkout_recovery_cancelled");
+    assert!(f.checkout.read_dir().unwrap().next().is_none());
+    assert_eq!(
+        git(&f.bare, &["worktree", "list", "--porcelain"]),
+        reviewed_registrations
+    );
+    let operation = f.store.list_checkout_recoveries().unwrap().remove(0);
+    assert!(operation.detail.contains("Resume to recreate the checkout"));
+    f.store
+        .resume_checkout_recovery(&operation.id, &AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(git(&f.checkout, &["rev-parse", "HEAD"]), f.head);
+    assert!(f.store.list_checkout_recoveries().unwrap().is_empty());
 }
 
 impl Fixture {
@@ -110,6 +171,80 @@ impl Fixture {
 }
 
 #[test]
+fn recreation_review_respects_loose_ref_case_aliases_on_the_repository_filesystem() {
+    let f = Fixture::new();
+    git(&f.bare, &["worktree", "remove", "../../workspace/api"]);
+    let refs = f.bare.join("refs/heads");
+    fs::write(refs.join("main"), format!("{}\n", f.head)).unwrap();
+    let aliases = refs.join("MAIN").is_file();
+    if !aliases {
+        git(&f.bare, &["branch", "MAIN", "main"]);
+    }
+    git(
+        &f.bare,
+        &["worktree", "add", "--detach", "../../external", "main"],
+    );
+    fs::write(
+        f.bare.join("worktrees/external/HEAD"),
+        "ref: refs/heads/MAIN\n",
+    )
+    .unwrap();
+
+    let review = f
+        .store
+        .review_checkout_recovery(&f.workspace_id, "api")
+        .unwrap();
+    let summary = review.summary();
+    assert_eq!(summary.expected_head.as_deref(), Some(f.head.as_str()));
+    assert!(
+        summary
+            .registrations
+            .iter()
+            .any(|row| row.registration.branch.as_deref() == Some("MAIN"))
+    );
+    assert_eq!(
+        summary
+            .blockers
+            .iter()
+            .any(|reason| reason.contains("existing registration")),
+        aliases,
+        "{:?}",
+        summary.blockers
+    );
+}
+
+#[test]
+fn recreation_review_blocks_admin_metadata_without_a_gitdir_backlink() {
+    let f = Fixture::new();
+    git(
+        &f.checkout,
+        &[
+            "update-ref",
+            "--create-reflog",
+            "refs/worktree/recovery-private",
+            "HEAD",
+        ],
+    );
+    let hold = f.root.join("original-checkout");
+    fs::rename(&f.checkout, &hold).unwrap();
+    let admin = f.bare.join("worktrees/api");
+    let private_ref = admin.join("refs/worktree/recovery-private");
+    let private_log = admin.join("logs/refs/worktree/recovery-private");
+    let saved_ref = fs::read(&private_ref).unwrap();
+    let saved_log = fs::read(&private_log).unwrap();
+    fs::remove_file(admin.join("gitdir")).unwrap();
+
+    let error = f
+        .store
+        .review_checkout_recovery(&f.workspace_id, "api")
+        .unwrap_err();
+    assert!(error.to_string().contains("incomplete"), "{error}");
+    assert_eq!(fs::read(private_ref).unwrap(), saved_ref);
+    assert_eq!(fs::read(private_log).unwrap(), saved_log);
+    assert_eq!(fs::read_to_string(hold.join("tracked")).unwrap(), "seed");
+}
+
+#[test]
 fn recreation_review_is_offline_read_only_and_rejects_changed_facts() {
     let f = Fixture::new();
     git(&f.bare, &["worktree", "remove", "../../workspace/api"]);
@@ -129,6 +264,39 @@ fn recreation_review_is_offline_read_only_and_rejects_changed_facts() {
         "{summary:?}"
     );
     assert!(summary["registrations"].as_array().unwrap().is_empty());
+    #[cfg(windows)]
+    assert!(reviewed.can_confirm());
+    #[cfg(not(windows))]
+    {
+        assert!(!reviewed.can_confirm());
+        assert!(
+            summary["confirmationUnavailable"]
+                .as_str()
+                .unwrap()
+                .contains("original checkout")
+        );
+        let before = git(&f.bare, &["worktree", "list", "--porcelain"]);
+        let confirmation = f
+            .store
+            .review_checkout_recovery(&f.workspace_id, "api")
+            .unwrap();
+        let error = f
+            .store
+            .confirm_checkout_recovery(confirmation, &AtomicBool::new(false), |_| {
+                panic!("blocked confirmation reached a repair phase")
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), "checkout_recovery_blocked");
+        assert!(error.to_string().contains("original checkout"));
+        assert!(f.store.list_checkout_recoveries().unwrap().is_empty());
+        assert!(
+            fs::read_dir(f.checkout.parent().unwrap())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert_eq!(git(&f.bare, &["worktree", "list", "--porcelain"]), before);
+    }
     assert!(
         summary["cannotRecover"]
             .as_array()
@@ -137,7 +305,7 @@ fn recreation_review_is_offline_read_only_and_rejects_changed_facts() {
             .any(|entry| entry.as_str().unwrap().contains("untracked"))
     );
     assert!(!f.checkout.exists());
-    assert!(f.store.list_worktree_add_operations().unwrap().is_empty());
+    assert!(f.store.list_checkout_recoveries().unwrap().is_empty());
     assert_eq!(fs::read(&registry).unwrap(), original_registry);
     assert_eq!(git(&f.bare, &["rev-parse", "refs/heads/main"]), f.head);
     f.store.recheck_checkout_recovery(&reviewed).unwrap();
@@ -350,6 +518,60 @@ fn recreation_review_preserves_locked_and_ambiguous_registrations() {
     assert_eq!(git(&moved, &["rev-parse", private_ref]), before_private);
 }
 
+#[cfg(not(windows))]
+#[test]
+fn unix_keeps_early_checkout_recovery_records_inspectable_without_resuming_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let workspace = root.join("workspace");
+    let checkout = workspace.join("api");
+    let pending = data.join("operations/pending");
+    fs::create_dir_all(&checkout).unwrap();
+    fs::create_dir_all(&pending).unwrap();
+    let id = "00000000-0000-4000-8000-0000000000a1";
+    let stage_name = format!(".bearforge-recreate-{id}-fixture");
+    let stage = workspace.join(&stage_name);
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("keep"), b"reserved").unwrap();
+    fs::write(checkout.join("keep"), b"existing").unwrap();
+    let journal = pending.join(format!("recreate-{id}.json"));
+    let identity = serde_json::json!({"volume": 1, "file": 2, "created": 0});
+    let store = WorkspaceStore::new(data);
+    let cancel = AtomicBool::new(false);
+
+    for phase in [
+        serde_json::json!({"kind": "planned"}),
+        serde_json::json!({"kind": "reserved", "reservation": {"name": stage_name, "identity": identity}}),
+        serde_json::json!({"kind": "attaching", "identity": identity}),
+    ] {
+        let record = serde_json::to_vec(&serde_json::json!({
+            "version": 1, "id": id, "workspace_id": "workspace", "repository_id": "api",
+            "registry_digest": "1".repeat(64), "data_identity": identity,
+            "workspace_path": workspace, "workspace_identity": identity,
+            "storage_identity": identity, "bare_identity": identity,
+            "branch": "main", "head": "1".repeat(40), "registrations": [], "phase": phase,
+        }))
+        .unwrap();
+        fs::write(&journal, &record).unwrap();
+        let operations = store.list_checkout_recoveries().unwrap();
+        assert_eq!(operations.len(), 1);
+        let operation = &operations[0];
+        assert!(!operation.can_resume);
+        assert!(operation.detail.contains("original checkout"));
+        assert_eq!(operation.destination.as_deref(), Some(checkout.as_path()));
+        let error = store
+            .resume_checkout_recovery(id, &cancel, |_| panic!("blocked record advanced"))
+            .unwrap_err();
+        assert_eq!(error.code(), "checkout_recovery_blocked");
+        assert!(error.to_string().contains("original checkout"));
+        assert_eq!(fs::read(&journal).unwrap(), record);
+        assert_eq!(fs::read(stage.join("keep")).unwrap(), b"reserved");
+        assert_eq!(fs::read(checkout.join("keep")).unwrap(), b"existing");
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn recreation_keeps_its_reservation_and_resumes_without_replacing_user_files() {
     let f = Fixture::new();
@@ -364,6 +586,18 @@ fn recreation_keeps_its_reservation_and_resumes_without_replacing_user_files() {
     );
     let reflog = f.bare.join("logs/refs/heads/private-history");
     let original_reflog = fs::read(&reflog).unwrap();
+    git(
+        &f.bare,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "independent",
+            "../../independent",
+            "main",
+        ],
+    );
+    let independent = f.root.join("independent");
     let cancel = AtomicBool::new(false);
     let review = || {
         f.store
@@ -505,6 +739,23 @@ fn recreation_keeps_its_reservation_and_resumes_without_replacing_user_files() {
         assert_eq!(err.code(), "checkout_recovery_cancelled", "{label}: {err}");
         assert_eq!(git(&f.checkout, &["rev-parse", "HEAD"]), f.head);
     }
+    for worktree in [&f.checkout, &independent] {
+        git(
+            worktree,
+            &[
+                "-c",
+                "user.name=Recovery fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "work after verification",
+            ],
+        );
+    }
+    let updated_checkout = git(&f.checkout, &["rev-parse", "HEAD"]);
+    let updated_independent = git(&independent, &["rev-parse", "HEAD"]);
     fs::write(f.checkout.join("new-work"), "preserve").unwrap();
     cancel.store(false, Ordering::Release);
     fresh()
@@ -514,8 +765,107 @@ fn recreation_keeps_its_reservation_and_resumes_without_replacing_user_files() {
     assert_eq!(fs::read(&registry_file).unwrap(), registry);
     assert_eq!(fs::read(reflog).unwrap(), original_reflog);
     assert_eq!(git(&f.bare, &["rev-parse", tmp_ref]), f.head);
+    assert_eq!(git(&f.checkout, &["rev-parse", "HEAD"]), updated_checkout);
+    assert_eq!(
+        git(&independent, &["rev-parse", "HEAD"]),
+        updated_independent
+    );
     assert_eq!(
         fs::read_to_string(f.checkout.join("new-work")).unwrap(),
         "preserve"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn recreation_resolves_case_collisions_before_publishing_its_reservation() {
+    let f = Fixture::new();
+    git(&f.bare, &["worktree", "remove", "../../workspace/api"]);
+    let review = f
+        .store
+        .review_checkout_recovery(&f.workspace_id, "api")
+        .unwrap();
+    let cancel = AtomicBool::new(false);
+    let error = f
+        .store
+        .confirm_checkout_recovery(review, &cancel, |phase| {
+            if phase == "Publishing the checkout reservation" {
+                cancel.store(true, Ordering::Release);
+            }
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), "checkout_recovery_cancelled");
+    let operation = f.store.list_checkout_recoveries().unwrap().remove(0);
+    let journal = f
+        .store
+        .data_dir()
+        .join("operations/pending")
+        .join(format!("recreate-{}.json", operation.id));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    let reservation = f
+        .checkout
+        .parent()
+        .unwrap()
+        .join(record["phase"]["reservation"]["name"].as_str().unwrap());
+    let case_probe = reservation.join("CASE-probe");
+    fs::write(&case_probe, b"").unwrap();
+    let case_sensitive = !reservation.join("case-probe").exists();
+    fs::remove_file(case_probe).unwrap();
+    if case_sensitive {
+        return;
+    }
+
+    // Model a pending reservation whose reviewed tree turns out to collide
+    // on the checkout filesystem. Git can store this tree without first
+    // having to materialize both paths on Windows.
+    let blob = git(&f.bare, &["rev-parse", "main:tracked"]);
+    let mut tree_bytes = Vec::new();
+    for name in ["Report.txt", "report.txt"] {
+        tree_bytes.extend_from_slice(format!("100644 {name}\0").as_bytes());
+        for offset in (0..blob.len()).step_by(2) {
+            tree_bytes.push(u8::from_str_radix(&blob[offset..offset + 2], 16).unwrap());
+        }
+    }
+    let tree_file = tempfile::NamedTempFile::new_in(&f.bare).unwrap();
+    fs::write(tree_file.path(), tree_bytes).unwrap();
+    let tree = git(
+        &f.bare,
+        &[
+            "hash-object",
+            "-w",
+            "-t",
+            "tree",
+            tree_file.path().file_name().unwrap().to_str().unwrap(),
+        ],
+    );
+    let head = git(
+        &f.bare,
+        &[
+            "-c",
+            "user.name=Recovery fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit-tree",
+            &tree,
+            "-p",
+            &f.head,
+            "-m",
+            "case collision",
+        ],
+    );
+    git(&f.bare, &["update-ref", "refs/heads/main", &head]);
+    record["head"] = serde_json::json!(head);
+    fs::write(&journal, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    cancel.store(false, Ordering::Release);
+    let error = f
+        .store
+        .resume_checkout_recovery(&operation.id, &cancel, |_| {})
+        .unwrap_err();
+    assert!(error.to_string().contains("collide"), "{error}");
+    assert!(!f.checkout.exists());
+    assert!(reservation.is_dir());
+    assert!(fs::read_dir(&reservation).unwrap().next().is_none());
+    assert!(!journal.exists());
 }

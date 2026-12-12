@@ -30,6 +30,184 @@ fn register_workspace(store: &WorkspaceStore, folder: &Path) -> String {
 }
 
 #[test]
+fn advisory_scan_checks_the_displayed_folder_before_opening_current_locations() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(root.join("data"));
+    let workspace = root.join("workspace");
+    let workspace_id = register_workspace(&store, &workspace);
+    let storage = root.join("storage");
+    fs::create_dir(&storage).unwrap();
+    store
+        .confirm_bare_storage(store.review_bare_storage(&storage).unwrap())
+        .unwrap();
+    let cancel = AtomicBool::new(false);
+    for (scope, saved) in [
+        (AdvisoryScope::Workspace(&workspace_id), workspace),
+        (AdvisoryScope::Storage, storage),
+    ] {
+        let scan = store
+            .scan_path_advisories_at(scope, &saved, &cancel)
+            .unwrap();
+        assert!(scan.advisories.is_empty());
+        fs::remove_dir(&saved).unwrap();
+        let error = store
+            .scan_path_advisories_at(scope, &root.join("previous"), &cancel)
+            .unwrap_err();
+        assert_eq!(error.code(), "advisory_folder_changed");
+    }
+}
+
+fn supports_distinct_case_names(folder: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+            FileCaseSensitiveInfo, SetFileInformationByHandle,
+        };
+
+        if let Ok(handle) = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder)
+        {
+            let mode = FILE_CASE_SENSITIVE_INFO { Flags: 1 };
+            // This test owns the empty directory and starts with no open Git metadata.
+            unsafe {
+                SetFileInformationByHandle(
+                    handle.as_raw_handle(),
+                    FileCaseSensitiveInfo,
+                    (&raw const mode).cast(),
+                    std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+                );
+            }
+        }
+    }
+    let lower = folder.join("case-probe");
+    let upper = folder.join("CASE-PROBE");
+    fs::create_dir(&lower).unwrap();
+    let distinct = fs::create_dir(&upper).is_ok();
+    if distinct {
+        fs::remove_dir(upper).unwrap();
+    }
+    fs::remove_dir(lower).unwrap();
+    distinct
+}
+
+#[test]
+fn advisory_scan_respects_case_distinct_folders_and_checkout_backlinks() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(root.join("data"));
+    let workspace = root.join("workspace");
+    let id = register_workspace(&store, &workspace);
+    let storage = root.join("storage");
+    fs::create_dir(&storage).unwrap();
+    if !supports_distinct_case_names(&workspace) || !supports_distinct_case_names(&storage) {
+        eprintln!("Skipping case-distinct advisory fixture on a case-insensitive filesystem.");
+        return;
+    }
+    store
+        .confirm_bare_storage(store.review_bare_storage(&storage).unwrap())
+        .unwrap();
+
+    let seed = root.join("seed");
+    git(&root, &["init", "-q", "--initial-branch=main", "seed"]);
+    git(
+        &seed,
+        &[
+            "-c",
+            "user.name=Bearforge test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ],
+    );
+    let cancel = AtomicBool::new(false);
+    store
+        .confirm_clone(store.review_clone(&seed, "api").unwrap(), &cancel, |_| {})
+        .unwrap();
+    store
+        .confirm_worktree_add(
+            store.review_worktree_add(&id, "api", "main").unwrap(),
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+    git(&workspace, &["init", "-q", "API"]);
+    git(&storage, &["init", "-q", "--bare", "API.git"]);
+    let bare = storage.join("api.git");
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "outside",
+            "../../workspace/linked",
+            "main",
+        ],
+    );
+    let linked = workspace.join("linked");
+    let impostor = workspace.join("LINKED");
+    fs::create_dir(&impostor).unwrap();
+    fs::hard_link(linked.join(".git"), impostor.join(".git")).unwrap();
+
+    let worktrees = store
+        .scan_path_advisories(AdvisoryScope::Workspace(&id), &cancel)
+        .unwrap();
+    let repositories = store
+        .scan_path_advisories(AdvisoryScope::Storage, &cancel)
+        .unwrap();
+    let observed = worktrees
+        .advisories
+        .into_iter()
+        .map(|item| (item.path, item.kind))
+        .collect::<Vec<_>>();
+    let observed_bare = repositories
+        .advisories
+        .into_iter()
+        .map(|item| (item.path, item.kind))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (observed, observed_bare),
+        (
+            vec![
+                (workspace.join("API"), AdvisoryKind::UnmanagedClone),
+                (linked, AdvisoryKind::UnmanagedLinkedWorktree),
+            ],
+            vec![(storage.join("API.git"), AdvisoryKind::UnregisteredBare)],
+        )
+    );
+
+    fs::rename(workspace.join("api"), root.join("retained-checkout")).unwrap();
+    fs::write(workspace.join("api"), "ordinary file at the saved path").unwrap();
+    let replaced_checkout = store
+        .scan_path_advisories(AdvisoryScope::Workspace(&id), &cancel)
+        .unwrap();
+    assert!(replaced_checkout.advisories.iter().any(|item| {
+        item.path == workspace.join("API") && item.kind == AdvisoryKind::UnmanagedClone
+    }));
+
+    fs::rename(bare, root.join("retained-repository.git")).unwrap();
+    fs::write(storage.join("api.git"), "ordinary file at the saved path").unwrap();
+    let replaced_bare = store
+        .scan_path_advisories(AdvisoryScope::Storage, &cancel)
+        .unwrap();
+    assert!(!replaced_bare.inaccessible, "{replaced_bare:?}");
+    assert_eq!(replaced_bare.advisories.len(), 1);
+    assert_eq!(replaced_bare.advisories[0].path, storage.join("API.git"));
+    assert_eq!(
+        replaced_bare.advisories[0].kind,
+        AdvisoryKind::UnregisteredBare
+    );
+}
+
+#[test]
 fn scans_direct_git_repositories_without_claiming_folders_or_touching_user_state() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
@@ -192,6 +370,35 @@ fn scans_direct_git_repositories_without_claiming_folders_or_touching_user_state
     assert_eq!(fs::read(ordinary.join("untracked")).unwrap(), b"untracked");
     assert_eq!(fs::read(ordinary.join("ignored")).unwrap(), b"ignored");
     assert_eq!(git(&manual, &["rev-parse", "HEAD"]), manual_head);
+
+    #[cfg(windows)]
+    {
+        let linked_alias = workspace.join("LINKED");
+        if linked_alias.is_dir() {
+            fs::write(
+                bare.join("worktrees/linked/gitdir"),
+                format!("{}\n", linked_alias.join(".git").display()),
+            )
+            .unwrap();
+            fs::rename(workspace.join("api"), workspace.join("case-rename")).unwrap();
+            fs::rename(workspace.join("case-rename"), workspace.join("API")).unwrap();
+            fs::rename(&bare, storage.join("case-rename")).unwrap();
+            fs::rename(storage.join("case-rename"), storage.join("API.git")).unwrap();
+
+            let workspace_aliases = store
+                .scan_path_advisories(AdvisoryScope::Workspace(&id), &cancel)
+                .unwrap();
+            assert_eq!(workspace_aliases.advisories, rows);
+            let storage_aliases = store
+                .scan_path_advisories(AdvisoryScope::Storage, &cancel)
+                .unwrap();
+            assert_eq!(storage_aliases.advisories.len(), 2);
+            assert!(storage_aliases.advisories.iter().any(|item| {
+                item.kind == AdvisoryKind::OriginChanged
+                    && item.repository_id.as_deref() == Some("api")
+            }));
+        }
+    }
 }
 
 #[test]
@@ -272,4 +479,150 @@ fn nested_workspace_keeps_its_scan_boundary_after_a_unicode_case_rename() {
         .scan_path_advisories(AdvisoryScope::Workspace(&id), &AtomicBool::new(false))
         .unwrap();
     assert!(scan.advisories.is_empty(), "{scan:?}");
+}
+
+#[test]
+fn advisory_checkout_metadata_must_describe_the_scanned_checkout() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(root.join("data"));
+    let workspace = root.join("workspace");
+    let id = register_workspace(&store, &workspace);
+    git(&workspace, &["init", "-q", "redirected"]);
+    git(&workspace, &["init", "-q", "verified"]);
+    git(&workspace, &["init", "-q", "override"]);
+    git(
+        &workspace.join("redirected"),
+        &["config", "core.worktree", "../.."],
+    );
+    git(
+        &workspace.join("verified"),
+        &["config", "core.worktree", ".."],
+    );
+    let override_checkout = workspace.join("override");
+    git(
+        &override_checkout,
+        &["config", "extensions.worktreeConfig", "true"],
+    );
+    git(
+        &override_checkout,
+        &[
+            "config",
+            "--file",
+            ".git/config.worktree",
+            "core.worktree",
+            "../..",
+        ],
+    );
+
+    let scan = store
+        .scan_path_advisories(AdvisoryScope::Workspace(&id), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(scan.advisories.len(), 1, "{scan:?}");
+    assert_eq!(scan.advisories[0].kind, AdvisoryKind::UnmanagedClone);
+    assert_eq!(scan.advisories[0].path, workspace.join("verified"));
+}
+
+#[test]
+fn advisory_scans_a_separate_gitdir_only_inside_the_workspace() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(root.join("data"));
+    let workspace = root.join("workspace");
+    let id = register_workspace(&store, &workspace);
+    git(&root, &["init", "-q", "--initial-branch=main", "seed"]);
+    git(
+        &root.join("seed"),
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ],
+    );
+    fs::create_dir(workspace.join("metadata")).unwrap();
+    git(
+        &root,
+        &[
+            "clone",
+            "-q",
+            "--separate-git-dir",
+            "workspace/metadata/local.git",
+            "seed",
+            "workspace/separate",
+        ],
+    );
+    git(
+        &root,
+        &[
+            "clone",
+            "-q",
+            "--separate-git-dir",
+            "outside-metadata",
+            "seed",
+            "workspace/outside",
+        ],
+    );
+    fs::rename(root.join("outside-metadata/HEAD"), root.join("kept-head")).unwrap();
+    git(&workspace, &["init", "-q"]);
+    git(
+        &workspace,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "../seed",
+            "module",
+        ],
+    );
+    let gitfile = workspace.join("separate/.git");
+    let before = fs::read(&gitfile).unwrap();
+
+    let scan = store
+        .scan_path_advisories(AdvisoryScope::Workspace(&id), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(scan.advisories.len(), 1, "{scan:?}");
+    assert_eq!(scan.advisories[0].kind, AdvisoryKind::UnmanagedClone);
+    assert_eq!(scan.advisories[0].path, workspace.join("separate"));
+    assert!(!scan.inaccessible, "{scan:?}");
+    assert_eq!(fs::read(gitfile).unwrap(), before);
+}
+
+#[test]
+fn advisory_scans_infer_repository_mode_at_conventional_locations() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(root.join("data"));
+    let workspace = root.join("workspace");
+    let id = register_workspace(&store, &workspace);
+    let storage = root.join("storage");
+    fs::create_dir(&storage).unwrap();
+    store
+        .confirm_bare_storage(store.review_bare_storage(&storage).unwrap())
+        .unwrap();
+    git(&workspace, &["init", "-q", "ordinary"]);
+    let ordinary = workspace.join("ordinary");
+    git(&ordinary, &["config", "--unset", "core.bare"]);
+    git(&storage, &["init", "--bare", "-q", "manual.git"]);
+    let bare = storage.join("manual.git");
+    git(&bare, &["config", "--unset", "core.bare"]);
+    let cancel = AtomicBool::new(false);
+
+    let checkouts = store
+        .scan_path_advisories(AdvisoryScope::Workspace(&id), &cancel)
+        .unwrap();
+    let bares = store
+        .scan_path_advisories(AdvisoryScope::Storage, &cancel)
+        .unwrap();
+    assert_eq!(checkouts.advisories.len(), 1, "{checkouts:?}");
+    assert_eq!(checkouts.advisories[0].kind, AdvisoryKind::UnmanagedClone);
+    assert_eq!(checkouts.advisories[0].path, ordinary);
+    assert_eq!(bares.advisories.len(), 1, "{bares:?}");
+    assert_eq!(bares.advisories[0].kind, AdvisoryKind::UnregisteredBare);
+    assert_eq!(bares.advisories[0].path, bare);
 }

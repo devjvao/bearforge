@@ -1,5 +1,7 @@
 mod journal;
 
+use journal::check_cancel;
+
 use serde::Serialize;
 use std::{
     fmt, fs, io,
@@ -14,6 +16,14 @@ use crate::{
     state::{Registry, valid_repository_id},
     storage::{self, DirectoryIdentity, OpenDirectory},
     workspace::overlaps,
+};
+
+const CONFIRMATION_UNAVAILABLE: Option<&str> = if cfg!(windows) {
+    None
+} else {
+    Some(
+        "Automatic recreation cannot keep the verified folders in place on this platform. Restore the original checkout at its saved path or review a backup.",
+    )
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -42,6 +52,8 @@ pub struct CheckoutRecoverySummary {
     pub observed_detached: bool,
     pub registrations: Vec<CheckoutRecoveryRegistration>,
     pub blockers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation_unavailable: Option<&'static str>,
     pub preserves: Vec<&'static str>,
     pub cannot_recover: Vec<&'static str>,
 }
@@ -68,6 +80,7 @@ impl CheckoutRecoveryReview {
 
     pub fn can_confirm(&self) -> bool {
         self.summary.blockers.is_empty()
+            && self.summary.confirmation_unavailable.is_none()
             && self.summary.expected_head.is_some()
             && self.summary.observed_path.is_none()
     }
@@ -89,6 +102,20 @@ impl WorkspaceStore {
         workspace_id: &str,
         repository_id: &str,
     ) -> Result<CheckoutRecoveryReview, WorkspaceError> {
+        self.review_checkout_recovery_cancellable(
+            workspace_id,
+            repository_id,
+            &AtomicBool::new(false),
+        )
+    }
+
+    fn review_checkout_recovery_cancellable(
+        &self,
+        workspace_id: &str,
+        repository_id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<CheckoutRecoveryReview, WorkspaceError> {
+        check_cancel(cancel)?;
         if !valid_repository_id(repository_id) {
             return Err(WorkspaceError::new(
                 "checkout_recovery_unavailable",
@@ -141,11 +168,7 @@ impl WorkspaceStore {
         })?;
         let git = Git::find()
             .ok_or_else(|| WorkspaceError::new("git_unavailable", "Git is unavailable."))?;
-        let cancel = AtomicBool::new(false);
-        if !git
-            .is_standalone_repository(&bare.path, true, &cancel)
-            .map_err(git_error)?
-        {
+        if !git_probe(git.is_standalone_repository_at(&bare, true, cancel), cancel)? {
             return Err(git_error(
                 "The saved bare repository is unavailable or its Git metadata is invalid.",
             ));
@@ -156,13 +179,12 @@ impl WorkspaceStore {
         let nested_git = bare.path.join(".git");
         let nested_metadata = recovery_path_exists(&nested_git)?;
         let (expected_head, branch_issue) =
-            match git.recovery_local_branch_tip(&bare.path, &member.branch, &cancel) {
+            match git.recovery_local_branch_tip(&bare.path, &member.branch, cancel) {
                 Ok(head) => (head, None),
                 Err(error) => (None, Some(error)),
             };
-        let registrations = git
-            .recovery_registrations(&bare.path, &cancel)
-            .map_err(git_error)?;
+        check_cancel(cancel)?;
+        let registrations = git_probe(git.recovery_registrations(&bare.path, cancel), cancel)?;
         let mut summary = CheckoutRecoverySummary {
             workspace_id: workspace_id.to_owned(),
             repository_id: repository_id.to_owned(),
@@ -179,6 +201,7 @@ impl WorkspaceStore {
             observed_detached: false,
             registrations: Vec::with_capacity(registrations.len()),
             blockers: Vec::new(),
+            confirmation_unavailable: CONFIRMATION_UNAVAILABLE,
             preserves: vec![
                 "Recreation would use the saved local branch and keep its surviving commits, refs, and reflogs in the verified bare repository.",
                 "If you have the original checkout, restore it to its saved path to preserve its working files and Git registration. A checkout found at a different path needs separate identity verification.",
@@ -189,6 +212,7 @@ impl WorkspaceStore {
             ],
         };
         for mut registration in registrations {
+            check_cancel(cancel)?;
             let at_saved_path = Git::same_advisory_path(&registration.path, &summary.saved_path)
                 .map_err(git_error)?;
             registration.stale |= at_saved_path && !occupied;
@@ -211,6 +235,7 @@ impl WorkspaceStore {
         }
         let mut other_workspace_at_path = false;
         for (id, record) in &registry.workspaces {
+            check_cancel(cancel)?;
             if id == workspace_id {
                 continue;
             }
@@ -242,16 +267,18 @@ impl WorkspaceStore {
             &bare,
             occupied,
             other_workspace_at_path,
-            &cancel,
+            cancel,
             &mut summary,
-        );
+        )?;
         if summary.blockers.is_empty()
             && let Some(head) = &summary.expected_head
-            && let Err(error) = checkout_constraints(&git, &bare.path, &workspace.path, head, false)
+            && let Err(error) =
+                checkout_constraints(&git, &bare.path, &workspace.path, head, cancel)
         {
             summary.blockers.push(error);
         }
 
+        check_cancel(cancel)?;
         for (requested, directory) in [
             (self.data_dir(), &data),
             (workspace.path.as_path(), &workspace),
@@ -290,19 +317,28 @@ impl WorkspaceStore {
         &self,
         reviewed: &CheckoutRecoveryReview,
     ) -> Result<(), WorkspaceError> {
+        self.recheck_checkout_recovery_cancellable(reviewed, &AtomicBool::new(false))
+    }
+
+    fn recheck_checkout_recovery_cancellable(
+        &self,
+        reviewed: &CheckoutRecoveryReview,
+        cancel: &AtomicBool,
+    ) -> Result<(), WorkspaceError> {
+        check_cancel(cancel)?;
         if !reviewed.summary.blockers.is_empty() {
             return Err(WorkspaceError::new(
                 "checkout_recovery_blocked",
                 "Resolve the recovery blockers and review the checkout again.",
             ));
         }
-        let current = self
-            .review_checkout_recovery(
-                &reviewed.summary.workspace_id,
-                &reviewed.summary.repository_id,
-            )
-            .map_err(|_| stale_review())?;
-        if current != *reviewed {
+        let current = self.review_checkout_recovery_cancellable(
+            &reviewed.summary.workspace_id,
+            &reviewed.summary.repository_id,
+            cancel,
+        );
+        check_cancel(cancel)?;
+        if current.map_err(|_| stale_review())? != *reviewed {
             return Err(stale_review());
         }
         Ok(())
@@ -316,7 +352,7 @@ fn inspect_registrations(
     other_workspace_at_path: bool,
     cancel: &AtomicBool,
     summary: &mut CheckoutRecoverySummary,
-) {
+) -> Result<(), WorkspaceError> {
     let mut saved = summary.registrations.iter().filter(|row| row.at_saved_path);
     let exact = saved.next();
     let ambiguous = saved.next().is_some();
@@ -325,8 +361,8 @@ fn inspect_registrations(
     } else if occupied {
         if let Some(row) = exact.filter(|row| {
             !other_workspace_at_path && !row.registration.stale && !row.registration.incomplete
-        }) && let Ok(branch) =
-            git.verified_recovery_branch(&summary.saved_path, &bare.path, cancel)
+        }) && let Ok(checkout) = storage::open_directory(&summary.saved_path)
+            && let Ok(branch) = git.verified_recovery_branch_at(&checkout, bare, cancel)
             && branch == row.registration.branch
         {
             summary.observed_detached = branch.is_none();
@@ -344,9 +380,31 @@ fn inspect_registrations(
         summary.blockers.push("Git still registers the missing checkout. Locate the original checkout and preserve its registrations and private history for separate recovery.".into());
     }
 
+    check_cancel(cancel)?;
+    let reserved = git.recovery_branch_reservations(
+        bare,
+        &summary.expected_branch,
+        summary
+            .registrations
+            .iter()
+            .filter_map(|row| row.registration.branch.as_deref()),
+        cancel,
+    );
+    check_cancel(cancel)?;
+    let reserved = match reserved {
+        Ok(reserved) => reserved,
+        Err(error) => {
+            summary.blockers.push(error);
+            return Ok(());
+        }
+    };
     for row in &summary.registrations {
+        check_cancel(cancel)?;
         let registration = &row.registration;
-        let same_branch = registration.branch.as_deref() == Some(summary.expected_branch.as_str());
+        let same_branch = registration
+            .branch
+            .as_deref()
+            .is_some_and(|branch| reserved.contains(branch));
         if (same_branch || row.at_saved_path) && registration.locked {
             summary.blockers.push(format!(
                 "The Git registration at {} is locked and requires separate resolution.",
@@ -368,7 +426,11 @@ fn inspect_registrations(
             .iter()
             .any(|row| row.registration.branch.is_none())
     {
-        match Git::recovery_branch_reserved_by_operation(&bare.path, &summary.expected_branch) {
+        match Git::recovery_branch_reserved_by_operation(
+            &bare.path,
+            &summary.expected_branch,
+            cancel,
+        ) {
             Ok(false) => (),
             Ok(true) => summary.blockers.push(
                 "An in-progress Git operation in another worktree reserves the saved branch."
@@ -377,6 +439,7 @@ fn inspect_registrations(
             Err(error) => summary.blockers.push(error),
         }
     }
+    check_cancel(cancel)
 }
 
 fn stale_review() -> WorkspaceError {
@@ -391,16 +454,25 @@ fn checkout_constraints(
     bare: &Path,
     workspace: &Path,
     head: &str,
-    allow_filesystem_probe: bool,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
-    git.validate_recovery_checkout_config(bare)?;
+    git.validate_recovery_checkout_config(bare, cancel)?;
     if let Some(reason) =
-        git.checkout_path_conflict(bare, workspace, head, allow_filesystem_probe)?
+        git.checkout_path_conflict_cancellable(bare, workspace, head, false, cancel)?
     {
         return Err(reason);
     }
+    checkout_pointer_constraints(git, bare, head, cancel)
+}
+
+fn checkout_pointer_constraints(
+    git: &Git,
+    bare: &Path,
+    head: &str,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     if !matches!(
-        git.pointer_checkout(bare, head)?,
+        git.pointer_checkout_cancellable(bare, head, cancel)?,
         crate::PointerCheckout::None
     ) {
         return Err("The saved commit contains Git LFS pointers. Review the required assets separately before recreating the checkout.".into());
@@ -417,6 +489,11 @@ fn recovery_path_exists(path: &Path) -> Result<bool, WorkspaceError> {
             format!("Could not inspect {} ({error}).", path.display()),
         )),
     }
+}
+
+fn git_probe<T>(result: Result<T, String>, cancel: &AtomicBool) -> Result<T, WorkspaceError> {
+    check_cancel(cancel)?;
+    result.map_err(git_error)
 }
 
 fn git_error(error: impl Into<String>) -> WorkspaceError {

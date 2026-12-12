@@ -16,7 +16,7 @@ import { createAdvisorySession } from './advisory-session.mjs';
 import { bindAdvisoryView } from './advisory-view.mjs';
 import { createDriftRecoverySession } from './drift-recovery-session.mjs';
 import { backupGuidance, bindDriftRecoveryView, canLocateOriginal, canReviewMissingCheckout, canReviewRegistryBackup } from './drift-recovery-view.mjs';
-import { loadRepositoryLibrary, setRecoveryBackupOpener, setRepositoryWorkspaceOpener } from './repository-library.mjs';
+import { loadRepositoryLibrary, setRecoveryBackupOpener, setRepositoryStorageIssue, setRepositoryWorkspaceOpener } from './repository-library.mjs';
 import { createWorkspaceSession, displayFolder, messageFor, needsAttention, pathIssueSummary, pathIssueTitle, workspaceLibrary } from './workspace-session.mjs';
 
 const elements = Object.fromEntries([...document.querySelectorAll('[id]')].map(element => [element.id, element]));
@@ -36,9 +36,19 @@ const driftReview = createDriftRecoverySession(invoke, render, async review => {
   if (result === undefined) throw new Error(repairs.state.feedback || 'Could not start the reviewed repair.');
 });
 const renderDriftReview = bindDriftRecoveryView(elements, driftReview, {
+  active: () => repairs.state.requestId !== null,
+  pending: target => {
+    const { operations, operationsLoading, operationsError } = repairs.state;
+    if (!target || operationsLoading || operationsError) return false;
+    const kind = target.kind === 'locate' ? 'relocate' : target.kind;
+    return operations.some(record => record.canResume && record.kind === kind &&
+      record.workspaceId === target.workspaceId &&
+      (record.repositoryId ?? null) === (target.repositoryId ?? null));
+  },
   progress: () => repairs.state.feedback,
   pause: () => repairs.pause(),
   pausing: () => repairs.state.pausing,
+  focusTargets: recoveryFocusTargets,
 });
 const advisoryScan = createAdvisorySession(invoke, renderAdvisories);
 const renderWorkspaceAdvisories = bindAdvisoryView(elements, 'workspace', advisoryScan);
@@ -71,8 +81,15 @@ const additions = createWorktreeAddSession(invoke, render, async (workspaceId, r
 const repairs = createOperationSession('repair', invoke, render, async (workspaceId, repositoryId, succeeded) => {
   await Promise.all([session.loadWorkspaces(), loadRepositoryLibrary(), storage.load()]);
   if (session.state.workspace?.id !== workspaceId) return;
-  if (succeeded && !repositoryId) await session.openRegistered(workspaceId);
-  else await session.refresh();
+  if (succeeded && !repositoryId) {
+    await session.openRegistered(workspaceId);
+    return;
+  }
+  if (succeeded) {
+    attentionOnly = false;
+    preferredWorktree = { workspaceId, repositoryId };
+  }
+  await session.refresh();
 });
 const recovery = bindRecoveryView(elements, clones, additions, imports, session, repairs);
 const renderAdd = bindWorktreeAddView(elements, additions, () => navigate('repositories'));
@@ -190,6 +207,25 @@ function renderWorkspaceCard(workspace) {
   locate.addEventListener('click', () => void driftReview.locate(workspace.id));
   card.append(button, locate);
   return card;
+}
+
+function recoveryFocusTargets(target, succeeded) {
+  const heading = elements[views.find(([view]) => view === visibleView)?.[1]];
+  // A successful repair can close the review before its follow-up reads
+  // replace the card or row. The current view's heading survives that refresh.
+  if (succeeded) return [heading];
+  if (target?.kind === 'locate' && visibleView === 'workspaces' && !session.state.listing) {
+    const card = [...elements['workspace-list'].querySelectorAll('[data-workspace]')]
+      .find(button => button.dataset.workspace === target.workspaceId);
+    return [card, heading];
+  }
+  if (target?.kind === 'recreate' && visibleView === 'detail' &&
+      session.state.workspace?.id === target.workspaceId && !session.state.loading) {
+    const row = [...elements['repository-rows'].rows]
+      .find(item => item.dataset.repository === target.repositoryId);
+    return [row?.querySelector('button'), heading];
+  }
+  return [heading];
 }
 
 function statusKey(row) {
@@ -381,11 +417,17 @@ function renderStorage() {
     tab.disabled = busy;
     elements[section + '-panel'].hidden = !selected;
   }
-  elements['storage-description'].textContent = loading ? 'Checking the storage location…'
-    : readFailed ? 'Could not verify the saved location.'
-    : status?.kind === 'verified' ? 'Verified location'
-    : status?.kind === 'unavailable' ? (status.issue ? pathIssueTitle(status.issue) : 'Storage unavailable')
-    : 'Choose an empty local folder for managed bare repositories.';
+  let description = 'Choose an empty local folder for managed bare repositories.';
+  if (loading) {
+    description = 'Checking the storage location…';
+  } else if (readFailed) {
+    description = 'Could not verify the saved location.';
+  } else if (status?.kind === 'verified') {
+    description = 'Verified location';
+  } else if (status?.kind === 'unavailable') {
+    description = status.issue ? pathIssueTitle(status.issue) : 'Storage unavailable';
+  }
+  elements['storage-description'].textContent = description;
   elements['storage-folder'].hidden = !status?.folder;
   elements['storage-folder'].textContent = status?.folder ? displayFolder(status.folder) : '';
   const detail = status?.issue?.message || status?.detail;
@@ -417,6 +459,7 @@ function renderStorage() {
 
 function renderRepositoryStorage() {
   const { status, loading, readFailed } = storage.state;
+  setRepositoryStorageIssue(readFailed ? null : status?.issue ?? null);
   const needsSetup = readFailed || status?.kind === 'unconfigured' || status?.kind === 'unavailable';
   const checking = loading || (!status && !readFailed);
   elements['clone-repository'].disabled = checking || (!needsSetup && recovery.busy());
@@ -430,11 +473,11 @@ function renderRepositoryStorage() {
 
 function renderAdvisories() {
   const workspace = visibleView === 'detail' && !elements['worktrees-panel'].hidden &&
-    !session.state.openingId && !session.state.workspaceIssue ? session.state.workspace : null;
+    !session.state.openingId && !session.state.workspaceIssue && !session.state.statusError ? session.state.workspace : null;
   const status = storage.state.status;
   const folder = visibleView === 'repositories' && !storage.state.loading && !storage.state.readFailed &&
     status?.kind === 'verified' ? status.folder : null;
-  if (workspace) advisoryScan.setTarget('workspace', workspace.id);
+  if (workspace) advisoryScan.setTarget('workspace', workspace.folder, workspace.id);
   else if (folder) advisoryScan.setTarget('storage', folder);
   else advisoryScan.setTarget(null);
   renderWorkspaceAdvisories(!!workspace);
@@ -475,7 +518,7 @@ function render() {
   renderConnections();
   renderClone();
   renderImport();
-  renderPullRequests(workspace?.id, state.loading ? undefined : state.rows);
+  renderPullRequests(workspace?.id, state.loading || state.statusError ? null : state.rows);
   renderAdvisories();
   renderAdd();
   renderDriftReview();
@@ -491,12 +534,12 @@ function render() {
     renderWorkspaceLabel(elements['workspace-path'], displayFolder(workspace.folder));
     const savedCount = state.workspaces.find(item => item.id === workspace.id)?.worktreeCount;
     const count = state.loading || state.statusError ? savedCount : state.rows.length;
-    const issue = state.workspaceIssue || state.storageIssue;
-    elements['workspace-detail-count'].textContent = count == null ? '' : worktreeLabel(count);
+    const issue = state.detailIssue;
+    elements['workspace-detail-count'].textContent = count === null || count === undefined ? '' : worktreeLabel(count);
     elements['workspace-path-issue'].hidden = !issue;
     elements['workspace-path-issue'].textContent = issue ? pathIssueSummary(issue, issue.asset !== 'workspace') : '';
     elements.refresh.textContent = issue || state.statusError ? 'Check again' : 'Refresh status';
-    elements['locate-open-workspace'].hidden = !canLocateOriginal(state.workspaceIssue);
+    elements['locate-open-workspace'].hidden = !canLocateOriginal(issue);
     elements['locate-open-workspace'].disabled = state.loading || !!state.openingId;
     elements['add-worktree'].disabled = state.loading || !!state.statusError || !!state.storageIssue || recovery.busy();
     elements['status-warning'].hidden = !state.statusError || !!state.workspaceIssue;
@@ -600,9 +643,11 @@ elements['review-storage-backup'].addEventListener('click', () => void driftRevi
 for (const id of ['review-workspace-registry-backup', 'review-storage-registry-backup']) {
   elements[id].addEventListener('click', () => void driftReview.backup('registry'));
 }
-elements['recheck-repositories'].addEventListener('click', () => {
+function recheckRepositories() {
   void Promise.all([loadRepositoryLibrary(), storage.load()]);
-});
+}
+elements['recheck-repositories'].addEventListener('click', recheckRepositories);
+elements['retry-repositories'].addEventListener('click', recheckRepositories);
 elements['confirm-storage'].addEventListener('click', storage.confirm);
 elements['cancel-storage'].addEventListener('click', storage.cancel);
 storageDialog.addEventListener('cancel', event => {

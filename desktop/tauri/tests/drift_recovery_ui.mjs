@@ -9,6 +9,8 @@ test('only relevant path issues expose a recovery review', () => {
   assert.equal(canLocateOriginal({ asset: 'workspace', kind: 'replaced' }), true);
   assert.equal(canLocateOriginal({ asset: 'storage', kind: 'missing' }), false);
   assert.equal(canReviewMissingCheckout({ issue: { asset: 'checkout', kind: 'stale_registration' } }), true);
+  assert.equal(canReviewMissingCheckout({ issue: { asset: 'checkout', kind: 'registration_unverified' } }), true);
+  assert.equal(canReviewMissingCheckout({ issue: { asset: 'checkout', kind: 'status_unavailable' } }), false);
   assert.equal(canReviewMissingCheckout({ issue: { asset: 'checkout', kind: 'branch_changed' } }), false);
   assert.equal(canReviewMissingCheckout({ issue: { asset: 'bare', kind: 'missing' } }), false);
   assert.match(backupGuidance({ asset: 'bare', kind: 'missing' }), /verified backup.*operation journals/i);
@@ -73,6 +75,25 @@ test('a ready recovery review submits its token only once', async () => {
   assert.equal(session.state.target, null);
 });
 
+test('a failed repair revokes the review before discarding its token and keeps the native error', async () => {
+  const review = { workspaceId: 'saved', repositoryId: 'api', token: 'native-review', canConfirm: true };
+  const failure = 'A repository operation is already running.';
+  const revoked = [];
+  const session = createDriftRecoverySession(async (command, args) => {
+    if (command === 'review_missing_checkout') return review;
+    revoked.push([command, args?.token, session.state.review?.token]);
+    throw Error('The review is no longer available.');
+  }, () => {}, async () => { throw { message: failure }; });
+  await session.recreate('saved', 'api');
+  await session.confirm();
+  assert.deepEqual(revoked, [['cancel_recovery_review', 'native-review', 'native-review']]);
+  assert.deepEqual(session.state.review, { ...review, token: null });
+  assert.equal(session.state.error, failure);
+  assert.equal(session.state.applying, false);
+  session.close();
+  assert.equal(revoked.length, 1);
+});
+
 test('closing a review revokes its token even when the response arrives late', async () => {
   const pending = Promise.withResolvers();
   const cancelled = [];
@@ -88,16 +109,101 @@ test('closing a review revokes its token even when the response arrives late', a
   assert.equal(session.state.target, null);
 });
 
-test('a backup review is scoped to the selected asset and stays read-only', async () => {
+test('a native repository backup review matches the repository ID in its evidence', async () => {
+  let response = { scope: 'repository', repositories: [{ repositoryId: 'api' }] };
+  const session = createDriftRecoverySession(async command => {
+    if (command === 'begin_recovery_backup_review') return 'review-request';
+    assert.equal(command, 'choose_recovery_backup');
+    return response;
+  });
+  await session.backup('repository', 'api');
+  assert.equal(session.state.review, response);
+  assert.equal(session.state.error, '');
+
+  session.close();
+  response = { scope: 'repository', repositories: [{ repositoryId: 'other' }] };
+  await session.backup('repository', 'api');
+  assert.equal(session.state.review, null);
+  assert.match(session.state.error, /Could not match the selected recovery target/);
+});
+
+test('even an actionable backup response cannot apply a repair', async () => {
   const calls = [];
+  let applied = false;
   const session = createDriftRecoverySession(async (command, args) => {
     calls.push([command, args]);
+    if (command === 'begin_recovery_backup_review') return 'first';
     return { scope: 'repository', repositoryId: 'api', token: 'unexpected', canConfirm: true };
-  }, () => {}, () => assert.fail('backup review applied a repair'));
+  }, () => {}, () => { applied = true; });
   await session.backup('repository', 'api');
   assert.equal(session.state.review.scope, 'repository');
   await session.confirm();
-  assert.deepEqual(calls, [['choose_recovery_backup', { scope: 'repository', repositoryId: 'api' }]]);
+  assert.equal(applied, false);
+  assert.deepEqual(calls, [
+    ['begin_recovery_backup_review', undefined],
+    ['choose_recovery_backup', { scope: 'repository', repositoryId: 'api', requestId: 'first' }],
+  ]);
+});
+
+test('closing a backup review cancels its worker and ignores its late completion', async () => {
+  const started = Promise.withResolvers();
+  const old = Promise.withResolvers();
+  const cancelled = [];
+  let generation = 0;
+  const current = { scope: 'registry', savedPath: '/data/state.json' };
+  const session = createDriftRecoverySession(async (command, args) => {
+    if (command === 'begin_recovery_backup_review') return String(++generation);
+    if (command === 'cancel_recovery_backup_review') {
+      cancelled.push(args.requestId);
+      return;
+    }
+    if (args.scope === 'storage') {
+      started.resolve(args.requestId);
+      return old.promise;
+    }
+    return current;
+  });
+  const first = session.backup('storage');
+  assert.equal(await started.promise, '1');
+  session.close();
+  await session.backup('registry');
+  old.resolve({ scope: 'storage' });
+  await first;
+  assert.deepEqual(cancelled, ['1']);
+  assert.equal(session.state.review, current);
+  assert.equal(session.state.error, '');
+});
+
+test('closing a backup review while reserving its request skips the old picker', async () => {
+  const reserving = Promise.withResolvers();
+  const oldToken = Promise.withResolvers();
+  const picked = [];
+  const cancelled = [];
+  let generation = 0;
+  const session = createDriftRecoverySession(async (command, args) => {
+    if (command === 'begin_recovery_backup_review') {
+      if (++generation === 1) {
+        reserving.resolve();
+        return oldToken.promise;
+      }
+      return '2';
+    }
+    if (command === 'cancel_recovery_backup_review') {
+      cancelled.push(args.requestId);
+      return;
+    }
+    picked.push(args);
+    return { scope: args.scope };
+  });
+  const first = session.backup('storage');
+  await reserving.promise;
+  session.close();
+  const second = session.backup('registry');
+  oldToken.resolve('1');
+  await Promise.all([first, second]);
+  assert.deepEqual(cancelled, ['1']);
+  assert.deepEqual(picked, [{ scope: 'registry', requestId: '2' }]);
+  assert.equal(session.state.review.scope, 'registry');
 });
 
 test('a structured missing registry error is displayed on Workspaces and Storage', async () => {
@@ -107,7 +213,9 @@ test('a structured missing registry error is displayed on Workspaces and Storage
   const storage = createStorageSession(invoke);
   await Promise.all([workspaces.loadWorkspaces(), storage.load()]);
   assert.equal(workspaces.state.listError, message);
+  assert.equal(workspaces.state.listErrorCode, 'registry_missing');
   assert.equal(storage.state.error, message);
+  assert.equal(storage.state.readErrorCode, 'registry_missing');
   assert.equal(storage.state.readFailed, true);
 });
 
@@ -132,7 +240,7 @@ test('both review dialogs show preservation facts and blockers without confirmat
   const oldDocument = globalThis.document;
   globalThis.document = { createElement: tag => new Element(tag) };
   try {
-    const names = ['dialog', 'title', 'loading', 'error', 'facts', 'close', 'confirm', 'pause'];
+    const names = ['dialog', 'title', 'loading', 'error', 'resume-hint', 'review-status', 'facts', 'close', 'confirm', 'pause'];
     const elements = Object.fromEntries(names.map(name => [`drift-recovery-${name}`, new Element()]));
     const session = { state: {}, confirm() {}, close() { this.state.target = null; } };
     const render = bindDriftRecoveryView(elements, session);
@@ -179,6 +287,21 @@ test('both review dialogs show preservation facts and blockers without confirmat
     assert.match(facts.text, /surviving registration.*Bare refs.*Uncommitted files/i);
     assert.equal(elements['drift-recovery-confirm'].hidden, true);
     assert.equal(facts.children.some(element => element.tagName === 'BUTTON'), false);
+    assert.equal(elements['drift-recovery-review-status'].textContent, 'Review ready. Blockers found.');
+
+    session.state.target = { kind: 'backup', scope: 'storage' };
+    session.state.review = {
+      scope: 'storage', members: [
+        { repositoryId: 'api', workspacePath: '\\\\?\\D:\\Old', path: '\\\\?\\D:\\Old\\api' },
+        { repositoryId: 'frontend', workspaceId: 'workspace-id', path: 'D:\\Other\\frontend' },
+      ],
+    };
+    render();
+    assert.match(facts.text, /Workspace D:\\Old/);
+    assert.match(facts.text, /Workspace workspace-id/);
+    assert.equal(facts.text.includes('\\\\?\\'), false);
+    assert.equal(elements['drift-recovery-review-status'].textContent, 'Review ready.');
+
     elements['drift-recovery-close'].listeners.click();
     render();
     assert.equal(elements['drift-recovery-dialog'].open, false);

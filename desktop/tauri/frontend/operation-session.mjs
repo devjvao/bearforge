@@ -104,7 +104,14 @@ export function createOperationSession(kind, invoke, onChange, reload) {
       clearTimeout(timer);
       state.requestId = null;
       state.pausing = false;
-      await Promise.all([loadOperations(), reload(record.workspaceId, record.repositoryId, completed && !state.failed)]);
+      const succeeded = completed && !state.failed;
+      const reloadRecord = () => reload(record.workspaceId, record.repositoryId, succeeded);
+      if (kind === 'repair') {
+        // Release the review when the native repair has reported its outcome.
+        void Promise.allSettled([loadOperations(), Promise.resolve().then(reloadRecord)]);
+      } else {
+        await Promise.all([loadOperations(), reloadRecord()]);
+      }
     }
   }
 

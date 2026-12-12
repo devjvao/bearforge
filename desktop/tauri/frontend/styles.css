@@ -47,7 +47,7 @@ h1, h2, .path, .row-main, .row-info { overflow-wrap: anywhere; }
 button, input { font: inherit; color: inherit; }
 button { background: none; border: 0; padding: 0; }
 button, wa-button { cursor: pointer; }
-button:disabled, wa-button[disabled] { cursor: default; opacity: .55; }
+button:disabled, wa-button[disabled], .advisory-panel button[aria-disabled="true"] { cursor: default; opacity: .55; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 .sr-only { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 svg.i { flex: none; vertical-align: middle; }
@@ -324,7 +324,10 @@ dialog {
   box-shadow: 0 24px 80px #0005;
 }
 #drift-recovery-dialog { width: min(560px, calc(100% - 24px)); overflow-wrap: anywhere; }
+#drift-recovery-dialog[open] { display: flex; flex-direction: column; overflow: auto; }
 #drift-recovery-dialog > :is(p, div) { margin-top: 12px; }
+#drift-recovery-dialog > :not(#drift-recovery-facts) { flex-shrink: 0; }
+#drift-recovery-facts { min-height: 0; overflow: auto; }
 #drift-recovery-dialog h3 { margin-top: 12px; }
 .drift-recovery-fact-list > div { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 8px; padding: 5px 0; }
 .drift-recovery-fact-list dt { color: var(--muted); }
@@ -519,4 +522,13 @@ wa-button.primary:not([disabled]):hover::part(button), .button.button-primary:no
   .content.catalog-page { padding-block: 9px; }
   #repositories-view > .pagehead { margin-bottom: 8px; }
   #repositories-view .panel-heading { padding-block: 5px; min-height: 34px; }
+}
+
+@media (max-height: 560px) {
+  #repositories-view > #storage-advisories { flex: none; }
+  .content.catalog-page:has(#storage-advisory-rows:not([hidden])) { overflow-y: auto; }
+  #repositories-view:has(#storage-advisory-rows:not([hidden])) { flex: none; }
+  #repositories-view:has(#storage-advisory-rows:not([hidden])) #catalog-rows {
+    max-height: min(34vh, 170px);
+  }
 }

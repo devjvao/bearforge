@@ -1,8 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,13 @@ use crate::{
 const SCHEMA_VERSION: u32 = 1;
 const MAX_STATE: u64 = 2 * 1024 * 1024;
 const STATE_FILE: &str = "state.json";
+const INITIALIZED_FILE: &str = "registry-initialized";
+
+/// Order local observations across native commands in this process.
+pub(crate) fn next_observation_sequence() -> u64 {
+    static NEXT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) struct RegistryLock(File);
 
@@ -191,6 +200,21 @@ impl Registry {
     pub fn read_with_revision(data_dir: &Path) -> Result<(Self, Vec<u8>), WorkspaceError> {
         let Some(bytes) = read_registry_file(&data_dir.join(STATE_FILE)).map_err(storage_error)?
         else {
+            match fs::symlink_metadata(data_dir.join(INITIALIZED_FILE)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Ok(_) => {
+                    return Err(registry_recovery_error(
+                        "registry_missing",
+                        "The workspace registry is missing from initialized application storage.",
+                    ));
+                }
+                Err(_) => {
+                    return Err(registry_recovery_error(
+                        "registry_missing",
+                        "The workspace registry is missing and initialization could not be checked.",
+                    ));
+                }
+            }
             // The journal directory is created only when checkpointing an
             // operation. Its presence survives the retirement of the last record.
             return match storage::check_directory_chain(&data_dir.join("operations/pending")) {
@@ -207,6 +231,22 @@ impl Registry {
                 )),
             };
         };
+        Ok((Self::decode(&bytes)?, bytes))
+    }
+
+    /// Read the registry backing a repair through its verified data directory.
+    pub(crate) fn read_with_revision_open(
+        data: &storage::OpenDirectory,
+    ) -> Result<(Self, Vec<u8>), WorkspaceError> {
+        data.verify_location().map_err(storage_error)?;
+        let file = data
+            .open_regular_file(OsStr::new(STATE_FILE))
+            .map_err(storage_error)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE + 1)
+            .read_to_end(&mut bytes)
+            .map_err(storage_error)?;
+        data.verify_location().map_err(storage_error)?;
         Ok((Self::decode(&bytes)?, bytes))
     }
 
@@ -319,6 +359,20 @@ impl Registry {
         let file = storage::lock_options().open(&path).map_err(storage_error)?;
         storage::require_regular_file(&file.metadata().map_err(storage_error)?)
             .map_err(storage_error)?;
+        Self::try_lock_file(file)
+    }
+
+    pub(crate) fn lock_open(data: &storage::OpenDirectory) -> Result<RegistryLock, WorkspaceError> {
+        data.verify_location().map_err(storage_error)?;
+        let file = data
+            .lock_file(OsStr::new("mutation.lock"))
+            .map_err(storage_error)?;
+        let lock = Self::try_lock_file(file)?;
+        data.verify_location().map_err(storage_error)?;
+        Ok(lock)
+    }
+
+    fn try_lock_file(file: File) -> Result<RegistryLock, WorkspaceError> {
         match file.try_lock() {
             Ok(()) => Ok(RegistryLock(file)),
             Err(TryLockError::WouldBlock) => Err(WorkspaceError::new(
@@ -334,24 +388,54 @@ impl Registry {
         data_dir: &Path,
         verify_folder: impl FnOnce() -> Result<(), WorkspaceError>,
     ) -> Result<(), WorkspaceError> {
-        self.publish_with_sync(data_dir, verify_folder, storage::sync_directory)
+        let data = storage::open_directory(data_dir).map_err(storage_error)?;
+        self.publish_open(&data, verify_folder)
     }
 
-    fn publish_with_sync(
+    pub(crate) fn publish_open<Guard>(
         &self,
-        data_dir: &Path,
-        verify_folder: impl FnOnce() -> Result<(), WorkspaceError>,
-        sync: impl FnOnce(&Path) -> io::Result<()>,
+        data: &storage::OpenDirectory,
+        verify_folder: impl FnOnce() -> Result<Guard, WorkspaceError>,
+    ) -> Result<(), WorkspaceError> {
+        self.publish_with_sync(data, verify_folder, storage::OpenDirectory::sync_entries)
+    }
+
+    fn publish_with_sync<Guard>(
+        &self,
+        data: &storage::OpenDirectory,
+        verify_folder: impl FnOnce() -> Result<Guard, WorkspaceError>,
+        sync: impl FnOnce(&storage::OpenDirectory) -> io::Result<()>,
     ) -> Result<(), WorkspaceError> {
         let bytes = self.encoded()?;
-        let mut file = tempfile::NamedTempFile::new_in(data_dir).map_err(storage_error)?;
-        file.write_all(&bytes).map_err(storage_error)?;
-        file.as_file().sync_all().map_err(storage_error)?;
-        verify_folder()?;
-        file.persist(data_dir.join(STATE_FILE))
-            .map_err(|error| storage_error(error.error))?;
-        sync(data_dir).map_err(storage_error)
+        data.verify_location().map_err(storage_error)?;
+        let mut staged = storage::bound_file::StagedFile::new(data).map_err(storage_error)?;
+        staged.file_mut().write_all(&bytes).map_err(storage_error)?;
+        staged.file_mut().sync_all().map_err(storage_error)?;
+        // Keep verified checkout handles alive through publication and sync.
+        let _verified = verify_folder()?;
+        record_initialization(data).map_err(storage_error)?;
+        staged
+            .publish(data, OsStr::new(STATE_FILE), false)
+            .map_err(storage_error)?;
+        sync(data).map_err(storage_error)
     }
+}
+
+fn record_initialization(data: &storage::OpenDirectory) -> io::Result<()> {
+    data.verify_location()?;
+    let name = OsStr::new(INITIALIZED_FILE);
+    match data.open_regular_file(name) {
+        Ok(_) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut marker = storage::bound_file::StagedFile::new(data)?;
+            marker.file_mut().sync_all()?;
+            marker.publish(data, name, true)?;
+        }
+        Err(error) => return Err(error),
+    }
+    // Make the evidence durable before publishing state. An interruption after
+    // accepting a first write must never make the installation look fresh.
+    data.sync_entries()
 }
 
 fn read_registry_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -429,6 +513,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bound_lock_rejects_replacement_app_data() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("data");
+        fs::create_dir(&path).unwrap();
+        let data = storage::open_directory(&path).unwrap();
+        fs::rename(&path, path.with_extension("original")).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        assert!(Registry::lock_open(&data).is_err());
+        assert!(!path.join("mutation.lock").exists());
+    }
+
+    #[test]
+    fn bound_publication_refuses_replacement_app_data_at_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("data");
+        let moved = path.with_extension("original");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join(STATE_FILE), b"original registry").unwrap();
+        let data = storage::open_directory(&path).unwrap();
+
+        let error = Registry::default()
+            .publish_open(&data, || {
+                fs::rename(&path, &moved).unwrap();
+                fs::create_dir(&path).unwrap();
+                fs::write(path.join(STATE_FILE), b"foreign registry").unwrap();
+                // A path-based publisher could mistake this entry for its stage.
+                let stage = fs::read_dir(&moved)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .find(|name| name != STATE_FILE)
+                    .unwrap();
+                fs::write(path.join(&stage), b"foreign stage").unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+
+        assert_eq!(error.code(), "registry_io");
+        assert_eq!(
+            fs::read(path.join(STATE_FILE)).unwrap(),
+            b"foreign registry"
+        );
+        assert_eq!(
+            fs::read(moved.join(STATE_FILE)).unwrap(),
+            b"original registry"
+        );
+        assert_eq!(fs::read_dir(path).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(moved).unwrap().count(), 1);
+    }
+
+    #[test]
     fn registry_lock_releases_while_a_fork_holds_the_old_descriptor() {
         let dir = tempfile::tempdir().unwrap();
         let lock = Registry::lock(dir.path()).unwrap();
@@ -454,16 +589,32 @@ mod publication_tests {
     use super::*;
 
     #[test]
-    fn registry_publication_reports_a_failed_directory_sync() {
+    fn refused_first_publication_leaves_the_registry_uninitialized() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().canonicalize().unwrap();
+        let error = Registry::default()
+            .publish(&data, || Err(invalid_state("injected failed validation")))
+            .unwrap_err();
+
+        assert_eq!(error.code(), "invalid_registry");
+        let (_, revision) = Registry::read_with_revision(&data).unwrap();
+        assert!(revision.is_empty());
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn registry_publication_reports_a_failed_directory_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let data = storage::open_directory(&path).unwrap();
         let err = Registry::default()
             .publish_with_sync(
                 &data,
                 || Ok(()),
                 |dir| {
-                    assert_eq!(dir, data);
-                    assert!(dir.join(STATE_FILE).is_file());
+                    assert_eq!(dir.path, path);
+                    assert!(dir.path.join(STATE_FILE).is_file());
+                    assert!(dir.path.join(INITIALIZED_FILE).is_file());
                     Err(io::Error::other("injected registry directory sync failure"))
                 },
             )

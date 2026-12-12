@@ -25,6 +25,28 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+pub(crate) fn pending_advisory_destinations(
+    pending: &crate::operation_file::BoundPending<'_>,
+    name: &str,
+    root: &OpenDirectory,
+) -> Result<Vec<(PathBuf, storage::DirectoryIdentity)>, WorkspaceError> {
+    if let Some(id) = import::operation_id(name) {
+        return import::pending_advisory_destinations(pending, name, id, root);
+    }
+    let Some(id) = name
+        .strip_suffix(".json")
+        .filter(|id| crate::state::valid_uuid(id))
+    else {
+        return Ok(Vec::new());
+    };
+    let record: Record = pending.read_record(name)?;
+    record.validate(id)?;
+    Ok(record
+        .pending_advisory_destination(root)
+        .into_iter()
+        .collect())
+}
+
 #[derive(Debug)]
 pub struct CloneReview {
     repository_id: String,
@@ -113,11 +135,16 @@ impl WorkspaceStore {
         check_pending_operations(self.data_dir())?;
         let destination = storage.path.join(format!("{repository_id}.git"));
         if destination_occupied(&registry, repository_id, &destination)? {
-            if let Ok(directory) = storage::open_directory(&destination)
+            if let Some(name) = destination.file_name()
+                && let Ok(directory) = storage.open_child(name)
+                && storage::paths_equal(&directory.path, &destination)
+                && storage.is_current()
                 && Git::find().is_some_and(|git| {
-                    git.is_standalone_repository(&directory.path, true, &AtomicBool::new(false))
+                    git.is_standalone_repository_at(&directory, true, &AtomicBool::new(false))
                         .unwrap_or(false)
                 })
+                && storage.is_current()
+                && directory.is_current()
             {
                 return Err(conflict(format!(
                     "Unregistered bare repository at {}. Choose a different repository ID or use Clone → Local folder to copy it to a new managed destination.",

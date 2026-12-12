@@ -1,6 +1,6 @@
 mod journal;
 
-pub(crate) use journal::Reservation;
+pub(crate) use journal::{Reservation, pending_advisory_checkout};
 
 use crate::{
     WorkspaceError, WorkspaceStore,
@@ -324,7 +324,7 @@ fn review(
     git.verify_managed_origin(&bare.path, origin)
         .map_err(|error| {
             if expected.is_none()
-                && git.managed_origin_matches(&bare.path, origin, &AtomicBool::new(false))
+                && git.managed_origin_matches_at(&bare, origin, &AtomicBool::new(false))
                     == Ok(false)
             {
                 return git_error(format!(
@@ -339,7 +339,7 @@ fn review(
     let destination = selected.path.join(repository_id);
     if exists(&destination)? {
         let advisory = if expected.is_none() {
-            occupied_checkout_advisory(registry, &storage_root, &destination, git)
+            occupied_checkout_advisory(registry, &selected, &storage_root, &destination, git)
         } else {
             None
         };
@@ -973,6 +973,7 @@ fn require_vacant(path: &Path) -> Result<(), WorkspaceError> {
 
 fn occupied_checkout_advisory(
     registry: &Registry,
+    workspace: &OpenDirectory,
     storage_root: &OpenDirectory,
     destination: &Path,
     git: &Git,
@@ -986,6 +987,7 @@ fn occupied_checkout_advisory(
     }
     inspect_workspace_child(
         registry,
+        workspace,
         Some(storage_root),
         &checkout,
         git,

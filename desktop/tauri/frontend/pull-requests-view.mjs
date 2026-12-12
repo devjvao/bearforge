@@ -8,12 +8,15 @@ function textElement(tag, text, cls) {
 }
 
 export function pullRequestBranchNote(observation, checkout) {
-  if (!checkout || observation.observedAt == null || !observation.branch) return '';
+  const { observedAt, branch, checkoutObservation: verified } = observation;
+  if (!checkout || observedAt === null || observedAt === undefined || !branch) return '';
+  const started = checkout.checkoutObservationStarted;
+  if (!Number.isSafeInteger(started) || !Number.isSafeInteger(verified) || started <= verified) return '';
   if (checkout.detached) {
-    return `Observed for ${observation.branch}. The checkout now has a detached HEAD.`;
+    return `Observed for ${branch}. The checkout now has a detached HEAD.`;
   }
-  if (checkout.branch && checkout.branch !== observation.branch) {
-    return `Observed for ${observation.branch}. The checkout is now on ${checkout.branch}.`;
+  if (checkout.branch && checkout.branch !== branch) {
+    return `Observed for ${branch}. The checkout is now on ${checkout.branch}.`;
   }
   return '';
 }
@@ -63,7 +66,8 @@ function renderObservation(row, open) {
   section.className = 'pr-repository';
   const heading = document.createElement('header');
   heading.append(textElement('h3',row.repositoryId));
-  const date = row.observedAt == null ? null : new Date(row.observedAt * 1000);
+  const { observedAt } = row;
+  const date = observedAt === null || observedAt === undefined ? null : new Date(observedAt * 1000);
   if (date && Number.isFinite(date.getTime())) {
     const time = textElement('time','Observed ' + date.toLocaleString(),'subtle');
     time.dateTime = date.toISOString();
@@ -107,7 +111,7 @@ export function bindPullRequestsView(e, prs, connections, openConnections) {
       checkoutRows = [];
       prs.reset(id || null);
     }
-    if (statusRows) checkoutRows = statusRows;
+    if (statusRows !== undefined) checkoutRows = statusRows;
     e['worktrees-tab'].setAttribute('aria-pressed',String(!active));
     e['pr-tab'].setAttribute('aria-pressed',String(active));
     e['worktrees-panel'].hidden = active;
@@ -142,7 +146,7 @@ export function bindPullRequestsView(e, prs, connections, openConnections) {
     }
     if (state.result && (resultChanged || lastCheckoutRows !== checkoutRows)) {
       lastCheckoutRows = checkoutRows;
-      const byRepository = new Map(checkoutRows.map(row => [row.id, row]));
+      const byRepository = new Map((checkoutRows ?? []).map(row => [row.id, row]));
       for (const [index, row] of state.result.rows.entries()) {
         const note = e['pr-rows'].children[index].querySelector('.pr-branch-note');
         note.textContent = pullRequestBranchNote(row, byRepository.get(row.repositoryId));

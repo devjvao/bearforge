@@ -495,9 +495,11 @@
       </dialog>
       <dialog id="drift-recovery-dialog" aria-labelledby="drift-recovery-title">
         <h2 id="drift-recovery-title">Review recovery</h2>
+        <p id="drift-recovery-review-status" class="sr-only" role="status" aria-atomic="true"></p>
+        <div id="drift-recovery-facts" role="region" aria-label="Review details" tabindex="0" hidden></div>
         <p id="drift-recovery-loading" class="subtle" role="status" hidden></p>
         <p id="drift-recovery-error" class="notice" role="alert" hidden></p>
-        <div id="drift-recovery-facts" hidden></div>
+        <p id="drift-recovery-resume-hint" class="subtle" role="status" hidden>Resume the pending repair under Operations and recovery.</p>
         <div class="dialog-actions">
           <button type="button" id="drift-recovery-close" class="button" autofocus>Close</button>
           <button type="button" id="drift-recovery-confirm" class="button button-primary" hidden></button>

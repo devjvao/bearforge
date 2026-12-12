@@ -2,7 +2,7 @@ use crate::{
     WorkspaceError, WorkspaceStore,
     connections::{Connection, ConnectionStore, ProviderPullRequest},
     git::Git,
-    state::Registry,
+    state::{Registry, next_observation_sequence},
     storage,
 };
 use serde::Serialize;
@@ -23,6 +23,8 @@ pub struct WorkspacePullRequests {
 pub struct PullRequestObservation {
     pub repository_id: String,
     pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout_observation: Option<u64>,
     pub observed_at: u64,
     pub pull_requests: Vec<ProviderPullRequest>,
     pub error: Option<String>,
@@ -133,16 +135,17 @@ impl WorkspaceStore {
                             .into(),
                     );
                 }
-                Ok(prs)
+                Ok((prs, next_observation_sequence()))
             })();
             check_cancellation(cancelled)?;
-            let (pull_requests, error) = match result {
-                Ok(prs) => (prs, None),
-                Err(error) => (vec![], Some(error)),
+            let (pull_requests, checkout_observation, error) = match result {
+                Ok((prs, checkout_observation)) => (prs, Some(checkout_observation), None),
+                Err(error) => (vec![], None, Some(error)),
             };
             rows.push(PullRequestObservation {
                 repository_id: id,
                 branch,
+                checkout_observation,
                 observed_at: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()

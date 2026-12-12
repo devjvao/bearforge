@@ -2,6 +2,7 @@ use super::{Git, ref_case};
 use std::{
     io::{self, BufRead, BufReader, Read},
     path::Path,
+    sync::atomic::AtomicBool,
 };
 
 struct Collision(Vec<u8>, Vec<u8>);
@@ -14,6 +15,24 @@ impl Git {
         commit: &str,
         allow_probe: bool,
     ) -> Result<Option<String>, String> {
+        self.checkout_path_conflict_cancellable(
+            bare,
+            workspace,
+            commit,
+            allow_probe,
+            &AtomicBool::new(false),
+        )
+    }
+
+    pub(crate) fn checkout_path_conflict_cancellable(
+        &self,
+        bare: &Path,
+        workspace: &Path,
+        commit: &str,
+        allow_probe: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>, String> {
+        Self::check_read_cancel(cancel)?;
         let sensitive = ref_case::case_sensitive(workspace);
         if sensitive == Some(true) {
             return Ok(None);
@@ -31,15 +50,17 @@ impl Git {
             commit,
             "--",
         ]);
-        let (status, collision, _) = Self::read_command_with(command, "ls-tree", None, |reader| {
-            scan_paths(BufReader::new(reader), crate::git::OUTPUT_LIMIT as usize)
-        })?;
+        let (status, collision, _) =
+            Self::read_command_with_mutation_cancel(command, "ls-tree", cancel, |reader| {
+                scan_paths(BufReader::new(reader), crate::git::OUTPUT_LIMIT as usize)
+            })?;
         if !status.success() {
             return Err(format!("Git ls-tree failed ({status})."));
         }
         let Some(Collision(a, b)) = collision else {
             return Ok(None);
         };
+        Self::check_read_cancel(cancel)?;
         if sensitive.is_none() {
             // Some filesystems cannot be classified read-only for an empty
             // workspace. Only journaled execution may create a temporary probe.

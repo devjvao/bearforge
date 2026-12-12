@@ -40,6 +40,27 @@ fn reviews_without_writes_and_reopens_the_saved_location() {
 }
 
 #[test]
+fn losing_registry_after_storage_configuration_requires_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("app");
+    let store = WorkspaceStore::new(app.clone());
+    save(&store, &directory(temp.path(), "saved"));
+    let candidate = directory(temp.path(), "candidate");
+    let reviewed = store.review_bare_storage(&candidate).unwrap();
+    let registry = app.join("state.json");
+    fs::rename(&registry, temp.path().join("registry-backup.json")).unwrap();
+
+    let fresh = WorkspaceStore::new(app);
+    assert_eq!(fresh.bare_storage().unwrap_err().code(), "registry_missing");
+    assert_eq!(
+        fresh.confirm_bare_storage(reviewed).unwrap_err().code(),
+        "registry_missing"
+    );
+    assert!(!registry.exists());
+    assert_eq!(fs::read_dir(candidate).unwrap().count(), 0);
+}
+
+#[test]
 fn legacy_registry_is_unconfigured_without_being_rewritten() {
     let temp = tempfile::tempdir().unwrap();
     let data = directory(temp.path(), "app");
@@ -118,6 +139,61 @@ fn unavailable_setting_retains_its_saved_path_until_the_original_returns() {
         matches!(store.bare_storage().unwrap(), BareStorageStatus::Verified { folder } if folder == target)
     );
     assert_eq!(fs::read(state).unwrap(), saved);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn storage_observation_distinguishes_access_failure_from_a_readable_replacement() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = WorkspaceStore::new(temp.path().join("app"));
+    let target = directory(temp.path(), "bare");
+    save(&store, &target);
+    let state = store.data_dir().join("state.json");
+    let before = fs::read(&state).unwrap();
+    let native_path = CString::new(target.as_os_str().as_bytes()).unwrap();
+
+    let check_read_only = || {
+        let original = fs::metadata(&target).unwrap().permissions();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o500)).unwrap();
+        // Test effective credentials because privileged users can bypass mode bits.
+        let denied = unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                native_path.as_ptr(),
+                libc::W_OK,
+                libc::AT_EACCESS,
+            )
+        } != 0;
+        let cause = denied.then(std::io::Error::last_os_error);
+        let status = store.bare_storage();
+        fs::set_permissions(&target, original).unwrap();
+        (status.unwrap(), cause)
+    };
+
+    let (status, cause) = check_read_only();
+    if let Some(cause) = cause {
+        let BareStorageStatus::Unavailable { issue, .. } = status else {
+            panic!("storage without write access was reported usable");
+        };
+        assert_eq!(issue.kind, bearforge_tauri::PathIssueKind::Inaccessible);
+        assert!(issue.message.contains("writable"), "{}", issue.message);
+        assert!(
+            issue.message.contains(&cause.to_string()),
+            "{}",
+            issue.message
+        );
+    }
+
+    fs::rename(&target, temp.path().join("retained")).unwrap();
+    fs::create_dir(&target).unwrap();
+    let (status, _) = check_read_only();
+    let BareStorageStatus::Unavailable { issue, .. } = status else {
+        panic!("replacement storage was reported usable");
+    };
+    assert_eq!(issue.kind, bearforge_tauri::PathIssueKind::Replaced);
+    assert_eq!(fs::read(state).unwrap(), before);
 }
 
 #[test]

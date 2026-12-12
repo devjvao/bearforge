@@ -1,7 +1,9 @@
 use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use serde::Serialize;
@@ -10,10 +12,14 @@ use crate::{
     WorkspaceError, WorkspaceStore,
     bare_storage::check_pending_operations,
     git::{Git, RecoveryRegistration},
-    state::{Registry, WorkspaceRecord},
+    state::{Registry, WorkspaceRecord, valid_repository_id},
     storage::{self, DirectoryIdentity, OpenDirectory},
     workspace::{overlaps, physical_location},
 };
+
+mod metadata;
+
+const CANCELED: &str = "The backup review was canceled.";
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +75,16 @@ impl WorkspaceStore {
         repository_id: &str,
         candidate: &Path,
     ) -> Result<RecoveryBackupReview, WorkspaceError> {
+        self.review_repository_backup_with_cancel(repository_id, candidate, &AtomicBool::new(false))
+    }
+
+    pub fn review_repository_backup_with_cancel(
+        &self,
+        repository_id: &str,
+        candidate: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<RecoveryBackupReview, WorkspaceError> {
+        check_cancel(cancel)?;
         let (registry, revision) = Registry::read_with_revision(self.data_dir())?;
         if registry.repository_record(repository_id).is_none() {
             return Err(unavailable("Choose a registered bare repository."));
@@ -86,11 +102,12 @@ impl WorkspaceStore {
             directory.path.clone(),
             identity.map(|id| *id == directory.identity),
         );
-        check_folder_claims(self.data_dir(), &registry, &directory, &mut review)?;
+        check_folder_claims(self.data_dir(), &registry, &directory, &mut review, cancel)?;
         for id in registry
             .repository_ids()
             .filter(|id| id.as_str() != repository_id)
         {
+            check_cancel(cancel)?;
             let claimed_path = saved.folder.join(format!("{id}.git"));
             if overlaps(&claimed_path, &directory.path)
                 || registry.repository_identity(id) == Some(&directory.identity)
@@ -112,8 +129,9 @@ impl WorkspaceStore {
             repository_id,
             Some(&directory),
             Git::find().as_ref(),
-        );
-        review.finish_folder_review(self, &directory, &revision)?;
+            cancel,
+        )?;
+        review.finish_folder_review(self, &directory, &revision, cancel)?;
         Ok(review)
     }
 
@@ -121,6 +139,15 @@ impl WorkspaceStore {
         &self,
         candidate: &Path,
     ) -> Result<RecoveryBackupReview, WorkspaceError> {
+        self.review_storage_backup_with_cancel(candidate, &AtomicBool::new(false))
+    }
+
+    pub fn review_storage_backup_with_cancel(
+        &self,
+        candidate: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<RecoveryBackupReview, WorkspaceError> {
+        check_cancel(cancel)?;
         let (registry, revision) = Registry::read_with_revision(self.data_dir())?;
         let saved = registry
             .bare_storage
@@ -133,9 +160,19 @@ impl WorkspaceStore {
             directory.path.clone(),
             Some(saved.identity == directory.identity),
         );
-        check_folder_claims(self.data_dir(), &registry, &directory, &mut review)?;
-        review.inspect_storage(&registry, Some(&directory));
-        review.finish_folder_review(self, &directory, &revision)?;
+        check_folder_claims(self.data_dir(), &registry, &directory, &mut review, cancel)?;
+        review.inspect_storage(&registry, Some(&directory), cancel)?;
+        match storage::open_writable_local_directory(&directory.path) {
+            Ok(writable)
+                if writable.identity == directory.identity
+                    && storage::paths_equal(&writable.path, &directory.path) => {}
+            Ok(_) => return Err(stale()),
+            Err(_) => review.blockers.push(
+                "The selected storage folder could not be verified as a writable local directory. Check its access before returning it to the saved path."
+                    .into(),
+            ),
+        }
+        review.finish_folder_review(self, &directory, &revision, cancel)?;
         Ok(review)
     }
 
@@ -143,6 +180,15 @@ impl WorkspaceStore {
         &self,
         candidate: &Path,
     ) -> Result<RecoveryBackupReview, WorkspaceError> {
+        self.review_registry_backup_with_cancel(candidate, &AtomicBool::new(false))
+    }
+
+    pub fn review_registry_backup_with_cancel(
+        &self,
+        candidate: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<RecoveryBackupReview, WorkspaceError> {
+        check_cancel(cancel)?;
         let parent = candidate
             .parent()
             .ok_or_else(|| unavailable("Choose a registry backup file."))?;
@@ -178,6 +224,7 @@ impl WorkspaceStore {
             );
         }
         for (workspace_id, workspace) in &registry.workspaces {
+            check_cancel(cancel)?;
             if let Err(reason) = verified_workspace(workspace) {
                 review.blockers.push(format!(
                     "Workspace {workspace_id} at {} requires separate verification. {reason}",
@@ -192,9 +239,9 @@ impl WorkspaceStore {
             }
         }
         if let Some(directory) = storage.as_ref() {
-            check_folder_claims(&data, &registry, directory, &mut review)?;
+            check_folder_claims(&data, &registry, directory, &mut review, cancel)?;
         }
-        review.inspect_storage(&registry, storage.as_ref());
+        review.inspect_storage(&registry, storage.as_ref(), cancel)?;
         let active = Registry::read_with_revision(&data);
         if active.as_ref().is_ok_and(|(_, bytes)| !bytes.is_empty()) {
             review.blockers.push("The active registry is readable. Preserve it and review any differences before replacing it.".into());
@@ -221,11 +268,13 @@ impl WorkspaceStore {
         if review.has_blockers() {
             review.guidance.push("Keep the active registry file and operation records together. Resolve the reported blockers before using this backup.".into());
         } else {
+            review.guidance.push("Close all Bearforge instances and recheck the active registry and operations/pending folder. Stop if the active registry is now readable or any pending operation record has appeared.".into());
             review.guidance.push(format!(
-                "Close Bearforge, preserve any existing registry under a separate name, then copy the reviewed backup to {}. Reopen Bearforge and check saved workspaces and storage.",
+                "After those checks, preserve any existing registry under a separate name, then copy the reviewed backup to {}. Reopen Bearforge and check saved workspaces and storage.",
                 review.saved_path.display()
             ));
         }
+        check_cancel(cancel)?;
         Ok(review)
     }
 }
@@ -270,9 +319,17 @@ impl RecoveryBackupReview {
         }
     }
 
-    fn inspect_storage(&mut self, registry: &Registry, selected: Option<&OpenDirectory>) {
+    fn inspect_storage(
+        &mut self,
+        registry: &Registry,
+        selected: Option<&OpenDirectory>,
+        cancel: &AtomicBool,
+    ) -> Result<(), WorkspaceError> {
+        check_cancel(cancel)?;
         let git = Git::find();
+        let mut accounted = BTreeSet::new();
         for id in registry.repository_ids() {
+            check_cancel(cancel)?;
             let filename = format!("{id}.git");
             let observed_path = selected.map(|root| root.path.join(&filename)).or_else(|| {
                 registry
@@ -281,9 +338,112 @@ impl RecoveryBackupReview {
                     .map(|saved| saved.folder.join(&filename))
             });
             let observed = observed_path.as_deref().unwrap_or_else(|| Path::new(""));
-            let bare = selected.and_then(|_| storage::open_directory(observed).ok());
-            self.inspect_repository(registry, observed, id, bare.as_ref(), git.as_ref());
+            let bare = selected.and_then(|root| root.open_child(OsStr::new(&filename)).ok());
+            if let Some(bare) = &bare {
+                accounted.insert(bare.identity.clone());
+            }
+            self.inspect_repository(registry, observed, id, bare.as_ref(), git.as_ref(), cancel)?;
         }
+        if let Some(selected) = selected
+            && (matches!(self.scope, BackupScope::Registry)
+                || !storage::paths_equal(&selected.path, &self.saved_path))
+        {
+            self.inspect_unregistered_storage(registry, selected, &accounted, cancel)?;
+        }
+        check_cancel(cancel)
+    }
+
+    fn inspect_unregistered_storage(
+        &mut self,
+        registry: &Registry,
+        selected: &OpenDirectory,
+        accounted: &BTreeSet<DirectoryIdentity>,
+        cancel: &AtomicBool,
+    ) -> Result<(), WorkspaceError> {
+        check_cancel(cancel)?;
+        let unresolved =
+            "Could not check the selected storage folder for other worktree registrations.";
+        let Ok(entries) = fs::read_dir(&selected.path) else {
+            self.blockers.push(unresolved.into());
+            return Ok(());
+        };
+        let registry_restore = matches!(self.scope, BackupScope::Registry);
+        for entry in entries {
+            check_cancel(cancel)?;
+            let Ok(entry) = entry else {
+                self.blockers.push(unresolved.into());
+                break;
+            };
+            let name = entry.file_name();
+            let leaf = Path::new(&name);
+            if !leaf.extension().is_some_and(|extension| {
+                storage::paths_equal(Path::new(extension), Path::new("git"))
+            }) {
+                continue;
+            }
+            let repository_id = leaf.file_stem().and_then(OsStr::to_str).map(|id| {
+                if cfg!(windows) {
+                    id.to_ascii_lowercase()
+                } else {
+                    id.to_owned()
+                }
+            });
+            if registry_restore && !repository_id.as_deref().is_some_and(valid_repository_id) {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
+                continue;
+            }
+            let Ok(bare) = selected.open_child(&name) else {
+                self.blockers.push(format!(
+                    "Could not verify worktree registration dependencies at {}.",
+                    selected.path.join(&name).display()
+                ));
+                continue;
+            };
+            if accounted.contains(&bare.identity) {
+                continue;
+            }
+            let paths = Git::backup_unregistered_checkout_paths(&bare, cancel);
+            check_cancel(cancel)?;
+            let Ok(paths) = paths else {
+                self.blockers.push(format!(
+                    "Could not verify worktree registrations in the unregistered repository at {}. Review its checkout dependencies before restoring this backup.",
+                    bare.path.display()
+                ));
+                continue;
+            };
+            let Some(first) = paths.first() else {
+                continue;
+            };
+            if registry_restore {
+                let Some(repository_id) = repository_id.as_deref() else {
+                    continue;
+                };
+                for (workspace_id, workspace) in &registry.workspaces {
+                    check_cancel(cancel)?;
+                    if !workspace.members.contains_key(repository_id)
+                        && let Some(blocker) = omitted_membership(
+                            workspace_id,
+                            workspace,
+                            repository_id,
+                            &bare,
+                            paths.iter().map(PathBuf::as_path),
+                            cancel,
+                        )?
+                    {
+                        self.blockers.push(blocker);
+                    }
+                }
+            } else {
+                self.blockers.push(format!(
+                    "The unregistered repository at {} has a worktree registration at {}. Review its checkout dependencies before returning storage to the saved path.",
+                    bare.path.display(),
+                    first.display()
+                ));
+            }
+        }
+        check_cancel(cancel)
     }
 
     fn inspect_repository(
@@ -293,7 +453,9 @@ impl RecoveryBackupReview {
         repository_id: &str,
         bare: Option<&OpenDirectory>,
         git: Option<&Git>,
-    ) {
+        cancel: &AtomicBool,
+    ) -> Result<(), WorkspaceError> {
+        check_cancel(cancel)?;
         let saved_path = registry
             .bare_storage
             .as_ref()
@@ -315,7 +477,6 @@ impl RecoveryBackupReview {
             Some(false) => repository.blockers.push("The selected bare repository has a different directory identity. Review this copy separately.".into()),
             None => repository.blockers.push("The original bare repository identity could not be verified.".into()),
         }
-        let cancel = AtomicBool::new(false);
         let inspection = (|| {
             let bare = bare.ok_or("The selected bare repository directory is unavailable.")?;
             let git = git.ok_or("Git is unavailable.")?;
@@ -324,18 +485,50 @@ impl RecoveryBackupReview {
                     "The selected bare repository resolved to an unexpected path.".to_owned(),
                 );
             }
-            if !git.is_standalone_repository(&bare.path, true, &cancel)? {
+            if !git.is_standalone_repository_at(bare, true, cancel)? {
                 return Err("The selected directory could not be verified as a standalone bare Git repository.".into());
             }
-            check_object_store(&bare.path)?;
-            let records = git.recovery_registrations(&bare.path, &cancel)?;
+            let ref_storage = git.verified_recovery_ref_storage_at(bare, cancel)?;
+            metadata::verify_stores(bare, ref_storage.as_deref(), cancel)?;
+            let origin = registry
+                .repository_origin(repository_id)
+                .map(|origin| git.managed_origin_matches_at(bare, origin, cancel));
+            match origin {
+                Some(Ok(true)) => (),
+                Some(Ok(false)) => repository.blockers.push(
+                    "The selected bare repository's origin does not match the saved origin."
+                        .into(),
+                ),
+                _ => repository.blockers.push(
+                    "The selected bare repository's origin could not be verified against the saved origin."
+                        .into(),
+                ),
+            }
+            check_cancel(cancel).map_err(|_| CANCELED.to_owned())?;
+            let records = git.backup_registrations(bare, &repository.saved_path, cancel)?;
             Ok((git, bare, records))
         })();
+        check_cancel(cancel)?;
         if let Err(reason) = &inspection {
             repository.blockers.push(reason.clone());
         }
+        let first_member = self.members.len();
         for (workspace_id, workspace) in &registry.workspaces {
+            check_cancel(cancel)?;
             let Some(member) = workspace.members.get(repository_id) else {
+                if matches!(self.scope, BackupScope::Registry)
+                    && let Ok((_, bare, records)) = &inspection
+                    && let Some(blocker) = omitted_membership(
+                        workspace_id,
+                        workspace,
+                        repository_id,
+                        bare,
+                        records.iter().map(|record| record.path.as_path()),
+                        cancel,
+                    )?
+                {
+                    repository.blockers.push(blocker);
+                }
                 continue;
             };
             let mut evidence = MemberEvidence {
@@ -359,7 +552,7 @@ impl RecoveryBackupReview {
                         workspace,
                         records,
                         &mut evidence,
-                        &cancel,
+                        cancel,
                     ) {
                         evidence.blockers.push(reason);
                     }
@@ -368,12 +561,32 @@ impl RecoveryBackupReview {
             }
             self.members.push(evidence);
         }
+        if !matches!(self.scope, BackupScope::Registry)
+            && let Ok((_, bare, records)) = &inspection
+            && !storage::paths_equal(&bare.path, &repository.saved_path)
+        {
+            let members = &self.members[first_member..];
+            for record in records {
+                check_cancel(cancel)?;
+                if !members.iter().any(|member| {
+                    member.blockers.is_empty()
+                        && Git::same_advisory_path(&record.path, &member.path).unwrap_or(false)
+                }) {
+                    repository.blockers.push(format!(
+                        "The worktree registration at {} could depend on the selected bare repository. Review this registration separately before moving the repository.",
+                        record.path.display()
+                    ));
+                }
+            }
+        }
+        check_cancel(cancel)?;
         if bare.is_some_and(|directory| !directory_still_matches(directory)) {
             repository
                 .blockers
                 .push("The selected bare repository changed during review. Check it again.".into());
         }
         self.repositories.push(repository);
+        check_cancel(cancel)
     }
 
     fn check_pending(&mut self, data: &Path) {
@@ -399,7 +612,9 @@ impl RecoveryBackupReview {
         store: &WorkspaceStore,
         directory: &OpenDirectory,
         revision: &[u8],
+        cancel: &AtomicBool,
     ) -> Result<(), WorkspaceError> {
+        check_cancel(cancel)?;
         if !directory_still_matches(directory)
             || Registry::read_with_revision(store.data_dir())?.1 != revision
         {
@@ -425,7 +640,7 @@ impl RecoveryBackupReview {
         } else {
             self.guidance.push("Preserve the selected folder and existing checkouts while reviewing the reported blockers. Prefer a verified backup with surviving history before considering a new clone.".into());
         }
-        Ok(())
+        check_cancel(cancel)
     }
 
     fn check_vacant_destination(&mut self, original_volume: u64) {
@@ -462,21 +677,42 @@ impl RecoveryBackupReview {
     }
 }
 
-fn check_object_store(bare: &Path) -> Result<(), String> {
-    let info = bare.join("objects/info");
-    match storage::check_directory_chain(&info) {
-        Ok(()) => (),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err("The selected Git object directory could not be verified.".into()),
-    }
-    for file in ["alternates", "http-alternates"] {
-        match fs::symlink_metadata(info.join(file)) {
-            Ok(_) => return Err("The selected repository references an alternate object store. Verify a self-contained backup before restoring it.".into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(_) => return Err("The selected Git object directory could not be verified.".into()),
+fn omitted_membership<'a>(
+    workspace_id: &str,
+    workspace: &WorkspaceRecord,
+    repository_id: &str,
+    bare: &OpenDirectory,
+    paths: impl Iterator<Item = &'a Path>,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, WorkspaceError> {
+    let checkout = workspace.folder.join(repository_id);
+    let message = || {
+        format!(
+            "The backup may have a missing workspace membership for {repository_id} in workspace {workspace_id}. Check the Git registration at {} before restoring the registry.",
+            checkout.display()
+        )
+    };
+    let mut registered = false;
+    for path in paths {
+        check_cancel(cancel)?;
+        if Git::same_advisory_path(path, &checkout).unwrap_or(false) {
+            return Ok(Some(message()));
         }
+        registered = true;
     }
-    Ok(())
+    if !registered {
+        return Ok(None);
+    }
+    // Check the known checkout's pointer for a folder spelling alias without
+    // opening the path supplied by an unclaimed registration.
+    let linked_bare = verified_workspace(workspace)
+        .ok()
+        .and_then(|workspace| workspace.open_child(OsStr::new(repository_id)).ok())
+        .and_then(|checkout| Git::worktree_bare_hint(&checkout).ok().flatten());
+    check_cancel(cancel)?;
+    Ok(linked_bare
+        .is_some_and(|linked| Git::same_advisory_path(&linked, &bare.path).unwrap_or(false))
+        .then(message))
 }
 
 fn inspect_member(
@@ -490,18 +726,24 @@ fn inspect_member(
 ) -> Result<(), String> {
     evidence.expected_head =
         git.recovery_local_branch_tip(&bare.path, &evidence.expected_branch, cancel)?;
-    if evidence.expected_head.is_none() {
+    if let Some(head) = &evidence.expected_head {
+        if let Err(reason) = git.verify_backup_reachable_objects(bare, head, cancel) {
+            evidence.blockers.push(reason);
+        }
+    } else {
         evidence.blockers.push(
             "The selected bare repository has no verified commit for the saved branch.".into(),
         );
     }
     for record in records {
+        check_cancel(cancel).map_err(|_| CANCELED)?;
         if Git::same_advisory_path(&record.path, &evidence.path)?
             || record.branch.as_ref() == Some(&evidence.expected_branch)
         {
             evidence.registrations.push(record.clone());
         }
     }
+    check_cancel(cancel).map_err(|_| CANCELED)?;
     let matches: Vec<_> = evidence
         .registrations
         .iter()
@@ -527,8 +769,10 @@ fn inspect_member(
             .push("More than one registration claims the saved branch.".into());
     }
     let workspace = verified_workspace(workspace)?;
-    let observed_branch =
-        git.verified_backup_branch(&evidence.path, &bare.path, saved_bare, cancel)?;
+    let checkout = workspace
+        .open_child(OsStr::new(&evidence.repository_id))
+        .map_err(|_| "The saved checkout could not be verified.")?;
+    let observed_branch = git.verified_backup_branch(&checkout, bare, saved_bare, cancel)?;
     evidence.observed_branch.clone_from(&observed_branch);
     if observed_branch == registered.branch {
         evidence.observed_head.clone_from(&registered.head);
@@ -550,7 +794,9 @@ fn check_folder_claims(
     registry: &Registry,
     candidate: &OpenDirectory,
     review: &mut RecoveryBackupReview,
+    cancel: &AtomicBool,
 ) -> Result<(), WorkspaceError> {
+    check_cancel(cancel)?;
     let data = physical_location(data).map_err(folder_error)?;
     if overlaps(&data, &candidate.path) {
         review
@@ -558,6 +804,7 @@ fn check_folder_claims(
             .push("The selected folder overlaps Bearforge's application storage.".into());
     }
     for workspace in registry.workspaces.values() {
+        check_cancel(cancel)?;
         let overlap = |folder: &Path, identity: &DirectoryIdentity| {
             *identity == candidate.identity || overlaps(folder, &candidate.path)
         };
@@ -571,7 +818,7 @@ fn check_folder_claims(
             ));
         }
     }
-    Ok(())
+    check_cancel(cancel)
 }
 
 fn verified_workspace(workspace: &WorkspaceRecord) -> Result<OpenDirectory, String> {
@@ -593,6 +840,13 @@ fn directory_still_matches(directory: &OpenDirectory) -> bool {
 
 fn open_candidate(path: &Path) -> Result<OpenDirectory, WorkspaceError> {
     storage::open_directory(path).map_err(folder_error)
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), WorkspaceError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(WorkspaceError::new("backup_review_canceled", CANCELED));
+    }
+    Ok(())
 }
 
 fn stale() -> WorkspaceError {

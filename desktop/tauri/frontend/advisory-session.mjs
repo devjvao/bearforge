@@ -3,7 +3,8 @@ import { messageFor } from './workspace-session.mjs';
 export function createAdvisorySession(invoke, onChange = () => {}) {
   const state = { checking: false, canceled: false, result: null, error: '' };
   let scope = null;
-  let target;
+  let folder;
+  let workspaceId;
   let active = null;
   let tokenStart = Promise.resolve();
 
@@ -12,7 +13,8 @@ export function createAdvisorySession(invoke, onChange = () => {}) {
   }
 
   function invalidate() {
-    if (active?.id != null) cancelToken(active.id);
+    const requestId = active?.id;
+    if (requestId !== null && requestId !== undefined) cancelToken(requestId);
     active = null;
     state.checking = false;
     state.canceled = false;
@@ -20,11 +22,12 @@ export function createAdvisorySession(invoke, onChange = () => {}) {
     state.error = '';
   }
 
-  function setTarget(nextScope, nextTarget) {
-    if (scope === nextScope && target === nextTarget) return;
+  function setTarget(nextScope, nextFolder, nextWorkspaceId) {
+    if (scope === nextScope && folder === nextFolder && workspaceId === nextWorkspaceId) return;
     invalidate();
     scope = nextScope;
-    target = nextTarget;
+    folder = nextFolder;
+    workspaceId = nextWorkspaceId;
   }
 
   function cancel() {
@@ -35,9 +38,10 @@ export function createAdvisorySession(invoke, onChange = () => {}) {
   }
 
   async function check() {
-    if (!scope || !target || active) return;
+    if (!scope || !folder || active) return;
     const request = { id: null };
-    const args = scope === 'workspace' ? { scope, workspaceId: target } : { scope };
+    const args = { scope, expectedFolder: folder };
+    if (scope === 'workspace') args.workspaceId = workspaceId;
     active = request;
     state.checking = true;
     state.canceled = false;

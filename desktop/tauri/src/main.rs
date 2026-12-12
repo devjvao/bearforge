@@ -39,6 +39,7 @@ struct DesktopState {
     inspections: Mutex<desktop_pull_requests::PullRequestInspections>,
     status_requests: Mutex<desktop_requests::RequestSlot>,
     advisory_requests: Mutex<desktop_requests::RequestSlot>,
+    backup_requests: Mutex<desktop_requests::RequestSlot>,
     repair_selection: Mutex<FolderSelection<desktop_recovery::RepairReview>>,
 }
 
@@ -268,13 +269,36 @@ fn cancel_bare_storage(state: State<'_, DesktopState>, token: String) -> Result<
     Ok(())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ObservedWorkspace<T> {
+    #[serde(flatten)]
+    value: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_observation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<WorkspaceSummary>,
+}
+
 #[tauri::command]
 async fn list_workspaces(
     state: State<'_, DesktopState>,
-) -> Result<Vec<WorkspaceListEntry>, InvokeError> {
+) -> Result<Vec<ObservedWorkspace<WorkspaceListEntry>>, InvokeError> {
     let store = Arc::clone(&state.store);
     tauri::async_runtime::spawn_blocking(move || {
-        store.list_workspaces().map_err(workspace_read_error)
+        store
+            .list_workspaces()
+            .map(|workspaces| {
+                workspaces
+                    .into_iter()
+                    .map(|entry| ObservedWorkspace {
+                        workspace_observation: entry.workspace.folder_observation(),
+                        workspace: None,
+                        value: entry,
+                    })
+                    .collect()
+            })
+            .map_err(workspace_read_error)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -296,11 +320,16 @@ async fn list_repositories(
 async fn open_workspace(
     state: State<'_, DesktopState>,
     workspace_id: String,
-) -> Result<WorkspaceSummary, InvokeError> {
+) -> Result<ObservedWorkspace<WorkspaceSummary>, InvokeError> {
     let store = Arc::clone(&state.store);
     tauri::async_runtime::spawn_blocking(move || {
         store
             .open_workspace(&workspace_id)
+            .map(|workspace| ObservedWorkspace {
+                workspace_observation: workspace.folder_observation(),
+                workspace: None,
+                value: workspace,
+            })
             .map_err(workspace_read_error)
     })
     .await
@@ -310,12 +339,17 @@ async fn open_workspace(
 fn workspace_read_error(error: WorkspaceError) -> InvokeError {
     let message = error.to_string();
     match error.issue() {
-        Some(issue) => serde_json::json!({
-            "code": error.code(),
-            "message": message,
-            "issue": issue,
-        })
-        .into(),
+        Some(issue) => {
+            let mut response = serde_json::json!({
+                "code": error.code(),
+                "message": message,
+                "issue": issue,
+            });
+            if let Some(sequence) = error.folder_observation() {
+                response["workspaceObservation"] = serde_json::json!(sequence);
+            }
+            response.into()
+        }
         None if matches!(error.code(), "invalid_registry" | "registry_missing") => {
             serde_json::json!({ "code": error.code(), "message": message }).into()
         }
@@ -352,7 +386,7 @@ async fn workspace_status(
     workspace_id: String,
     request_id: String,
     on_row: Channel<bearforge_tauri::Row>,
-) -> Result<WorkspaceStatus, InvokeError> {
+) -> Result<ObservedWorkspace<WorkspaceStatus>, InvokeError> {
     let flag = status_requests(&state)?
         .token(&request_id)
         .ok_or("Workspace status inspection was canceled.")?;
@@ -373,7 +407,16 @@ async fn workspace_status(
         return Err("Workspace status inspection was canceled.".into());
     }
     requests.finish(&request_id);
-    result?
+    result?.map(|mut status| {
+        let workspace = status.workspace.take();
+        ObservedWorkspace {
+            workspace_observation: workspace
+                .as_ref()
+                .and_then(WorkspaceSummary::folder_observation),
+            workspace,
+            value: status,
+        }
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -408,6 +451,7 @@ async fn scan_path_advisories(
     state: State<'_, DesktopState>,
     scope: DesktopAdvisoryScope,
     workspace_id: Option<String>,
+    expected_folder: PathBuf,
     request_id: String,
 ) -> Result<AdvisoryScan, InvokeError> {
     let flag = advisory_requests(&state)?
@@ -424,7 +468,7 @@ async fn scan_path_advisories(
             DesktopAdvisoryScope::Storage => AdvisoryScope::Storage,
         };
         store
-            .scan_path_advisories(scope, &flag)
+            .scan_path_advisories_at(scope, &expected_folder, &flag)
             .map_err(workspace_read_error)
     })
     .await
@@ -454,6 +498,7 @@ fn main() {
                 inspections: Mutex::default(),
                 status_requests: Mutex::default(),
                 advisory_requests: Mutex::default(),
+                backup_requests: Mutex::default(),
                 repair_selection: Mutex::default(),
             });
             Ok(())
@@ -510,7 +555,9 @@ fn main() {
             open_workspace,
             desktop_recovery::choose_workspace_relocation,
             desktop_recovery::review_missing_checkout,
+            desktop_recovery::begin_recovery_backup_review,
             desktop_recovery::choose_recovery_backup,
+            desktop_recovery::cancel_recovery_backup_review,
             desktop_recovery::cancel_recovery_review,
             desktop_recovery::confirm_recovery_repair,
             desktop_recovery::list_recovery_operations,

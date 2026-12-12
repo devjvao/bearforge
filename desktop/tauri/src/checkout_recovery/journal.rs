@@ -1,12 +1,13 @@
 use super::{
-    CheckoutRecoveryReview, Git, OpenDirectory, Path, PathBuf, RecoveryRegistration, Registry,
-    WorkspaceError, WorkspaceStore, checkout_constraints, git_error, observe_repository,
-    recovery_path_exists, stale_review, storage, valid_repository_id,
+    CONFIRMATION_UNAVAILABLE, CheckoutRecoveryReview, Git, OpenDirectory, Path, PathBuf,
+    RecoveryRegistration, Registry, WorkspaceError, WorkspaceStore, checkout_pointer_constraints,
+    git_error, git_probe, observe_repository, recovery_path_exists, stale_review, storage,
+    valid_repository_id,
 };
 use crate::{
     RecoveryOperation, RecoveryOperationKind,
     bare_storage::check_pending_operations,
-    operation_file,
+    operation_file::{self, BoundPending},
     recovery_operation::{fingerprint, pending_ids},
     state::valid_uuid,
     storage::DirectoryIdentity,
@@ -45,6 +46,18 @@ enum Phase {
     Verified { identity: DirectoryIdentity },
 }
 
+impl Phase {
+    fn requires_checkout_writes(&self) -> bool {
+        // Opening an identity-verified directory on Unix does not prevent a
+        // rename before publication or before Git opens the path again. Later
+        // phases only verify existing checkout effects.
+        matches!(
+            self,
+            Self::Planned | Self::Reserved { .. } | Self::Attaching { .. }
+        )
+    }
+}
+
 struct Locations {
     workspace: OpenDirectory,
     storage: OpenDirectory,
@@ -59,6 +72,9 @@ impl WorkspaceStore {
         progress: impl Fn(&str),
     ) -> Result<(), WorkspaceError> {
         check_cancel(cancel)?;
+        if let Some(reason) = CONFIRMATION_UNAVAILABLE {
+            return Err(blocked(reason));
+        }
         if !review.can_confirm() {
             return Err(blocked(
                 "Resolve the recovery blockers and review the checkout again.",
@@ -68,11 +84,14 @@ impl WorkspaceStore {
         if data.identity != review.snapshot.data {
             return Err(stale_review());
         }
-        let _lock = Registry::lock(&data.path)?;
-        self.recheck_checkout_recovery(&review)?;
+        let _lock = Registry::lock_open(&data)?;
+        progress("Rechecking the reviewed checkout");
+        self.recheck_checkout_recovery_cancellable(&review, cancel)?;
         let git = find_git()?;
         let mut record = Record::new(review)?;
         let locations = record.locations(&data)?;
+        #[cfg(windows)]
+        let _parent_guards = hold_recovery_parents(&locations)?;
         record.check_unattached_git(&git, &locations, cancel)?;
         if recovery_path_exists(&record.destination())? {
             return Err(stale_review());
@@ -80,8 +99,9 @@ impl WorkspaceStore {
         record.locations(&data)?;
         check_pending_operations(&data.path)?;
         check_cancel(cancel)?;
-        record.save(&data.path, true)?;
-        record.apply(&data, &git, cancel, &progress)
+        let pending = BoundPending::create(&data)?;
+        record.save(&pending, true)?;
+        record.apply(&data, &pending, &locations, &git, cancel, &progress)
     }
 
     pub fn resume_checkout_recovery(
@@ -95,10 +115,30 @@ impl WorkspaceStore {
             return Err(blocked("Unrecognized checkout recovery identifier."));
         }
         let data = storage::open_directory(self.data_dir()).map_err(io_error)?;
-        let _lock = Registry::lock(&data.path)?;
-        let file = operation_file::only_pending(&data.path, &filename(id))?;
-        let mut record = Record::read(&file, id)?;
-        record.apply(&data, &find_git()?, cancel, &progress)
+        let name = filename(id);
+        let pending = BoundPending::open(&data)?;
+        pending.inspect_only(&name)?;
+        let mut record = Record::read_bound(&pending, id)?;
+        if record.phase.requires_checkout_writes()
+            && let Some(reason) = CONFIRMATION_UNAVAILABLE
+        {
+            return Err(blocked(reason));
+        }
+        if record.data_identity != data.identity {
+            return Err(stale_review());
+        }
+        let _lock = Registry::lock_open(&data)?;
+        pending.sync_for_replay(&name)?;
+        record.check_checkpoint(&pending)?;
+        let git = find_git()?;
+        let locations = record.locations(&data)?;
+        #[cfg(windows)]
+        let _parent_guards = if record.phase.requires_checkout_writes() {
+            hold_recovery_parents(&locations)?
+        } else {
+            Vec::new()
+        };
+        record.apply(&data, &pending, &locations, &git, cancel, &progress)
     }
 
     pub fn list_checkout_recoveries(&self) -> Result<Vec<RecoveryOperation>, WorkspaceError> {
@@ -152,7 +192,14 @@ impl Record {
     }
 
     fn read(path: &Path, id: &str) -> Result<Self, WorkspaceError> {
-        let record: Self = operation_file::read(path)?;
+        Self::validate(operation_file::read(path)?, id)
+    }
+
+    fn read_bound(pending: &BoundPending<'_>, id: &str) -> Result<Self, WorkspaceError> {
+        Self::validate(pending.read_record(&filename(id))?, id)
+    }
+
+    fn validate(record: Self, id: &str) -> Result<Self, WorkspaceError> {
         if record.version != 1
             || record.id != id
             || !valid_uuid(id)
@@ -181,14 +228,14 @@ impl Record {
         Ok(record)
     }
 
-    fn save(&self, data: &Path, initial: bool) -> Result<(), WorkspaceError> {
-        operation_file::save(data, &filename(&self.id), self, initial)
+    fn save(&self, pending: &BoundPending<'_>, initial: bool) -> Result<(), WorkspaceError> {
+        pending.save(&filename(&self.id), self, initial)
     }
 
-    fn advance(&mut self, data: &Path, phase: Phase) -> Result<(), WorkspaceError> {
-        self.check_checkpoint(data)?;
+    fn advance(&mut self, pending: &BoundPending<'_>, phase: Phase) -> Result<(), WorkspaceError> {
+        self.check_checkpoint(pending)?;
         self.phase = phase;
-        self.save(data, false)
+        self.save(pending, false)
     }
 
     fn destination(&self) -> PathBuf {
@@ -199,9 +246,9 @@ impl Record {
         format!(".bearforge-recreate-{}-", self.id)
     }
 
-    fn check_checkpoint(&self, data: &Path) -> Result<(), WorkspaceError> {
-        let current = operation_file::inspect_only_pending(data, &filename(&self.id))?;
-        if Self::read(&current, &self.id)? != *self {
+    fn check_checkpoint(&self, pending: &BoundPending<'_>) -> Result<(), WorkspaceError> {
+        pending.inspect_only(&filename(&self.id))?;
+        if Self::read_bound(pending, &self.id)? != *self {
             return Err(blocked(
                 "The checkout recovery record changed. Preserve the current record for inspection.",
             ));
@@ -211,7 +258,7 @@ impl Record {
 
     fn locations(&self, data: &OpenDirectory) -> Result<Locations, WorkspaceError> {
         matching_directory(&data.path, &self.data_identity)?;
-        let (registry, revision) = Registry::read_with_revision(&data.path)?;
+        let (registry, revision) = Registry::read_with_revision_open(data)?;
         if fingerprint(&revision) != self.registry_digest {
             return Err(stale_review());
         }
@@ -250,28 +297,33 @@ impl Record {
     fn check_effect_boundary(
         &self,
         data: &OpenDirectory,
+        pending: &BoundPending<'_>,
         locations: &Locations,
     ) -> Result<(), WorkspaceError> {
         matching_directory(&data.path, &self.data_identity)?;
         matching_directory(&locations.workspace.path, &self.workspace_identity)?;
         matching_directory(&locations.storage.path, &self.storage_identity)?;
         matching_directory(&locations.bare.path, &self.bare_identity)?;
-        if fingerprint(&Registry::read_with_revision(&data.path)?.1) != self.registry_digest
+        if fingerprint(&Registry::read_with_revision_open(data)?.1) != self.registry_digest
             || recovery_path_exists(&locations.bare.path.join(".git"))?
         {
             return Err(stale_review());
         }
-        self.check_checkpoint(&data.path)
+        self.check_checkpoint(pending)
     }
 
-    fn check_tip(&self, git: &Git, bare: &Path, cancel: &AtomicBool) -> Result<(), WorkspaceError> {
-        if !git
-            .is_standalone_repository(bare, true, cancel)
-            .map_err(git_error)?
-            || git
-                .recovery_local_branch_tip(bare, &self.branch, cancel)
-                .map_err(git_error)?
-                .as_deref()
+    fn check_tip(
+        &self,
+        git: &Git,
+        bare: &OpenDirectory,
+        cancel: &AtomicBool,
+    ) -> Result<(), WorkspaceError> {
+        if !git_probe(git.is_standalone_repository_at(bare, true, cancel), cancel)?
+            || git_probe(
+                git.recovery_local_branch_tip(&bare.path, &self.branch, cancel),
+                cancel,
+            )?
+            .as_deref()
                 != Some(self.head.as_str())
         {
             return Err(stale_review());
@@ -285,15 +337,28 @@ impl Record {
         locations: &Locations,
         cancel: &AtomicBool,
     ) -> Result<(), WorkspaceError> {
-        let bare = &locations.bare.path;
+        let bare = &locations.bare;
         let destination = self.destination();
         self.check_tip(git, bare, cancel)?;
-        let current = git
-            .recovery_registrations(bare, cancel)
-            .map_err(git_error)?;
+        let current = git_probe(git.recovery_registrations(&bare.path, cancel), cancel)?;
+        let reserved = git_probe(
+            git.recovery_branch_reservations(
+                bare,
+                &self.branch,
+                current
+                    .iter()
+                    .filter_map(|registration| registration.branch.as_deref()),
+                cancel,
+            ),
+            cancel,
+        )?;
         for registration in &current {
+            check_cancel(cancel)?;
             if Git::same_advisory_path(&registration.path, &destination).map_err(git_error)?
-                || registration.branch.as_deref() == Some(self.branch.as_str())
+                || registration
+                    .branch
+                    .as_deref()
+                    .is_some_and(|branch| reserved.contains(branch))
             {
                 return Err(blocked(
                     "The saved path or branch now has a Git registration. Preserve it and review the checkout separately.",
@@ -304,8 +369,10 @@ impl Record {
             || (current
                 .iter()
                 .any(|registration| registration.branch.is_none())
-                && Git::recovery_branch_reserved_by_operation(bare, &self.branch)
-                    .map_err(git_error)?)
+                && git_probe(
+                    Git::recovery_branch_reserved_by_operation(&bare.path, &self.branch, cancel),
+                    cancel,
+                )?)
         {
             return Err(stale_review());
         }
@@ -318,17 +385,14 @@ impl Record {
         locations: &Locations,
         identity: &DirectoryIdentity,
         cancel: &AtomicBool,
-        require_clean: bool,
     ) -> Result<(), WorkspaceError> {
-        let bare = &locations.bare.path;
+        let bare = &locations.bare;
         let checkout = matching_directory(&self.destination(), identity)?;
         self.check_tip(git, bare, cancel)?;
         let mut existing = Vec::new();
         let mut found = false;
-        for record in git
-            .recovery_registrations(bare, cancel)
-            .map_err(git_error)?
-        {
+        for record in git_probe(git.recovery_registrations(&bare.path, cancel), cancel)? {
+            check_cancel(cancel)?;
             if Git::same_advisory_path(&record.path, &checkout.path).map_err(git_error)? {
                 if found
                     || record.incomplete
@@ -346,45 +410,124 @@ impl Record {
         }
         if !found
             || existing != self.registrations
-            || git
-                .verified_recovery_branch(&checkout.path, bare, cancel)
-                .map_err(git_error)?
-                .as_deref()
+            || !git_probe(
+                git.recovery_branch_reservations(
+                    bare,
+                    &self.branch,
+                    existing
+                        .iter()
+                        .filter_map(|registration| registration.branch.as_deref()),
+                    cancel,
+                ),
+                cancel,
+            )?
+            .is_empty()
+            || git_probe(
+                git.verified_recovery_branch_at(&checkout, bare, cancel),
+                cancel,
+            )?
+            .as_deref()
                 != Some(self.branch.as_str())
         {
             return Err(unverified_checkout());
         }
-        if require_clean {
-            // An interrupted command may have written metadata but only some
-            // working files. Preserve it unless the read-only check proves a
-            // complete checkout of the reviewed commit.
-            let status = git.status(&checkout.path, cancel).map_err(git_error)?;
-            if status.changes != 0
-                || status.detached
-                || status.head != self.head
-                || status.branch != self.branch
-            {
-                return Err(unverified_checkout());
-            }
-        }
+        git_probe(
+            git.verify_and_sync_recovery_checkout(&checkout, bare, &self.head, cancel),
+            cancel,
+        )?;
         matching_directory(&checkout.path, identity)?;
         Ok(())
+    }
+
+    fn check_reserved_paths(
+        &self,
+        data: &OpenDirectory,
+        pending: &BoundPending<'_>,
+        locations: &Locations,
+        checkout: &OpenDirectory,
+        git: &Git,
+        cancel: &AtomicBool,
+    ) -> Result<(), WorkspaceError> {
+        require_empty_reservation(checkout)?;
+        let Some(reason) = git_probe(
+            git.checkout_path_conflict_cancellable(
+                &locations.bare.path,
+                &checkout.path,
+                &self.head,
+                true,
+                cancel,
+            ),
+            cancel,
+        )?
+        else {
+            return Ok(());
+        };
+
+        // Both callers are before the Git effect. Release the journal only
+        // while the reviewed Git state and empty reservation are still ours.
+        self.check_unattached_git(git, locations, cancel)?;
+        self.check_effect_boundary(data, pending, locations)?;
+        let current = matching_directory(&checkout.path, &checkout.identity)?;
+        require_empty_reservation(&current)?;
+        check_cancel(cancel)?;
+        pending.remove(&filename(&self.id))?;
+        Err(blocked(format!(
+            "{reason} Recovery was released. The empty reservation at {} was preserved.",
+            checkout.path.display()
+        )))
+    }
+
+    fn restore_before_checkout(
+        &mut self,
+        data: &OpenDirectory,
+        pending: &BoundPending<'_>,
+        identity: &DirectoryIdentity,
+    ) -> Result<(), WorkspaceError> {
+        matching_directory(&data.path, &self.data_identity)?;
+        self.advance(
+            pending,
+            Phase::Attaching {
+                identity: identity.clone(),
+            },
+        )
+    }
+
+    fn checkpoint_checkout_retry(
+        &mut self,
+        pending: &BoundPending<'_>,
+        identity: &DirectoryIdentity,
+        git_stopped: bool,
+        verify_no_effect: impl FnOnce(&Self, &AtomicBool) -> Result<(), WorkspaceError>,
+    ) -> Result<bool, WorkspaceError> {
+        // Finish settling a stopped writer even if Pause arrived during the write.
+        // Resume cannot prove that the original process has exited.
+        if !git_stopped || verify_no_effect(self, &AtomicBool::new(false)).is_err() {
+            return Ok(false);
+        }
+        self.advance(
+            pending,
+            Phase::Attaching {
+                identity: identity.clone(),
+            },
+        )?;
+        Ok(true)
     }
 
     fn apply(
         &mut self,
         data: &OpenDirectory,
+        pending: &BoundPending<'_>,
+        locations: &Locations,
         git: &Git,
         cancel: &AtomicBool,
         progress: &impl Fn(&str),
     ) -> Result<(), WorkspaceError> {
         let destination = self.destination();
-        let locations = self.locations(data)?;
         if matches!(self.phase, Phase::Planned) {
             progress("Reserving checkout directory");
             check_cancel(cancel)?;
-            self.check_unattached_git(git, &locations, cancel)?;
-            self.check_effect_boundary(data, &locations)?;
+            self.check_unattached_git(git, locations, cancel)?;
+            self.check_effect_boundary(data, pending, locations)?;
             if recovery_path_exists(&destination)? {
                 return Err(stale_review());
             }
@@ -392,86 +535,103 @@ impl Record {
                 &locations.workspace.path,
                 &self.reservation_prefix(),
             )?;
-            self.check_effect_boundary(data, &locations)?;
+            self.check_effect_boundary(data, pending, locations)?;
             storage::sync_directory(&locations.workspace.path).map_err(io_error)?;
-            self.advance(&data.path, Phase::Reserved { reservation })?;
+            self.advance(pending, Phase::Reserved { reservation })?;
         }
         if let Phase::Reserved { reservation } = &self.phase {
             progress("Publishing the checkout reservation");
             check_cancel(cancel)?;
-            self.check_unattached_git(git, &locations, cancel)?;
-            self.check_effect_boundary(data, &locations)?;
+            self.check_unattached_git(git, locations, cancel)?;
+            self.check_effect_boundary(data, pending, locations)?;
+            let reserved =
+                reservation.open_before_publication(&locations.workspace.path, &destination)?;
+            self.check_reserved_paths(data, pending, locations, &reserved, git, cancel)?;
+            drop(reserved);
+            self.check_effect_boundary(data, pending, locations)?;
+            check_cancel(cancel)?;
             let checkout = reservation.publish(&locations.workspace.path, &destination)?;
             storage::sync_directory(&locations.workspace.path).map_err(io_error)?;
-            self.check_effect_boundary(data, &locations)?;
+            self.check_effect_boundary(data, pending, locations)?;
             self.advance(
-                &data.path,
+                pending,
                 Phase::Attaching {
                     identity: checkout.identity,
                 },
             )?;
         }
-        let mut attached_here = false;
         if let Phase::Attaching { identity } = &self.phase {
             progress("Checking out the saved branch");
             check_cancel(cancel)?;
             let checkout = matching_directory(&destination, identity)?;
             let bare = &locations.bare.path;
-            self.check_effect_boundary(data, &locations)?;
-            checkout_constraints(git, bare, &locations.workspace.path, &self.head, true)
-                .map_err(git_error)?;
-            self.check_unattached_git(git, &locations, cancel)?;
-            if !is_empty(&checkout.path)? {
-                return Err(blocked(
-                    "The reserved checkout folder now contains files. Preserve those files and resolve the checkout separately.",
-                ));
-            }
-            self.check_effect_boundary(data, &locations)?;
+            self.check_effect_boundary(data, pending, locations)?;
+            git_probe(git.validate_recovery_checkout_config(bare, cancel), cancel)?;
+            self.check_reserved_paths(data, pending, locations, &checkout, git, cancel)?;
+            git_probe(
+                checkout_pointer_constraints(git, bare, &self.head, cancel),
+                cancel,
+            )?;
+            self.check_unattached_git(git, locations, cancel)?;
+            require_empty_reservation(&checkout)?;
+            self.check_effect_boundary(data, pending, locations)?;
             check_cancel(cancel)?;
             self.advance(
-                &data.path,
+                pending,
                 Phase::CheckingOut {
                     identity: checkout.identity.clone(),
                 },
             )?;
-            let in_flight = AtomicBool::new(false);
-            let ready = (|| {
-                self.check_unattached_git(git, &locations, &in_flight)?;
-                self.check_effect_boundary(data, &locations)?;
+            progress("Preparing the reviewed checkout");
+            let no_checkout_effect = |record: &Self, cancel: &AtomicBool| {
+                check_cancel(cancel)?;
+                record.check_unattached_git(git, locations, cancel)?;
+                record.check_effect_boundary(data, pending, locations)?;
                 let current = matching_directory(&checkout.path, &checkout.identity)?;
-                if !is_empty(&current.path)? {
-                    return Err(unverified_checkout());
-                }
-                Ok(())
-            })();
-            if let Err(error) = ready {
+                require_empty_reservation(&current)
+            };
+            if let Err(error) = no_checkout_effect(self, cancel) {
                 // This caller knows Git has not started. Restore the resumable
                 // phase only while the same app data still owns our record.
-                matching_directory(&data.path, &self.data_identity)?;
-                self.advance(
-                    &data.path,
-                    Phase::Attaching {
-                        identity: checkout.identity,
-                    },
-                )?;
+                self.restore_before_checkout(data, pending, &checkout.identity)?;
+                check_cancel(cancel)?;
                 return Err(error);
             }
-            // Keep Git's ordinary bounded timeout, and honor Pause after the
-            // command exits so we never pause in the middle of writing files.
-            git.add_recovered_worktree(bare, &checkout.path, &self.branch, &in_flight)
-                .map_err(git_error)?;
-            attached_here = true;
+            // Git checks Pause again before it starts. Once it starts, preserve
+            // the existing bounded write and verify its effects before retrying.
+            if let Err(error) =
+                git.add_recovered_worktree(bare, &checkout.path, &self.branch, cancel)
+            {
+                if !error.started {
+                    self.restore_before_checkout(data, pending, &checkout.identity)?;
+                    check_cancel(cancel)?;
+                    return Err(git_error(error.message));
+                }
+                let retry = self.checkpoint_checkout_retry(
+                    pending,
+                    &checkout.identity,
+                    error.stopped,
+                    no_checkout_effect,
+                )?;
+                check_cancel(cancel)?;
+                if retry {
+                    return Err(git_error(format!(
+                        "{} The verified reservation is unchanged. Resume to retry checkout.",
+                        error.message
+                    )));
+                }
+                return Err(git_error(error.message));
+            }
         }
         if let Phase::CheckingOut { identity } = &self.phase {
             progress("Verifying the recreated checkout");
             check_cancel(cancel)?;
-            self.verify_checkout(git, &locations, identity, cancel, !attached_here)?;
-            self.check_effect_boundary(data, &locations)?;
-            let checkout = matching_directory(&destination, identity)?;
-            storage::sync_directory(&checkout.path).map_err(io_error)?;
-            storage::sync_directory(&locations.bare.path.join("worktrees")).map_err(io_error)?;
+            self.verify_checkout(git, locations, identity, cancel)?;
+            self.check_effect_boundary(data, pending, locations)?;
+            let _checkout = matching_directory(&destination, identity)?;
+            check_cancel(cancel)?;
             self.advance(
-                &data.path,
+                pending,
                 Phase::Verified {
                     identity: identity.clone(),
                 },
@@ -482,13 +642,26 @@ impl Record {
         };
         progress("Finishing checkout recovery");
         check_cancel(cancel)?;
-        self.verify_checkout(git, &locations, identity, cancel, false)?;
-        self.check_effect_boundary(data, &locations)?;
+        // Verified already records the pinned checkout effect. Its current
+        // branch, commit, and other registrations can change afterward.
+        let checkout = matching_directory(&destination, identity)?;
+        git_probe(
+            git.verified_linked_branch(&checkout, &locations.bare, cancel),
+            cancel,
+        )?;
+        git_probe(
+            git.verify_worktree_paths_cancellable(&checkout.path, &locations.bare.path, cancel),
+            cancel,
+        )?;
+        self.check_effect_boundary(data, pending, locations)?;
         let _checkout = matching_directory(&destination, identity)?;
-        operation_file::remove(&data.path, &filename(&self.id))
+        check_cancel(cancel)?;
+        pending.remove(&filename(&self.id))
     }
 
     fn summary(&self) -> RecoveryOperation {
+        let unavailable =
+            CONFIRMATION_UNAVAILABLE.filter(|_| self.phase.requires_checkout_writes());
         let detail = match self.phase {
             Phase::Planned => "Resume to reserve the missing checkout path.",
             Phase::Reserved { .. } => "Resume to publish the verified checkout reservation.",
@@ -508,10 +681,64 @@ impl Record {
             workspace_id: Some(self.workspace_id.clone()),
             repository_id: Some(self.repository_id.clone()),
             destination: Some(self.destination()),
-            detail: detail.into(),
-            can_resume: true,
+            detail: unavailable.unwrap_or(detail).into(),
+            can_resume: unavailable.is_none(),
         }
     }
+}
+
+fn require_empty_reservation(checkout: &OpenDirectory) -> Result<(), WorkspaceError> {
+    if !is_empty(&checkout.path)? {
+        return Err(blocked(
+            "The reserved checkout folder now contains files. Preserve those files and resolve the checkout separately.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn hold_recovery_parents(locations: &Locations) -> Result<Vec<std::fs::File>, WorkspaceError> {
+    use std::{fs::OpenOptions, io, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    };
+
+    // A handle denies delete sharing on its own directory. Keep the ancestors
+    // in place too because Git is handed absolute workspace and bare paths.
+    let mut guards = Vec::new();
+    for directory in [&locations.workspace, &locations.storage] {
+        let parents: Vec<_> = directory
+            .path
+            .ancestors()
+            .skip(1)
+            // The volume root has no name within the volume that can be
+            // renamed. Windows does not support every sharing mode on roots.
+            .filter(|path| path.parent().is_some_and(Path::has_root))
+            .collect();
+        for parent in parents.into_iter().rev() {
+            let guard = OpenOptions::new()
+                .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(parent)
+                .and_then(|file| {
+                    let metadata = file.metadata()?;
+                    if !metadata.is_dir() || storage::is_link(&metadata) {
+                        return Err(io::Error::other("Expected a real directory."));
+                    }
+                    Ok(file)
+                })
+                .map_err(|error| {
+                    blocked(format!(
+                        "Could not keep the parent folder at {} in place ({error}).",
+                        parent.display()
+                    ))
+                })?;
+            guards.push(guard);
+        }
+    }
+    Ok(guards)
 }
 
 fn filename(id: &str) -> String {
@@ -536,7 +763,7 @@ fn find_git() -> Result<Git, WorkspaceError> {
     Git::find().ok_or_else(|| WorkspaceError::new("git_unavailable", "Git is unavailable."))
 }
 
-fn check_cancel(cancel: &AtomicBool) -> Result<(), WorkspaceError> {
+pub(super) fn check_cancel(cancel: &AtomicBool) -> Result<(), WorkspaceError> {
     if cancel.load(Ordering::Acquire) {
         return Err(WorkspaceError::new(
             "checkout_recovery_cancelled",
@@ -569,4 +796,101 @@ fn unverified_checkout() -> WorkspaceError {
     blocked(
         "The interrupted checkout could not be verified. Preserve the checkout and its Git metadata for separate inspection.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(windows)]
+    use std::fs;
+
+    #[test]
+    fn checking_out_retries_only_when_git_stopped_and_no_effect_was_verified() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let data = storage::open_directory(&root).unwrap();
+        let identity = data.identity.clone();
+        let mut record = Record {
+            version: 1,
+            id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: "fixture".to_owned(),
+            repository_id: "api".to_owned(),
+            registry_digest: "a".repeat(64),
+            data_identity: identity.clone(),
+            workspace_path: root.join("workspace"),
+            workspace_identity: identity.clone(),
+            storage_identity: identity.clone(),
+            bare_identity: identity.clone(),
+            branch: "main".to_owned(),
+            head: "a".repeat(40),
+            registrations: Vec::new(),
+            phase: Phase::CheckingOut {
+                identity: identity.clone(),
+            },
+        };
+        let pending = BoundPending::create(&data).unwrap();
+        record.save(&pending, true).unwrap();
+        assert!(
+            !record
+                .checkpoint_checkout_retry(&pending, &identity, false, |_, _| {
+                    panic!("an unconfirmed Git exit cannot authorize a retry")
+                })
+                .unwrap()
+        );
+        assert!(
+            !record
+                .checkpoint_checkout_retry(&pending, &identity, true, |_, _| {
+                    Err(blocked("A checkout effect could not be ruled out."))
+                })
+                .unwrap()
+        );
+        assert!(matches!(
+            Record::read_bound(&pending, &record.id).unwrap().phase,
+            Phase::CheckingOut { .. }
+        ));
+
+        let paused_during_write = AtomicBool::new(true);
+        assert!(
+            record
+                .checkpoint_checkout_retry(&pending, &identity, true, |record, verification| {
+                    check_cancel(verification)?;
+                    assert!(check_cancel(&paused_during_write).is_err());
+                    record.check_checkpoint(&pending)
+                })
+                .unwrap()
+        );
+        assert!(
+            matches!(Record::read_bound(&pending, &record.id).unwrap().phase, Phase::Attaching { identity: found } if found == identity)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn holds_the_workspace_and_bare_storage_parents_against_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let workspace_parent = root.join("workspace-parent");
+        let workspace = workspace_parent.join("workspace");
+        let storage_parent = root.join("storage-parent");
+        let storage_path = storage_parent.join("storage");
+        let bare = storage_path.join("api.git");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&bare).unwrap();
+        let locations = Locations {
+            workspace: storage::open_directory(&workspace).unwrap(),
+            storage: storage::open_directory(&storage_path).unwrap(),
+            bare: storage::open_directory(&bare).unwrap(),
+        };
+        let guards = hold_recovery_parents(&locations).unwrap();
+        drop(locations);
+        for (parent, moved) in [
+            (&workspace_parent, root.join("moved-workspace-parent")),
+            (&storage_parent, root.join("moved-storage-parent")),
+        ] {
+            assert!(fs::rename(parent, moved).is_err());
+        }
+        drop(guards);
+        fs::rename(workspace_parent, root.join("moved-workspace-parent")).unwrap();
+        fs::rename(storage_parent, root.join("moved-storage-parent")).unwrap();
+    }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage;
 use std::fs;
 use tempfile::TempDir;
 
@@ -18,10 +19,24 @@ struct Repos {
 }
 impl Repos {
     fn new() -> Self {
+        Self::with_object_format("sha1")
+    }
+
+    fn with_object_format(format: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let origin = root.join("source");
-        fixture(&root, &["init", "-q", "-b", "main", "source"]);
+        fixture(
+            &root,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                &format!("--object-format={format}"),
+                "source",
+            ],
+        );
         fs::write(origin.join("tracked.txt"), "initial").unwrap();
         fixture(&origin, &["add", "tracked.txt"]);
         Self::commit(&origin);
@@ -54,23 +69,391 @@ impl Repos {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn recovery_branch_probe_stops_when_paused_during_git() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::atomic::Ordering,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let program = temp.path().join("git");
+    let ready = temp.path().join("branch-probe-ready");
+    fs::write(
+        &program,
+        r#"#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = "for-each-ref" ]; then
+        : > "$(dirname "$0")/branch-probe-ready"
+        sleep 10
+        exit 1
+    fi
+done
+exit 0
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let git = Git::for_test_program(program);
+    let cancel = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let probe = scope.spawn(|| git.recovery_local_branch_tip(temp.path(), "main", &cancel));
+        let waiting_since = Instant::now();
+        while !ready.exists() {
+            assert!(
+                !probe.is_finished() && waiting_since.elapsed() < Duration::from_secs(5),
+                "Git did not reach branch-tip inspection"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let paused_at = Instant::now();
+        cancel.store(true, Ordering::Release);
+        let error = probe.join().unwrap().unwrap_err();
+        assert!(error.contains("was canceled"), "{error}");
+        assert!(paused_at.elapsed() < Duration::from_secs(3));
+    });
+}
+
+#[test]
+fn relocation_checkout_rejects_a_different_effective_worktree_root() {
+    let f = Repos::new();
+    let cancel = AtomicBool::new(false);
+    let checkout = f.root.join("checkout");
+    f.git
+        .add_linked_worktree(&f.bare, &checkout, "main", &cancel)
+        .unwrap();
+    let checkout = storage::open_directory(&checkout).unwrap();
+    let bare = storage::open_directory(&f.bare).unwrap();
+    f.git
+        .verify_relocated_worktree(&checkout, &bare, &cancel)
+        .unwrap();
+
+    let redirected = f.root.join("redirected");
+    fs::create_dir(&redirected).unwrap();
+    fixture(&f.bare, &["config", "extensions.worktreeConfig", "true"]);
+    fixture(
+        &checkout.path,
+        &["config", "--worktree", "core.bare", "false"],
+    );
+    fixture(
+        &checkout.path,
+        &[
+            "config",
+            "--worktree",
+            "core.worktree",
+            &git_path(&redirected).unwrap(),
+        ],
+    );
+    assert!(
+        equal_path(
+            Path::new(&fixture(&checkout.path, &["rev-parse", "--show-toplevel"])),
+            &redirected,
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        f.git
+            .verified_recovery_branch_at(&checkout, &bare, &cancel)
+            .unwrap()
+            .as_deref(),
+        Some("main"),
+    );
+    let error = f
+        .git
+        .verify_relocated_worktree(&checkout, &bare, &cancel)
+        .unwrap_err();
+    assert!(error.contains("root"), "{error}");
+}
+
+#[test]
+fn recovery_checkout_verifies_index_and_flagged_working_files_without_rewriting() {
+    let f = Repos::new();
+    let cancel = AtomicBool::new(false);
+    let checkout = f.root.join("recreated");
+    f.git
+        .add_linked_worktree(&f.bare, &checkout, "main", &cancel)
+        .unwrap();
+    let expected = fixture(&f.bare, &["rev-parse", "main"]);
+    let tracked = checkout.join("tracked.txt");
+    let before = fs::read(&tracked).unwrap();
+    let index = f.bare.join("worktrees/recreated/index");
+    let checkout = storage::open_directory(&checkout).unwrap();
+    let bare = storage::open_directory(&f.bare).unwrap();
+
+    for flag in ["assume-unchanged", "skip-worktree"] {
+        fixture(
+            &checkout.path,
+            &["update-index", &format!("--{flag}"), "tracked.txt"],
+        );
+        let known_index = fs::read(&index).unwrap();
+        f.git
+            .verify_and_sync_recovery_checkout(&checkout, &bare, &expected, &cancel)
+            .unwrap();
+        assert_eq!(fs::read(&index).unwrap(), known_index);
+
+        fs::write(&tracked, b"unproven contents").unwrap();
+        assert_eq!(f.git.status(&checkout.path, &cancel).unwrap().changes, 0);
+        assert!(
+            f.git
+                .verify_and_sync_recovery_checkout(&checkout, &bare, &expected, &cancel)
+                .is_err()
+        );
+        fs::remove_file(&tracked).unwrap();
+        assert_eq!(f.git.status(&checkout.path, &cancel).unwrap().changes, 0);
+        assert!(
+            f.git
+                .verify_and_sync_recovery_checkout(&checkout, &bare, &expected, &cancel)
+                .is_err()
+        );
+        assert!(!tracked.exists());
+        assert_eq!(fs::read(&index).unwrap(), known_index);
+
+        fs::write(&tracked, &before).unwrap();
+        fixture(
+            &checkout.path,
+            &["update-index", &format!("--no-{flag}"), "tracked.txt"],
+        );
+    }
+
+    fs::write(&tracked, b"staged from a different tree").unwrap();
+    fixture(&checkout.path, &["add", "tracked.txt"]);
+    fs::write(&tracked, &before).unwrap();
+    let staged = fs::read(&index).unwrap();
+    let error = f
+        .git
+        .verify_and_sync_recovery_checkout(&checkout, &bare, &expected, &cancel)
+        .unwrap_err();
+    assert!(error.contains("index"), "{error}");
+    assert_eq!(fs::read(&index).unwrap(), staged);
+    assert_eq!(fs::read(&tracked).unwrap(), before);
+}
+
+#[test]
+fn recovery_checkout_preserves_git_conversions_and_unprovisioned_gitlinks() {
+    let f = Repos::new();
+    let cancel = AtomicBool::new(false);
+    let write_object = |args: &[&str], input: &[u8]| {
+        let mut command = f.git.isolated_command();
+        command.arg("-C").arg(&f.origin).args(args);
+        let output = Git::read_command_input(command, args[0], Some(input)).unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let linked_commit = fixture(&f.origin, &["rev-parse", "HEAD"]);
+    fs::write(f.origin.join(".gitattributes"), b"*.txt text eol=crlf\n").unwrap();
+    fs::create_dir_all(f.origin.join("nested/subdir")).unwrap();
+    fs::write(
+        f.origin.join("nested/subdir/converted.txt"),
+        b"first\nsecond\n",
+    )
+    .unwrap();
+    fixture(&f.origin, &["add", ".gitattributes", "nested"]);
+    fixture(
+        &f.origin,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{linked_commit},dependency"),
+        ],
+    );
+    let link_target = b"nested/subdir/converted.txt";
+    let link_oid = write_object(&["hash-object", "-w", "--stdin"], link_target);
+    fixture(
+        &f.origin,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{link_oid},link"),
+        ],
+    );
+    Repos::commit(&f.origin);
+    let empty = write_object(&["mktree"], b"");
+    let empty_parent = write_object(
+        &["mktree"],
+        format!("040000 tree {empty}\tchild\n").as_bytes(),
+    );
+    let committed = fixture(&f.origin, &["ls-tree", "HEAD"]);
+    let tree = write_object(
+        &["mktree"],
+        format!("{committed}\n040000 tree {empty_parent}\tempty\n").as_bytes(),
+    );
+    let expected = fixture(
+        &f.origin,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@invalid",
+            "commit-tree",
+            &tree,
+            "-m",
+            "commit with an explicit empty tree",
+        ],
+    );
+    fixture(&f.origin, &["update-ref", "refs/heads/main", &expected]);
+    let bare = f.root.join("converted.git");
+    f.git.clone_local_bare(&f.origin, &bare, &cancel).unwrap();
+    #[cfg(windows)]
+    fixture(&bare, &["config", "core.symlinks", "false"]);
+    let checkout = f.root.join("converted");
+    f.git
+        .add_linked_worktree(&bare, &checkout, "main", &cancel)
+        .unwrap();
+    let converted = checkout.join("nested/subdir/converted.txt");
+    assert_eq!(fs::read(&converted).unwrap(), b"first\r\nsecond\r\n");
+    assert!(!checkout.join("empty").exists());
+    #[cfg(unix)]
+    assert_eq!(
+        fs::read_link(checkout.join("link")).unwrap(),
+        Path::new(std::str::from_utf8(link_target).unwrap())
+    );
+    #[cfg(windows)]
+    assert_eq!(fs::read(checkout.join("link")).unwrap(), link_target);
+    let dependency = checkout.join("dependency");
+    let user_file = dependency.join("user.txt");
+    fs::write(&user_file, b"keep this").unwrap();
+    let checkout = storage::open_directory(&checkout).unwrap();
+    let bare = storage::open_directory(&bare).unwrap();
+    f.git
+        .verify_and_sync_recovery_checkout(&checkout, &bare, &expected, &cancel)
+        .unwrap();
+    assert_eq!(fs::read(&converted).unwrap(), b"first\r\nsecond\r\n");
+    assert_eq!(fs::read(&user_file).unwrap(), b"keep this");
+
+    fs::rename(&dependency, f.root.join("moved-dependency")).unwrap();
+    assert!(
+        f.git
+            .verify_and_sync_recovery_checkout(&checkout, &bare, &expected, &cancel)
+            .is_err()
+    );
+}
+
+#[test]
+fn relocation_checkout_reads_a_dirty_index_and_rejects_a_corrupt_one() {
+    let f = Repos::new();
+    let cancel = AtomicBool::new(false);
+    let checkout = f.root.join("checkout");
+    f.git
+        .add_linked_worktree(&f.bare, &checkout, "main", &cancel)
+        .unwrap();
+    fs::write(checkout.join("tracked.txt"), "staged").unwrap();
+    fixture(&checkout, &["add", "tracked.txt"]);
+    fs::write(checkout.join("tracked.txt"), "unstaged").unwrap();
+    let index = f.bare.join("worktrees/checkout/index");
+    let original_index = fs::read(&index).unwrap();
+    let checkout = storage::open_directory(&checkout).unwrap();
+    let bare = storage::open_directory(&f.bare).unwrap();
+
+    f.git
+        .verify_relocated_worktree(&checkout, &bare, &cancel)
+        .unwrap();
+    assert_eq!(fs::read(&index).unwrap(), original_index);
+    assert_eq!(
+        fs::read(checkout.path.join("tracked.txt")).unwrap(),
+        b"unstaged"
+    );
+    assert!(!index.with_extension("lock").exists());
+
+    fs::write(&index, b"DIRC").unwrap();
+    assert_eq!(
+        f.git
+            .verified_recovery_branch_at(&checkout, &bare, &cancel)
+            .unwrap()
+            .as_deref(),
+        Some("main"),
+    );
+    let error = f
+        .git
+        .verify_relocated_worktree(&checkout, &bare, &cancel)
+        .unwrap_err();
+    assert!(error.contains("index"), "{error}");
+    assert_eq!(fs::read(&index).unwrap(), b"DIRC");
+}
+
+#[test]
+fn advisory_rejects_invalid_linked_worktree_head_metadata() {
+    for (format, wrong_length) in [("sha1", 64), ("sha256", 40)] {
+        let f = Repos::with_object_format(format);
+        let cancel = AtomicBool::new(false);
+        let checkout = f.root.join("checkout");
+        f.git
+            .add_linked_worktree(&f.bare, &checkout, "main", &cancel)
+            .unwrap();
+        let checkout = storage::open_directory(&checkout).unwrap();
+        let bare = storage::open_directory(&f.bare).unwrap();
+        let admin_head = f.bare.join("worktrees/checkout/HEAD");
+
+        for malformed in [
+            "ref: refs/heads/invalid..branch\n",
+            &"a".repeat(wrong_length),
+        ] {
+            fs::write(&admin_head, malformed).unwrap();
+            assert!(
+                f.git
+                    .verified_linked_branch(&checkout, &bare, &cancel)
+                    .is_err(),
+                "accepted {malformed:?} in {format} repository"
+            );
+        }
+        let oid = fixture(&f.bare, &["rev-parse", "main"]);
+        fs::write(admin_head, format!("{oid}\n")).unwrap();
+        assert_eq!(
+            f.git
+                .verified_linked_branch(&checkout, &bare, &cancel)
+                .unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
+fn recovery_branch_lookup_reports_broken_loose_ref_instead_of_absence() {
+    let f = Repos::new();
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        f.git
+            .recovery_local_branch_tip(&f.bare, "topic", &cancel)
+            .unwrap(),
+        None
+    );
+    fs::write(
+        f.bare.join("refs/heads/topic"),
+        "readable but not a valid ref\n",
+    )
+    .unwrap();
+    let error = f
+        .git
+        .recovery_local_branch_tip(&f.bare, "topic", &cancel)
+        .unwrap_err();
+    assert!(error.contains("verify"), "{error}");
+}
+
 #[test]
 fn advisory_probes_verify_git_metadata_without_discovering_another_root() {
     let f = Repos::new();
     let cancel = AtomicBool::new(false);
     assert!(
         f.git
-            .is_standalone_repository(&f.bare, true, &cancel)
+            .is_standalone_repository_at(&storage::open_directory(&f.bare).unwrap(), true, &cancel)
             .unwrap()
     );
     assert!(
         f.git
-            .is_standalone_repository(&f.origin.join(".git"), false, &cancel)
+            .is_standalone_repository_at(
+                &storage::open_directory(&f.origin.join(".git")).unwrap(),
+                false,
+                &cancel
+            )
             .unwrap()
     );
     assert!(
         !f.git
-            .is_standalone_repository(&f.root, true, &cancel)
+            .is_standalone_repository_at(&storage::open_directory(&f.root).unwrap(), true, &cancel)
             .unwrap()
     );
 
@@ -78,11 +461,13 @@ fn advisory_probes_verify_git_metadata_without_discovering_another_root() {
     f.git
         .add_linked_worktree(&f.bare, &checkout, "main", &cancel)
         .unwrap();
-    let hint = Git::worktree_bare_hint(&checkout).unwrap().unwrap();
+    let checkout_dir = storage::open_directory(&checkout).unwrap();
+    let bare_dir = storage::open_directory(&f.bare).unwrap();
+    let hint = Git::worktree_bare_hint(&checkout_dir).unwrap().unwrap();
     assert!(equal_path(&hint, &f.bare).unwrap());
     assert_eq!(
         f.git
-            .verified_linked_branch(&checkout, &f.bare, &cancel)
+            .verified_linked_branch(&checkout_dir, &bare_dir, &cancel)
             .unwrap()
             .as_deref(),
         Some("main")
@@ -93,7 +478,11 @@ fn advisory_probes_verify_git_metadata_without_discovering_another_root() {
     fs::copy(checkout.join(".git"), other.join(".git")).unwrap();
     assert!(
         f.git
-            .verified_linked_branch(&other, &f.bare, &cancel)
+            .verified_linked_branch(
+                &storage::open_directory(&other).unwrap(),
+                &bare_dir,
+                &cancel
+            )
             .is_err()
     );
 }
@@ -107,7 +496,11 @@ fn advisory_origin_comparison_is_local_and_handles_equivalent_paths() {
     fixture(&f.bare, &["config", "remote.origin.url", &equivalent]);
     assert!(
         f.git
-            .managed_origin_matches(&f.bare, &expected, &cancel)
+            .managed_origin_matches_at(
+                &storage::open_directory(&f.bare).unwrap(),
+                &expected,
+                &cancel
+            )
             .unwrap()
     );
     f.git.verify_managed_origin(&f.bare, &expected).unwrap();
@@ -121,7 +514,11 @@ fn advisory_origin_comparison_is_local_and_handles_equivalent_paths() {
     );
     assert!(
         !f.git
-            .managed_origin_matches(&f.bare, &expected, &cancel)
+            .managed_origin_matches_at(
+                &storage::open_directory(&f.bare).unwrap(),
+                &expected,
+                &cancel
+            )
             .unwrap()
     );
 }
@@ -514,6 +911,55 @@ fn worktree_review_refuses_configured_content_filters_before_creating_anything()
 }
 
 #[test]
+fn batch_b_bare_worktree_config_preserves_recovery_registration_reads() {
+    let f = Repos::new();
+    let checkout = f.root.join("checkout");
+    let cancel = AtomicBool::new(false);
+    f.git
+        .add_linked_worktree(&f.bare, &checkout, "main", &cancel)
+        .unwrap();
+    fixture(&f.bare, &["config", "extensions.worktreeConfig", "true"]);
+    fixture(&f.bare, &["config", "--worktree", "core.bare", "true"]);
+    fixture(&f.bare, &["config", "--local", "--unset", "core.bare"]);
+    assert_eq!(
+        fixture(&f.bare, &["rev-parse", "--is-bare-repository"]),
+        "true"
+    );
+
+    let bare = storage::open_directory(&f.bare).unwrap();
+    assert!(
+        f.git
+            .is_standalone_repository_at(&bare, true, &cancel)
+            .unwrap()
+    );
+    let registrations = f.git.recovery_registrations(&f.bare, &cancel).unwrap();
+    assert!(registrations.iter().any(|record| {
+        equal_path(&record.path, &checkout).unwrap() && record.branch.as_deref() == Some("main")
+    }));
+}
+
+#[test]
+fn batch_b_worktree_review_refuses_an_inactive_conditional_include() {
+    let f = Repos::new();
+    let dest = f.root.join("checkout");
+    fixture(
+        &f.bare,
+        &[
+            "config",
+            "includeIf.gitdir:../other-checkout/.path",
+            "unused.gitconfig",
+        ],
+    );
+    assert!(
+        f.git
+            .validate_checkout_config(&f.bare)
+            .unwrap_err()
+            .contains("include")
+    );
+    assert!(!dest.exists());
+}
+
+#[test]
 fn reftable_keeps_case_distinct_branches_and_checks_the_exact_reservation() {
     let f = Repos::new();
     let status = f
@@ -542,6 +988,18 @@ fn reftable_keeps_case_distinct_branches_and_checks_the_exact_reservation() {
         f.git
             .require_branch_available(&f.bare, "main", &f.root.join("second"))
             .is_ok()
+    );
+    let bare = storage::open_directory(&f.bare).unwrap();
+    assert!(
+        f.git
+            .recovery_branch_reservations(
+                &bare,
+                "main",
+                ["Main"].into_iter(),
+                &AtomicBool::new(false)
+            )
+            .unwrap()
+            .is_empty()
     );
 }
 

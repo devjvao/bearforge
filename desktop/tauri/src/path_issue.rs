@@ -21,8 +21,11 @@ pub enum PathIssueKind {
     Replaced,
     Inaccessible,
     InvalidGit,
+    IdentityUnverified,
     BranchChanged,
     StaleRegistration,
+    RegistrationUnverified,
+    StatusUnavailable,
     CheckoutOccupied,
 }
 

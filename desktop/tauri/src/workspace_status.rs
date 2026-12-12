@@ -14,10 +14,10 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    WorkspaceError, WorkspaceMember, WorkspaceStore, bare_storage,
+    WorkspaceError, WorkspaceMember, WorkspaceStore, WorkspaceSummary, bare_storage,
     git::{Git, Observation},
     path_issue::{PathAsset, PathIssue, PathIssueKind},
-    state::Registry,
+    state::{Registry, next_observation_sequence},
     storage::{self, OpenDirectory},
 };
 
@@ -67,6 +67,8 @@ pub struct WorkspaceStatus {
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_issue: Option<PathIssue>,
+    #[serde(skip)]
+    pub workspace: Option<WorkspaceSummary>,
 }
 
 #[derive(Clone, Serialize)]
@@ -76,6 +78,8 @@ pub struct Row {
     pub folder: String,
     pub expected_branch: String,
     pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout_observation_started: Option<u64>,
     pub detached: bool,
     pub head: String,
     pub status: RowStatus,
@@ -111,15 +115,27 @@ impl WorkspaceStore {
         mut observe: impl FnMut(&Row),
     ) -> Result<WorkspaceStatus, WorkspaceError> {
         check_cancel(cancel)?;
-        let registry = Registry::read(self.data_dir())?;
-        let (workspace, members, _workspace_directory) =
-            Self::members_with_directory_in_registry(&registry, id)?;
+        let (registry, workspace, members, _workspace_directory) =
+            self.observe_workspace_folders(|sequence| {
+                check_cancel(cancel)?;
+                let registry = Registry::read(self.data_dir())?;
+                let (workspace, members, directory) =
+                    Self::members_with_directory_in_registry(&registry, id)
+                        .map_err(|error| error.with_folder_observation(sequence))?;
+                Ok::<_, WorkspaceError>((
+                    registry,
+                    workspace.with_folder_observation(sequence),
+                    members,
+                    directory,
+                ))
+            })?;
         check_cancel(cancel)?;
         if members.is_empty() {
             return Ok(WorkspaceStatus {
                 rows: Vec::new(),
                 warnings: Vec::new(),
                 storage_issue: None,
+                workspace: Some(workspace),
             });
         }
 
@@ -132,7 +148,7 @@ impl WorkspaceStore {
             Ok(Some(directory)) => directory,
             Ok(None) => {
                 return WorkspaceStatus::storage_unavailable(
-                    &workspace.folder,
+                    workspace,
                     members,
                     "Choose a bare repository folder under Storage in Settings.".to_owned(),
                     None,
@@ -142,7 +158,7 @@ impl WorkspaceStore {
             }
             Err(issue) => {
                 return WorkspaceStatus::storage_unavailable(
-                    &workspace.folder,
+                    workspace,
                     members,
                     issue.message.clone(),
                     Some(issue),
@@ -159,6 +175,7 @@ impl WorkspaceStore {
             |member| {
                 let mut row = Row::for_member(&workspace.folder, member);
                 let checkout = workspace.folder.join(&member.repository);
+                let started = next_observation_sequence();
                 match inspect(
                     &registry,
                     &member.repository,
@@ -167,7 +184,10 @@ impl WorkspaceStore {
                     git.as_ref(),
                     cancel,
                 ) {
-                    Ok(observation) => row.observe(observation, &checkout),
+                    Ok(observation) => {
+                        row.checkout_observation_started = Some(started);
+                        row.observe(observation, &checkout);
+                    }
                     Err((status, issue)) => {
                         row.status = status;
                         row.detail = issue.as_ref().map_or_else(
@@ -181,22 +201,34 @@ impl WorkspaceStore {
             },
             &mut observe,
         )?;
-        let warnings = git
-            .is_none()
-            .then(|| GIT_UNAVAILABLE.to_owned())
-            .into_iter()
-            .collect();
-        Ok(WorkspaceStatus {
-            rows,
-            warnings,
-            storage_issue: None,
-        })
+        let mut status = WorkspaceStatus::from_inspected_rows(rows, git.is_some());
+        status.workspace = Some(workspace);
+        Ok(status)
     }
 }
 
 impl WorkspaceStatus {
+    fn from_inspected_rows(rows: Vec<Row>, git_available: bool) -> Self {
+        let storage_issue = rows
+            .iter()
+            .filter_map(|row| row.issue.as_ref())
+            .find(|issue| issue.asset == PathAsset::Storage)
+            .cloned();
+        let warnings = storage_issue
+            .iter()
+            .map(|issue| issue.message.clone())
+            .chain((!git_available).then(|| GIT_UNAVAILABLE.to_owned()))
+            .collect();
+        Self {
+            rows,
+            warnings,
+            storage_issue,
+            workspace: None,
+        }
+    }
+
     fn storage_unavailable(
-        folder: &Path,
+        workspace: WorkspaceSummary,
         members: Vec<WorkspaceMember>,
         reason: String,
         storage_issue: Option<PathIssue>,
@@ -206,7 +238,7 @@ impl WorkspaceStatus {
         let mut rows = Vec::with_capacity(members.len());
         for member in members {
             check_cancel(cancel)?;
-            let mut row = Row::for_member(folder, &member);
+            let mut row = Row::for_member(&workspace.folder, &member);
             row.status = RowStatus::Unavailable;
             row.detail = reason.clone();
             row.issue = storage_issue.clone();
@@ -218,6 +250,7 @@ impl WorkspaceStatus {
             rows,
             warnings: vec![reason],
             storage_issue,
+            workspace: Some(workspace),
         })
     }
 }
@@ -285,29 +318,42 @@ fn inspect(
     git: Option<&Git>,
     cancel: &AtomicBool,
 ) -> Result<Observation, (RowStatus, Option<PathIssue>)> {
-    let bare = bare_storage::observe_repository(registry, repos, repository)
+    let bare = bare_storage::observe_repository(registry, repos, repository).map_err(|issue| {
+        let status = if issue.asset == PathAsset::Storage {
+            RowStatus::Unavailable
+        } else {
+            RowStatus::Error
+        };
+        (status, Some(issue))
+    })?;
+    bare_storage::verify_repository_metadata(&bare)
         .map_err(|issue| (RowStatus::Error, Some(issue)))?;
     let issue = |kind, message| Some(PathIssue::new(PathAsset::Checkout, kind, checkout, message));
     let failure = |kind, message| (RowStatus::Error, issue(kind, message));
     let checkout_directory = match storage::open_directory(checkout) {
         Ok(directory) => directory,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            let still_registered = git.is_some_and(|git| {
-                git.missing_worktree_is_registered(&bare.path, checkout, cancel)
-                    .unwrap_or(false)
-            });
-            let (kind, message) = if still_registered {
-                (
+            let registration =
+                git.map(|git| git.missing_worktree_is_registered(&bare.path, checkout, cancel));
+            let (kind, message) = match registration {
+                Some(Ok(true)) => (
                     PathIssueKind::StaleRegistration,
-                    "The mapped checkout folder is missing, but Git still registers this path. Restore the original checkout and check again.",
-                )
-            } else {
-                (
+                    "The mapped checkout folder is missing, but Git still registers this path. Restore the original checkout and check again.".into(),
+                ),
+                Some(Ok(false)) => (
                     PathIssueKind::Missing,
-                    "The mapped checkout folder is missing. Restore the original checkout and check again.",
-                )
+                    "The mapped checkout folder is missing. Restore the original checkout and check again.".into(),
+                ),
+                Some(Err(reason)) => (
+                    PathIssueKind::RegistrationUnverified,
+                    format!("The mapped checkout folder is missing and its Git registration is unverified. {reason}"),
+                ),
+                None => (
+                    PathIssueKind::RegistrationUnverified,
+                    "The mapped checkout folder is missing. Install Git to check its registration.".into(),
+                ),
             };
-            return Err((RowStatus::Missing, issue(kind, message.into())));
+            return Err((RowStatus::Missing, issue(kind, message)));
         }
         Err(error) => {
             let (kind, message) = match PathIssueKind::from_directory_error(&error) {
@@ -352,7 +398,7 @@ fn inspect(
     git.verify_worktree(checkout, &bare.path, cancel)
         .map_err(|message| failure(PathIssueKind::InvalidGit, message))?;
     git.status(checkout, cancel)
-        .map_err(|message| failure(PathIssueKind::InvalidGit, message))
+        .map_err(|message| failure(PathIssueKind::StatusUnavailable, message))
 }
 
 impl Row {
@@ -365,6 +411,7 @@ impl Row {
                 .into_owned(),
             expected_branch: member.branch.clone(),
             branch: String::new(),
+            checkout_observation_started: None,
             detached: false,
             head: String::new(),
             status: RowStatus::Error,
@@ -434,6 +481,22 @@ mod tests {
             active: Mutex::new(0),
             released: Condvar::new(),
         }
+    }
+
+    #[test]
+    fn a_workers_storage_issue_is_also_reported_for_the_workspace() {
+        let issue = PathIssue::new(
+            PathAsset::Storage,
+            PathIssueKind::Replaced,
+            Path::new("storage"),
+            "The storage folder was replaced during inspection.",
+        );
+        let mut unavailable = row("affected");
+        unavailable.status = RowStatus::Unavailable;
+        unavailable.issue = Some(issue.clone());
+        let status = WorkspaceStatus::from_inspected_rows(vec![row("first"), unavailable], true);
+        assert_eq!(status.storage_issue.as_ref(), Some(&issue));
+        assert_eq!(status.warnings, [issue.message]);
     }
 
     #[test]

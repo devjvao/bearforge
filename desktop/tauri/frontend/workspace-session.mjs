@@ -9,11 +9,15 @@ export function displayFolder(path) {
 const issueTitles = {
   workspace: { missing: 'Workspace folder missing', replaced: 'Folder replaced', inaccessible: 'Folder inaccessible' },
   storage: { missing: 'Storage folder missing', replaced: 'Storage folder replaced', inaccessible: 'Storage folder inaccessible' },
-  bare: { missing: 'Managed bare missing', replaced: 'Managed bare replaced', inaccessible: 'Managed bare inaccessible', invalid_git: 'Invalid managed bare repository' },
+  bare: {
+    missing: 'Managed bare missing', replaced: 'Managed bare replaced', inaccessible: 'Managed bare inaccessible',
+    invalid_git: 'Invalid managed bare repository', identity_unverified: 'Managed bare identity unverified',
+  },
   checkout: {
     missing: 'Checkout missing', replaced: 'Managed checkout path occupied', inaccessible: 'Checkout inaccessible',
     invalid_git: 'Invalid checkout Git state', branch_changed: 'Branch changed',
-    stale_registration: 'Git registration stale or invalid', checkout_occupied: 'Managed checkout path occupied',
+    stale_registration: 'Git registration stale or invalid', registration_unverified: 'Git registration unverified',
+    status_unavailable: 'Checkout status unavailable', checkout_occupied: 'Managed checkout path occupied',
   },
 };
 
@@ -70,6 +74,9 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     statusError: '',
     workspaceIssue: null,
     storageIssue: null,
+    get detailIssue() {
+      return this.loading ? null : (this.workspaceIssue || this.storageIssue);
+    },
     rows: [],
     warnings: [],
   };
@@ -78,7 +85,8 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
   let statusRequest = 0;
   let activeStatus = null;
   let statusStart = Promise.resolve();
-  const newerWorkspaceIssues = new Map();
+  let observationRequest = 0;
+  const latestFolders = new Map();
 
   function withIssue(workspace, issue) {
     if ((workspace.issue ?? null) === issue) return workspace;
@@ -86,17 +94,66 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     return issue ? { ...saved, issue } : saved;
   }
 
-  function recordWorkspaceIssue(workspaceId, issue) {
-    if (state.listing) newerWorkspaceIssues.set(workspaceId, issue);
-    const current = state.workspaces.find(workspace => workspace.id === workspaceId);
-    if (current && (current.issue ?? null) !== issue) {
-      state.workspaces = state.workspaces.map(workspace => workspace === current ? withIssue(workspace, issue) : workspace);
+  function workspaceSummary({ id, name, folder }) {
+    return { id, name, folder };
+  }
+
+  function rememberWorkspace(workspaceId, issue, workspace, verifiedOrder, requestOrder) {
+    const previous = latestFolders.get(workspaceId);
+    if (previous) {
+      const older = Number.isSafeInteger(verifiedOrder) && Number.isSafeInteger(previous.verifiedOrder)
+        ? verifiedOrder < previous.verifiedOrder
+        : requestOrder < previous.requestOrder;
+      if (older) return false;
     }
+    latestFolders.set(workspaceId, {
+      issue, workspace: workspace ?? previous?.workspace, verifiedOrder, requestOrder,
+    });
+    return true;
+  }
+
+  function workspaceCard(card, { workspace, issue }) {
+    const changed = workspace && (workspace.folder !== card.folder || workspace.name !== card.name);
+    return withIssue(changed ? { ...card, ...workspace } : card, issue);
+  }
+
+  function recordWorkspaceIssue(workspaceId, issue, workspace, verifiedOrder, requestOrder) {
+    if (!rememberWorkspace(workspaceId, issue, workspace, verifiedOrder, requestOrder)) return false;
+    const saved = latestFolders.get(workspaceId);
+    state.workspaces = state.workspaces.map(card => card.id === workspaceId ? workspaceCard(card, saved) : card);
+    if (state.workspace?.id === workspaceId) {
+      if (workspace) state.workspace = workspace;
+      state.workspaceIssue = issue;
+    }
+    return true;
+  }
+
+  function observeListedWorkspace(card, requestOrder) {
+    rememberWorkspace(card.id, card.issue ?? null, workspaceSummary(card), card.workspaceObservation, requestOrder);
+    const saved = latestFolders.get(card.id);
+    if (state.workspace?.id === card.id) {
+      if (saved.workspace && saved.workspace.folder !== state.workspace.folder) {
+        invalidateStatus();
+        state.loading = false;
+        state.statusError = '';
+        state.storageIssue = null;
+        state.rows = [];
+        state.warnings = [];
+        state.recentAttention = [];
+      }
+      if (saved.workspace) state.workspace = saved.workspace;
+      state.workspaceIssue = saved.issue;
+    }
+    if (Object.hasOwn(card, 'workspaceObservation')) {
+      const { workspaceObservation, ...workspace } = card;
+      return workspaceCard(workspace, saved);
+    }
+    return workspaceCard(card, saved);
   }
 
   async function loadWorkspaces() {
     const request = ++listRequest;
-    newerWorkspaceIssues.clear();
+    const requestOrder = ++observationRequest;
     state.listing = true;
     state.listError = '';
     state.listErrorCode = '';
@@ -104,8 +161,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     try {
       const workspaces = await invoke('list_workspaces');
       if (request === listRequest) {
-        state.workspaces = workspaces.map(workspace => newerWorkspaceIssues.has(workspace.id)
-          ? withIssue(workspace, newerWorkspaceIssues.get(workspace.id)) : workspace);
+        state.workspaces = workspaces.map(workspace => observeListedWorkspace(workspace, requestOrder));
       }
     } catch (error) {
       if (request === listRequest) {
@@ -114,7 +170,6 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
       }
     } finally {
       if (request === listRequest) {
-        newerWorkspaceIssues.clear();
         state.listing = false;
         onChange();
       }
@@ -135,6 +190,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     if (!state.workspace) return;
     invalidateStatus();
     const request = statusRequest;
+    const requestOrder = ++observationRequest;
     const workspaceId = state.workspace.id;
     state.loading = true;
     state.statusError = '';
@@ -154,23 +210,34 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
       activeStatus = requestId;
       const onRow = createRowChannel(row => {
         if (request !== statusRequest || activeStatus !== requestId) return;
+        const latest = latestFolders.get(workspaceId);
+        if (latest?.issue && latest.requestOrder > requestOrder) return;
         state.rows = [...state.rows.filter(previous => previous.id !== row.id), row];
         onChange();
       });
       const result = await invoke('workspace_status', { workspaceId, requestId, onRow });
       if (request !== statusRequest) return;
+      const workspace = result.workspace && workspaceSummary(result.workspace);
+      const accepted = recordWorkspaceIssue(workspaceId, null, workspace, result.workspaceObservation, requestOrder);
+      if (!accepted && (state.workspaceIssue || (workspace && workspace.folder !== state.workspace.folder))) {
+        state.rows = [];
+        state.storageIssue = null;
+        state.recentAttention = [];
+        return;
+      }
       state.rows = result.rows;
       state.warnings = result.warnings;
-      state.workspaceIssue = null;
       state.storageIssue = result.storageIssue ?? null;
-      recordWorkspaceIssue(workspaceId, null);
       state.recentAttention = result.rows.filter(needsAttention);
     } catch (error) {
       if (request !== statusRequest) return;
+      if (error?.issue) {
+        if (!recordWorkspaceIssue(workspaceId, error.issue, null, error.workspaceObservation, requestOrder)) return;
+      } else if (!(latestFolders.get(workspaceId)?.requestOrder > requestOrder)) {
+        state.workspaceIssue = null;
+      }
       state.statusError = messageFor(error, 'Refresh to try again.');
-      state.workspaceIssue = error?.issue ?? null;
       state.storageIssue = null;
-      if (state.workspaceIssue) recordWorkspaceIssue(workspaceId, state.workspaceIssue);
       state.recentAttention = [];
     } finally {
       if (request === statusRequest) {
@@ -181,13 +248,15 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     }
   }
 
-  function open(workspace) {
-    state.workspace = workspace;
+  function open(workspace, requestOrder = ++observationRequest) {
+    const summary = workspaceSummary(workspace);
+    recordWorkspaceIssue(workspace.id, null, summary, workspace.workspaceObservation, requestOrder);
+    const latest = latestFolders.get(workspace.id);
+    state.workspace = latest.workspace ?? summary;
     state.lastOpenedId = workspace.id;
     state.recentAttention = [];
-    state.workspaceIssue = null;
+    state.workspaceIssue = latest.issue;
     state.storageIssue = null;
-    recordWorkspaceIssue(workspace.id, null);
     try { storage?.setItem(recentKey, workspace.id); }
     catch { /* Preserve the recent workspace for this session. */ }
     state.rows = [];
@@ -199,6 +268,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
   async function openRegistered(workspaceId) {
     if (state.choosing || state.creating || state.review) return;
     const request = ++openRequest;
+    const requestOrder = ++observationRequest;
     invalidateStatus();
     state.loading = false;
     state.openingId = workspaceId;
@@ -206,11 +276,11 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     onChange();
     try {
       const workspace = await invoke('open_workspace', { workspaceId });
-      if (request === openRequest) open(workspace);
+      if (request === openRequest) open(workspace, requestOrder);
     } catch (error) {
       if (request === openRequest) {
         state.notice = messageFor(error, 'Could not open this workspace.');
-        if (error?.issue) recordWorkspaceIssue(workspaceId, error.issue);
+        if (error?.issue) recordWorkspaceIssue(workspaceId, error.issue, null, error.workspaceObservation, requestOrder);
         if (workspaceId === state.lastOpenedId) state.recentAttention = [];
       }
     } finally {

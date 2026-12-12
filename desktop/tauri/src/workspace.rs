@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     fmt, fs, io,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 use serde::Serialize;
@@ -14,6 +15,7 @@ use crate::{
 
 pub struct WorkspaceStore {
     data_dir: PathBuf,
+    folder_observations: Mutex<()>,
 }
 
 #[derive(Debug)]
@@ -40,6 +42,19 @@ pub struct WorkspaceSummary {
     pub id: String,
     pub name: String,
     pub folder: PathBuf,
+    #[serde(skip)]
+    folder_observation: Option<u64>,
+}
+
+impl WorkspaceSummary {
+    pub fn folder_observation(&self) -> Option<u64> {
+        self.folder_observation
+    }
+
+    pub(crate) fn with_folder_observation(mut self, sequence: u64) -> Self {
+        self.folder_observation = Some(sequence);
+        self
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -74,6 +89,7 @@ pub struct WorkspaceError {
     code: &'static str,
     message: String,
     issue: Option<Box<PathIssue>>,
+    folder_observation: Option<u64>,
 }
 
 impl WorkspaceError {
@@ -82,6 +98,7 @@ impl WorkspaceError {
             code,
             message: message.into(),
             issue: None,
+            folder_observation: None,
         }
     }
 
@@ -91,6 +108,17 @@ impl WorkspaceError {
 
     pub fn issue(&self) -> Option<&PathIssue> {
         self.issue.as_deref()
+    }
+
+    pub fn folder_observation(&self) -> Option<u64> {
+        self.folder_observation
+    }
+
+    pub(crate) fn with_folder_observation(mut self, sequence: u64) -> Self {
+        if self.issue.is_some() {
+            self.folder_observation = Some(sequence);
+        }
+        self
     }
 }
 
@@ -104,7 +132,10 @@ impl std::error::Error for WorkspaceError {}
 
 impl WorkspaceStore {
     pub fn new(data_dir: PathBuf) -> Self {
-        Self { data_dir }
+        Self {
+            data_dir,
+            folder_observations: Mutex::new(()),
+        }
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -138,7 +169,8 @@ impl WorkspaceStore {
                     connection_id: registry.repository_connection_id(id).map(str::to_owned),
                     issue: match &storage {
                         Some(Ok(root)) => {
-                            crate::bare_storage::observe_repository(&registry, root, id).err()
+                            crate::bare_storage::verify_catalog_repository(&registry, root, id)
+                                .err()
                         }
                         Some(Err(issue)) => Some(issue.clone()),
                         None => None,
@@ -148,17 +180,31 @@ impl WorkspaceStore {
             .collect())
     }
 
+    pub(crate) fn observe_workspace_folders<T>(&self, verify: impl FnOnce(u64) -> T) -> T {
+        // Order the registry snapshot and folder checks together. Git work and
+        // streamed results run after the caller leaves this preflight.
+        let _guard = self
+            .folder_observations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        verify(crate::state::next_observation_sequence())
+    }
+
     pub fn list_workspaces(&self) -> Result<Vec<WorkspaceListEntry>, WorkspaceError> {
-        let registry = Registry::read(&self.data_dir)?;
-        let mut entries: Vec<_> = registry
-            .workspaces
-            .iter()
-            .map(|(id, record)| WorkspaceListEntry {
-                workspace: summary(id, record),
-                worktree_count: record.members.len(),
-                issue: verify_workspace_folder(record).err(),
-            })
-            .collect();
+        let mut entries: Vec<_> = self.observe_workspace_folders(|sequence| {
+            let registry = Registry::read(&self.data_dir)?;
+            Ok::<_, WorkspaceError>(
+                registry
+                    .workspaces
+                    .iter()
+                    .map(|(id, record)| WorkspaceListEntry {
+                        workspace: summary(id, record).with_folder_observation(sequence),
+                        worktree_count: record.members.len(),
+                        issue: verify_workspace_folder(&record.folder, &record.identity).err(),
+                    })
+                    .collect(),
+            )
+        })?;
         entries.sort_unstable_by(|left, right| {
             (&left.workspace.name, &left.workspace.id)
                 .cmp(&(&right.workspace.name, &right.workspace.id))
@@ -232,9 +278,12 @@ impl WorkspaceStore {
     }
 
     pub fn open_workspace(&self, id: &str) -> Result<WorkspaceSummary, WorkspaceError> {
-        let registry = Registry::read(&self.data_dir)?;
-        let (record, _directory) = verify_registered_workspace(&registry, id)?;
-        Ok(summary(id, record))
+        self.observe_workspace_folders(|sequence| {
+            let registry = Registry::read(&self.data_dir)?;
+            let (record, _directory) = verify_registered_workspace(&registry, id)
+                .map_err(|error| error.with_folder_observation(sequence))?;
+            Ok(summary(id, record).with_folder_observation(sequence))
+        })
     }
 
     pub fn workspace_with_members(
@@ -303,20 +352,26 @@ fn verify_registered_workspace<'a>(
     let record = registry.workspaces.get(id).ok_or_else(|| {
         WorkspaceError::new("not_registered", "This workspace is no longer registered.")
     })?;
-    let directory = verify_workspace_folder(record).map_err(|issue| WorkspaceError {
-        code: if matches!(issue.kind, PathIssueKind::Replaced) {
-            "workspace_changed"
-        } else {
-            "invalid_folder"
-        },
-        message: issue.message.clone(),
-        issue: Some(Box::new(issue)),
+    let directory = verify_workspace_folder(&record.folder, &record.identity).map_err(|issue| {
+        WorkspaceError {
+            code: if matches!(issue.kind, PathIssueKind::Replaced) {
+                "workspace_changed"
+            } else {
+                "invalid_folder"
+            },
+            message: issue.message.clone(),
+            issue: Some(Box::new(issue)),
+            folder_observation: None,
+        }
     })?;
     Ok((record, directory))
 }
 
-fn verify_workspace_folder(record: &WorkspaceRecord) -> Result<storage::OpenDirectory, PathIssue> {
-    let directory = storage::open_directory(&record.folder).map_err(|error| {
+pub(crate) fn verify_workspace_folder(
+    folder: &Path,
+    identity: &storage::DirectoryIdentity,
+) -> Result<storage::OpenDirectory, PathIssue> {
+    let directory = storage::open_directory(folder).map_err(|error| {
         let kind = PathIssueKind::from_directory_error(&error);
         let message = match kind {
             PathIssueKind::Missing => {
@@ -330,15 +385,13 @@ fn verify_workspace_folder(record: &WorkspaceRecord) -> Result<storage::OpenDire
             }
             _ => format!("Could not inspect the saved workspace folder ({error})."),
         };
-        PathIssue::new(PathAsset::Workspace, kind, &record.folder, message)
+        PathIssue::new(PathAsset::Workspace, kind, folder, message)
     })?;
-    if directory.identity != record.identity
-        || !storage::paths_equal(&directory.path, &record.folder)
-    {
+    if directory.identity != *identity || !storage::paths_equal(&directory.path, folder) {
         return Err(PathIssue::new(
             PathAsset::Workspace,
             PathIssueKind::Replaced,
-            &record.folder,
+            folder,
             "Restore the original workspace folder to its saved path and check again.",
         ));
     }
@@ -354,6 +407,7 @@ fn summary(id: &str, record: &WorkspaceRecord) -> WorkspaceSummary {
         id: id.to_owned(),
         name: display_name.to_string_lossy().into_owned(),
         folder: record.folder.clone(),
+        folder_observation: None,
     }
 }
 

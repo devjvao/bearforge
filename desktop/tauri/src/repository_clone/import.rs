@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 use uuid::Uuid;
@@ -80,6 +80,21 @@ pub(super) fn operation_id(name: &str) -> Option<&str> {
         .filter(|id| valid_id(id))
 }
 
+pub(super) fn pending_advisory_destinations(
+    pending: &operation_file::BoundPending<'_>,
+    name: &str,
+    id: &str,
+    root: &storage::OpenDirectory,
+) -> Result<Vec<(PathBuf, storage::DirectoryIdentity)>, WorkspaceError> {
+    let batch: Batch = pending.read_record(name)?;
+    Ok(batch
+        .validate(id)?
+        .rows
+        .into_iter()
+        .filter_map(|row| row.child?.pending_advisory_destination(root))
+        .collect())
+}
+
 impl Batch {
     fn new(review: &ImportReview) -> Self {
         Self {
@@ -121,6 +136,11 @@ impl Batch {
     }
     fn read(path: &Path, id: &str) -> Result<Self, WorkspaceError> {
         let batch: Self = operation_file::read(path)?;
+        batch.validate(id)
+    }
+
+    fn validate(self, id: &str) -> Result<Self, WorkspaceError> {
+        let batch = self;
         let bad = || conflict("The import journal contains invalid fields.");
         if batch.id != id
             || batch.version != 1
