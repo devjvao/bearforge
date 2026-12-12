@@ -22,6 +22,13 @@ let catalogStatus;
 let openedCatalogWorkspace;
 const catalogWorkspaces = workspaces.map((workspace,i)=>({...workspace,name:'Atlas',folder:'D:/work/'+(i+1)+'/Atlas'}));
 let selected, pendingBatch, pendingPR, pendingReview, pendingStatus, listFailure = false;
+let pendingAdvisory, canceledAdvisory;
+let driftRecoveryFixture;
+const workspaceMissing = {asset:'workspace',kind:'missing',path:'D:/work/alpha',message:'Restore the original folder if it is available.'};
+const checkoutMissing = {asset:'checkout',kind:'stale_registration',path:'D:/work/beta/api',message:'The checkout is missing and its registration remains.'};
+const registryMissing = {code:'registry_missing',message:'The saved registry is missing. Preserve the pending operation journals.'};
+let pendingRecovery = null;
+let recoveredAlpha = false;
 const sourceBranch = 'codex/2-5-add-courts-to-a-venue-with-pricing';
 const pullRequests = [
   {number:25,title:'Fix workspace import',targetBranch:'main',state:'open',url:'https://github.com/acme/a/pull/25'},
@@ -32,7 +39,39 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
   if (layoutResponses && Object.hasOwn(layoutResponses, command)) return layoutResponses[command];
   calls.push(command);
   switch (command) {
-    case 'list_workspaces': return workspaces;
+    case 'list_workspaces':
+      if (driftRecoveryFixture === 'registry') throw registryMissing;
+      if (driftRecoveryFixture === 'paths') return [recoveredAlpha
+        ? {...workspaces[0],folder:'D:/moved/alpha'} : {...workspaces[0],issue:workspaceMissing},workspaces[1]];
+      return workspaces;
+    case 'choose_workspace_relocation':
+      if (args.workspaceId !== 'alpha') throw Error('Expected to locate Alpha');
+      return {workspaceId:'alpha',savedPath:'D:/work/alpha',observedPath:'D:/moved/alpha',savedIdentity:'vol/45',
+        observedIdentity:'vol/45',identityMatch:true,members:[],blockers:[],canConfirm:true,token:'location-token',
+        preserves:['Files in the original workspace.'],cannotRecover:[]};
+    case 'review_missing_checkout':
+      if (args.workspaceId !== 'beta' || args.repositoryId !== 'api') throw Error('Expected to review Beta/api');
+      return {workspaceId:'beta',repositoryId:'api',savedPath:'D:/work/beta/api',barePath:'D:/bare/api.git',
+        workspaceIdentityVerified:true,bareIdentityVerified:true,expectedBranch:'main',expectedHead:'abcdef',
+        registrations:[{path:'D:/work/beta/api',branch:'main',head:'abcdef',locked:true,stale:true,atSavedPath:true}],
+        blockers:['Resolve the locked Git registration.'],preserves:['The bare repository and its local refs.'],
+        cannotRecover:['Uncommitted files from the missing checkout.']};
+    case 'cancel_recovery_review': return;
+    case 'list_recovery_operations': return pendingRecovery ? [pendingRecovery] : [];
+    case 'confirm_recovery_repair':
+      if (args.token !== 'location-token' || !args.requestId) throw Error('Expected the reviewed recovery token');
+      pendingRecovery = {id:'reviewed-relocation',kind:'relocate',workspaceId:'alpha',
+        destination:'D:/moved/alpha',canResume:true,detail:'Ready to continue the recorded repair.'};
+      throw Error('The repair was interrupted.');
+    case 'resume_recovery_repair':
+      if (args.id !== pendingRecovery?.id || args.kind !== 'relocate' || !args.requestId) throw Error('Expected the recorded repair');
+      pendingRecovery = null;
+      recoveredAlpha = true;
+      return null;
+    case 'choose_recovery_backup':
+      if (args.scope !== 'registry') throw Error('Expected the registry backup review');
+      return {scope:'registry',savedPath:'D:/data/state.json',observedPath:'D:/backup/state.json',
+        members:[],blockers:['Review the operation journal before restoring this backup.']};
     case 'choose_workspace_folder': throw Error('Could not inspect the folder (O sistema não pode encontrar o arquivo especificado. (os error 2)).');
     case 'open_workspace':
       if (catalogMembershipFixture) {
@@ -43,6 +82,9 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
     case 'begin_workspace_status': return String(calls.length);
     case 'cancel_workspace_status': return;
     case 'workspace_status':
+      if (driftRecoveryFixture === 'paths' && args.workspaceId === 'beta') {
+        return {rows:[{id:'api',folder:checkoutMissing.path,expectedBranch:'main',status:'missing',issue:checkoutMissing}],warnings:[]};
+      }
       if (catalogMembershipFixture) {
         const rows = ['aaa','api'].map(id=>({id,branch:'main',folder:'D:/work/Atlas/'+id,head:'abcdef',status:'clean'}));
         args.onRow.onmessage(rows[0]);
@@ -54,6 +96,20 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
       if (pendingStatus) return new Promise(resolve=>{pendingStatus=resolve;});
       return {rows:[],warnings:[]};
     case 'get_bare_storage': return {kind:'verified',folder:'D:/bare'};
+    case 'begin_advisory_scan': return String(calls.length);
+    case 'cancel_advisory_scan': canceledAdvisory = args.requestId; return;
+    case 'scan_path_advisories':
+      if (args.scope === 'storage') return {advisories:[
+        {kind:'unregistered_bare',path:'D:/bare/manual.git'},
+        {kind:'origin_changed',path:'D:/bare/api.git',repositoryId:'api'},
+      ],capped:false,inaccessible:false};
+      if (args.workspaceId === 'alpha') return new Promise(resolve => {
+        pendingAdvisory = {id:args.requestId,resolve};
+      });
+      return {advisories:[
+        {kind:'unmanaged_clone',path:'D:/work/beta/own'},
+        {kind:'unmanaged_linked_worktree',path:'D:/work/beta/other',branch:'review',repositoryId:'api'},
+      ],capped:true,inaccessible:true};
     case 'list_clone_operations': if (listFailure) throw Error('Could not read operation records'); return pausedClone ? [pausedClone] : [];
     case 'review_clone_abandon':
       if (args.id !== pausedClone.id) throw Error('Wrong clone');
@@ -68,6 +124,7 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
       pausedClone = null;
       return ['D:/bare/.bearforge-clone-stage'];
     case 'list_repositories':
+      if (driftRecoveryFixture === 'registry') throw registryMissing;
       if (catalogMembershipFixture) return [
         {id:'api',workspaceCount:2,workspaces:catalogWorkspaces},
         {id:'tools',workspaceCount:1,workspaces:[catalogWorkspaces[0]]},
@@ -496,6 +553,72 @@ async function run() {
   await until(()=>!by('confirm-reassignment').disabled, 'separate authorized grant');
   click('confirm-reassignment');
   await until(()=>!by('reassign-dialog').open && !reassign() && orphanedConnection === 'other','repository now uses the replacement account');
+
+  check(!calls.includes('begin_advisory_scan'),'navigation does not start advisory scans');
+  const catalogCount = by('repository-count').textContent;
+  click('storage-advisory-check');
+  await until(()=>by('storage-advisory-rows').children.length===2,'bare storage advisory rows');
+  check(by('storage-advisory-rows').textContent.includes('D:/bare/manual.git') &&
+    by('storage-advisory-rows').textContent.includes('Origin changed') &&
+    by('repository-count').textContent===catalogCount &&
+    !by('catalog-rows').textContent.includes('manual.git'),'advisories preserve the managed repository list');
+
+  click('show-workspaces');
+  await until(()=>by('workspace-list').querySelector('[data-workspace=alpha]'),'saved Alpha workspace');
+  by('workspace-list').querySelector('[data-workspace=alpha]').click();
+  await until(()=>by('workspace-title').textContent==='Alpha' && !by('workspace-advisory-check').disabled,'Alpha advisory action');
+  click('workspace-advisory-check');
+  await until(()=>pendingAdvisory,'pending advisory scan');
+  click('workspace-back');
+  await until(()=>by('workspace-list').querySelector('[data-workspace=beta]'),'saved Beta workspace');
+  by('workspace-list').querySelector('[data-workspace=beta]').click();
+  await until(()=>by('workspace-title').textContent==='Beta' && !by('workspace-advisory-check').disabled,'Beta advisory action');
+  check(canceledAdvisory===pendingAdvisory.id,'workspace navigation cancels the current advisory request');
+  pendingAdvisory.resolve({advisories:[{kind:'unmanaged_clone',path:'D:/work/alpha/stale'}],capped:false,inaccessible:false});
+  click('workspace-advisory-check');
+  await until(()=>by('workspace-advisory-rows').children.length===2,'current workspace advisory rows');
+  check(by('workspace-advisory-rows').textContent.includes('D:/work/beta/other') &&
+    by('workspace-advisory-rows').textContent.includes('Branch review') &&
+    !by('workspace-advisory-rows').textContent.includes('alpha/stale') &&
+    by('workspace-advisory-status').textContent.includes('scan limit') &&
+    by('workspace-advisory-status').textContent.includes('could not be checked') &&
+    by('repository-rows').children.length===0,'advisories preserve worktree rows and show incomplete checks');
+  check(document.documentElement.scrollWidth <= window.innerWidth+1,'advisories fit the viewport');
+
+  driftRecoveryFixture = 'paths';
+  click('workspace-back');
+  await until(()=>by('workspace-list').querySelector('[data-locate-workspace=alpha]:enabled'),'Locate original workspace action');
+  by('workspace-list').querySelector('[data-locate-workspace=alpha]').click();
+  await until(()=>by('drift-recovery-dialog').open && by('drift-recovery-facts').textContent.includes('D:/moved/alpha'),'original folder review');
+  check(by('drift-recovery-facts').textContent.includes('Original directory verified') &&
+    by('drift-recovery-confirm').checkVisibility(),'verified original location offers explicit confirmation');
+  click('drift-recovery-confirm');
+  await until(()=>by('drift-recovery-error').textContent.includes('interrupted'),'interrupted repair stays visible');
+  click('drift-recovery-close');
+  click('show-settings');
+  click('settings-operations');
+  await until(()=>by('operation-list').querySelector('[data-workflow=repair]'),'pending repair is listed');
+  by('operation-list').querySelector('[data-workflow=repair]').click();
+  await until(()=>by('recovery-feedback').textContent.includes('Recovered workspace location'),'repair resume finishes');
+  click('show-workspaces');
+  await until(()=>by('workspace-list').textContent.includes('D:/moved/alpha'),'relocated workspace list refreshes');
+  by('workspace-list').querySelector('[data-workspace=beta]').click();
+  await until(()=>by('review-missing-checkout').checkVisibility() && !by('review-missing-checkout').disabled,'missing checkout action');
+  click('review-missing-checkout');
+  await until(()=>by('drift-recovery-facts').textContent.includes('Resolve the locked Git registration.'),'missing checkout review');
+  check(by('drift-recovery-facts').textContent.includes('Uncommitted files') &&
+    by('drift-recovery-confirm').hidden &&
+    by('drift-recovery-dialog').scrollWidth<=by('drift-recovery-dialog').clientWidth+1,'checkout review explains lost files and fits the viewport');
+  click('drift-recovery-close');
+
+  driftRecoveryFixture = 'registry';
+  click('show-repositories');
+  await until(()=>by('catalog-error-message').textContent===registryMissing.message,'structured recovery guidance in the repository catalog');
+  click('review-catalog-registry-backup');
+  await until(()=>by('drift-recovery-facts').textContent.includes('D:/backup/state.json'),'registry backup review');
+  check(by('drift-recovery-confirm').hidden && by('drift-recovery-facts').textContent.includes('Review the operation journal'),
+    'backup checks preserve pending operation evidence');
+  click('drift-recovery-close');
   await report('passed');
 }
 window.addEventListener('DOMContentLoaded',()=>run().catch(error=>report(error.stack || String(error))));

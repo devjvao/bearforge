@@ -14,13 +14,15 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    WorkspaceError, WorkspaceMember, WorkspaceStore,
+    WorkspaceError, WorkspaceMember, WorkspaceStore, bare_storage,
     git::{Git, Observation},
+    path_issue::{PathAsset, PathIssue, PathIssueKind},
     state::Registry,
-    storage,
+    storage::{self, OpenDirectory},
 };
 
 const STATUS_WORKERS: usize = 4;
+const GIT_UNAVAILABLE: &str = "Git is not available on PATH.";
 static STATUS_SLOTS: StatusSlots = StatusSlots {
     active: Mutex::new(0),
     released: Condvar::new(),
@@ -59,19 +61,27 @@ impl Drop for StatusPermit<'_> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkspaceStatus {
     pub rows: Vec<Row>,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_issue: Option<PathIssue>,
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Row {
     pub id: String,
     pub folder: String,
+    pub expected_branch: String,
     pub branch: String,
+    pub detached: bool,
     pub head: String,
     pub status: RowStatus,
     pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<PathIssue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ahead: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -102,31 +112,40 @@ impl WorkspaceStore {
     ) -> Result<WorkspaceStatus, WorkspaceError> {
         check_cancel(cancel)?;
         let registry = Registry::read(self.data_dir())?;
-        let (workspace, members) = Self::members_in_registry(&registry, id)?;
+        let (workspace, members, _workspace_directory) =
+            Self::members_with_directory_in_registry(&registry, id)?;
         check_cancel(cancel)?;
         if members.is_empty() {
             return Ok(WorkspaceStatus {
                 rows: Vec::new(),
                 warnings: Vec::new(),
+                storage_issue: None,
             });
         }
 
-        let repos = match registry.bare_storage.as_ref().map(|s| s.open()).transpose() {
+        let repos = match registry
+            .bare_storage
+            .as_ref()
+            .map(|s| s.observe())
+            .transpose()
+        {
             Ok(Some(directory)) => directory,
             Ok(None) => {
                 return WorkspaceStatus::storage_unavailable(
                     &workspace.folder,
                     members,
                     "Choose a bare repository folder under Storage in Settings.".to_owned(),
+                    None,
                     cancel,
                     &mut observe,
                 );
             }
-            Err(error) => {
+            Err(issue) => {
                 return WorkspaceStatus::storage_unavailable(
                     &workspace.folder,
                     members,
-                    error.to_string(),
+                    issue.message.clone(),
+                    Some(issue),
                     cancel,
                     &mut observe,
                 );
@@ -140,19 +159,22 @@ impl WorkspaceStore {
             |member| {
                 let mut row = Row::for_member(&workspace.folder, member);
                 let checkout = workspace.folder.join(&member.repository);
-                let bare = repos.path.join(format!("{}.git", member.repository));
                 match inspect(
                     &registry,
                     &member.repository,
-                    &bare,
+                    &repos,
                     &checkout,
                     git.as_ref(),
                     cancel,
                 ) {
-                    Ok(observation) => row.observe(observation, &member.branch),
-                    Err((status, detail)) => {
+                    Ok(observation) => row.observe(observation, &checkout),
+                    Err((status, issue)) => {
                         row.status = status;
-                        row.detail = detail;
+                        row.detail = issue.as_ref().map_or_else(
+                            || GIT_UNAVAILABLE.to_owned(),
+                            |issue| issue.message.clone(),
+                        );
+                        row.issue = issue;
                     }
                 }
                 row
@@ -161,10 +183,14 @@ impl WorkspaceStore {
         )?;
         let warnings = git
             .is_none()
-            .then(|| "Git is not available on PATH.".to_owned())
+            .then(|| GIT_UNAVAILABLE.to_owned())
             .into_iter()
             .collect();
-        Ok(WorkspaceStatus { rows, warnings })
+        Ok(WorkspaceStatus {
+            rows,
+            warnings,
+            storage_issue: None,
+        })
     }
 }
 
@@ -173,6 +199,7 @@ impl WorkspaceStatus {
         folder: &Path,
         members: Vec<WorkspaceMember>,
         reason: String,
+        storage_issue: Option<PathIssue>,
         cancel: &AtomicBool,
         observe: &mut impl FnMut(&Row),
     ) -> Result<Self, WorkspaceError> {
@@ -182,6 +209,7 @@ impl WorkspaceStatus {
             let mut row = Row::for_member(folder, &member);
             row.status = RowStatus::Unavailable;
             row.detail = reason.clone();
+            row.issue = storage_issue.clone();
             observe(&row);
             rows.push(row);
         }
@@ -189,6 +217,7 @@ impl WorkspaceStatus {
         Ok(Self {
             rows,
             warnings: vec![reason],
+            storage_issue,
         })
     }
 }
@@ -251,52 +280,79 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), WorkspaceError> {
 fn inspect(
     registry: &Registry,
     repository: &str,
-    bare: &Path,
+    repos: &OpenDirectory,
     checkout: &Path,
     git: Option<&Git>,
     cancel: &AtomicBool,
-) -> Result<Observation, (RowStatus, String)> {
-    let failure = |message| (RowStatus::Error, message);
-    let bare = storage::open_directory(bare)
-        .map_err(|_| failure("The managed bare repository is missing or replaced.".into()))?;
-    registry
-        .verify_repository_identity(repository, &bare.identity)
-        .map_err(|e| failure(e.to_string()))?;
-    if !is_real_directory(checkout).map_err(failure)? {
-        return Err((
-            RowStatus::Missing,
-            "The mapped checkout folder is missing.".to_owned(),
-        ));
-    }
+) -> Result<Observation, (RowStatus, Option<PathIssue>)> {
+    let bare = bare_storage::observe_repository(registry, repos, repository)
+        .map_err(|issue| (RowStatus::Error, Some(issue)))?;
+    let issue = |kind, message| Some(PathIssue::new(PathAsset::Checkout, kind, checkout, message));
+    let failure = |kind, message| (RowStatus::Error, issue(kind, message));
+    let checkout_directory = match storage::open_directory(checkout) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let still_registered = git.is_some_and(|git| {
+                git.missing_worktree_is_registered(&bare.path, checkout, cancel)
+                    .unwrap_or(false)
+            });
+            let (kind, message) = if still_registered {
+                (
+                    PathIssueKind::StaleRegistration,
+                    "The mapped checkout folder is missing, but Git still registers this path. Restore the original checkout and check again.",
+                )
+            } else {
+                (
+                    PathIssueKind::Missing,
+                    "The mapped checkout folder is missing. Restore the original checkout and check again.",
+                )
+            };
+            return Err((RowStatus::Missing, issue(kind, message.into())));
+        }
+        Err(error) => {
+            let (kind, message) = match PathIssueKind::from_directory_error(&error) {
+                PathIssueKind::Replaced => (
+                    PathIssueKind::CheckoutOccupied,
+                    "The mapped checkout path is occupied by a file or filesystem link.".into(),
+                ),
+                _ => (
+                    PathIssueKind::Inaccessible,
+                    format!("Could not inspect the mapped checkout folder: {error}"),
+                ),
+            };
+            return Err(failure(kind, message));
+        }
+    };
+    let checkout = &checkout_directory.path;
 
     let link = fs::symlink_metadata(checkout.join(".git")).map_err(|error| {
-        failure(format!(
-            "Could not inspect the checkout's Git link: {error}"
-        ))
-    })?;
-    if !link.is_file() || crate::storage::is_link(&link) {
-        return Err(failure(
-            "The checkout's Git link is not a regular file.".to_owned(),
-        ));
-    }
-    let git = git.ok_or_else(|| {
-        (
-            RowStatus::Unavailable,
-            "Git is not available on PATH.".to_owned(),
+        let kind = if error.kind() == ErrorKind::NotFound {
+            PathIssueKind::InvalidGit
+        } else {
+            PathIssueKind::Inaccessible
+        };
+        failure(
+            kind,
+            format!("Could not inspect the checkout's Git link: {error}"),
         )
     })?;
-    git.verify_worktree(checkout, &bare.path, cancel)
-        .map_err(failure)?;
-    git.status(checkout, cancel).map_err(failure)
-}
-
-fn is_real_directory(path: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() && !crate::storage::is_link(&metadata) => Ok(true),
-        Ok(_) => Err(format!("{} is not a real directory.", path.display())),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!("Could not inspect {}: {error}", path.display())),
+    if link.is_dir() && !storage::is_link(&link) {
+        return Err(failure(
+            PathIssueKind::CheckoutOccupied,
+            "The mapped checkout path contains its own .git directory. A managed checkout requires a linked worktree.".into(),
+        ));
     }
+    if !link.is_file() || storage::is_link(&link) {
+        return Err(failure(
+            PathIssueKind::InvalidGit,
+            "The checkout's Git link must be a regular file.".into(),
+        ));
+    }
+    let git = git.ok_or((RowStatus::Unavailable, None))?;
+    git.verify_worktree(checkout, &bare.path, cancel)
+        .map_err(|message| failure(PathIssueKind::InvalidGit, message))?;
+    git.status(checkout, cancel)
+        .map_err(|message| failure(PathIssueKind::InvalidGit, message))
 }
 
 impl Row {
@@ -307,17 +363,21 @@ impl Row {
                 .join(&member.repository)
                 .to_string_lossy()
                 .into_owned(),
+            expected_branch: member.branch.clone(),
             branch: String::new(),
+            detached: false,
             head: String::new(),
             status: RowStatus::Error,
             detail: String::new(),
+            issue: None,
             ahead: None,
             behind: None,
         }
     }
 
-    fn observe(&mut self, state: Observation, expected: &str) {
+    fn observe(&mut self, state: Observation, checkout: &Path) {
         self.branch = state.branch;
+        self.detached = state.detached;
         self.head = state.head;
         self.ahead = state.ahead;
         self.behind = state.behind;
@@ -326,18 +386,24 @@ impl Row {
             1 => "1 local change.".to_owned(),
             count => format!("{count} local changes."),
         };
-        if state.detached || self.branch != expected {
+        if state.detached || self.branch != self.expected_branch {
             self.status = RowStatus::Drift;
             let actual = if state.detached {
                 "HEAD is detached".to_owned()
             } else {
                 format!("checked out {}", self.branch)
             };
-            self.detail = format!("Expected {expected}, {actual}.");
+            self.detail = format!("Expected {}, {actual}.", self.expected_branch);
             if !changes.is_empty() {
                 self.detail.push(' ');
                 self.detail.push_str(&changes);
             }
+            self.issue = Some(PathIssue::new(
+                PathAsset::Checkout,
+                PathIssueKind::BranchChanged,
+                checkout,
+                self.detail.clone(),
+            ));
         } else if changes.is_empty() {
             self.status = RowStatus::Clean;
             self.detail = "Working tree is clean.".to_owned();

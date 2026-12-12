@@ -81,6 +81,10 @@ impl Registry {
         self.repositories.keys()
     }
 
+    pub(crate) fn repository_identity(&self, id: &str) -> Option<&storage::DirectoryIdentity> {
+        self.repositories.get(id)?.identity.as_ref()
+    }
+
     pub fn repository_origin(&self, id: &str) -> Option<&str> {
         self.repositories
             .get(id)
@@ -185,41 +189,60 @@ impl Registry {
     }
 
     pub fn read_with_revision(data_dir: &Path) -> Result<(Self, Vec<u8>), WorkspaceError> {
-        let read = || -> io::Result<Option<Vec<u8>>> {
-            match storage::check_directory_chain(data_dir) {
-                Ok(()) => (),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error),
-            }
-            let path = data_dir.join(STATE_FILE);
-            let metadata = match fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error),
+        let Some(bytes) = read_registry_file(&data_dir.join(STATE_FILE)).map_err(storage_error)?
+        else {
+            // The journal directory is created only when checkpointing an
+            // operation. Its presence survives the retirement of the last record.
+            return match storage::check_directory_chain(&data_dir.join("operations/pending")) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    Ok((Self::default(), Vec::new()))
+                }
+                Ok(()) => Err(registry_recovery_error(
+                    "registry_missing",
+                    "The workspace registry is missing, but its operation directory still exists.",
+                )),
+                Err(_) => Err(registry_recovery_error(
+                    "registry_missing",
+                    "The workspace registry is missing and the operation directory could not be checked.",
+                )),
             };
-            storage::require_regular_file(&metadata)?;
-            let mut options = OpenOptions::new();
-            options.read(true);
-            storage::protect_against_reparse(&mut options);
-            let file = options.open(&path)?;
-            storage::require_regular_file(&file.metadata()?)?;
-            let mut bytes = Vec::new();
-            file.take(MAX_STATE + 1).read_to_end(&mut bytes)?;
-            Ok(Some(bytes))
         };
-        let Some(bytes) = read().map_err(storage_error)? else {
-            return Ok((Self::default(), Vec::new()));
-        };
+        Ok((Self::decode(&bytes)?, bytes))
+    }
+
+    pub(crate) fn read_recovery_backup(path: &Path) -> Result<(Self, Vec<u8>), WorkspaceError> {
+        let bytes = read_registry_file(path)
+            .map_err(storage_error)?
+            .ok_or_else(|| {
+                registry_recovery_error(
+                    "invalid_registry",
+                    "The selected registry backup is missing.",
+                )
+            })?;
+        Ok((Self::decode(&bytes)?, bytes))
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, WorkspaceError> {
         if bytes.len() as u64 > MAX_STATE {
-            return Err(invalid_state("The workspace registry exceeds 2 MiB."));
+            return Err(registry_recovery_error(
+                "invalid_registry",
+                "The workspace registry exceeds 2 MiB.",
+            ));
         }
-        let registry: Self = serde_json::from_slice(&bytes).map_err(|error| {
-            invalid_state(format!(
-                "The workspace registry could not be read ({error})."
-            ))
+        let registry: Self = serde_json::from_slice(bytes).map_err(|error| {
+            registry_recovery_error(
+                "invalid_registry",
+                &format!(
+                    "The workspace registry could not be read at line {}, column {}.",
+                    error.line(),
+                    error.column()
+                ),
+            )
         })?;
-        registry.validate()?;
-        Ok((registry, bytes))
+        registry
+            .validate()
+            .map_err(|error| registry_recovery_error("invalid_registry", &error.to_string()))?;
+        Ok(registry)
     }
 
     fn validate(&self) -> Result<(), WorkspaceError> {
@@ -331,6 +354,36 @@ impl Registry {
     }
 }
 
+fn read_registry_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "expected a registry file path")
+    })?;
+    match storage::check_directory_chain(parent) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    storage::require_regular_file(&metadata)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    storage::protect_against_reparse(&mut options);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    storage::require_regular_file(&file.metadata()?)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_STATE + 1).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
 pub(crate) fn valid_uuid(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id)
 }
@@ -353,6 +406,15 @@ pub(crate) fn valid_repository_id(id: &str) -> bool {
 
 fn invalid_state(message: impl Into<String>) -> WorkspaceError {
     WorkspaceError::new("invalid_registry", message)
+}
+
+fn registry_recovery_error(code: &'static str, detail: &str) -> WorkspaceError {
+    WorkspaceError::new(
+        code,
+        format!(
+            "{detail} Keep the registry file and operation records for inspection. Verify a known backup before restoring it."
+        ),
+    )
 }
 
 fn storage_error(error: io::Error) -> WorkspaceError {

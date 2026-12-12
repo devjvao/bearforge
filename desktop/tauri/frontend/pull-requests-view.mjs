@@ -7,6 +7,17 @@ function textElement(tag, text, cls) {
   return node;
 }
 
+export function pullRequestBranchNote(observation, checkout) {
+  if (!checkout || observation.observedAt == null || !observation.branch) return '';
+  if (checkout.detached) {
+    return `Observed for ${observation.branch}. The checkout now has a detached HEAD.`;
+  }
+  if (checkout.branch && checkout.branch !== observation.branch) {
+    return `Observed for ${observation.branch}. The checkout is now on ${checkout.branch}.`;
+  }
+  return '';
+}
+
 function renderPullRequest(row, item, open) {
   const record = document.createElement('div');
   record.className = 'pr-record';
@@ -59,6 +70,9 @@ function renderObservation(row, open) {
     heading.append(time);
   }
   section.append(heading);
+  const branchNote = textElement('p', '', 'pr-branch-note notice');
+  branchNote.hidden = true;
+  section.append(branchNote);
   if (row.branch && !row.pullRequests.length) section.append(textElement('code', row.branch));
   if (row.error) section.append(textElement('p',row.error,'notice'));
   else if (!row.pullRequests.length) section.append(textElement('p','No pull requests found for this branch.','subtle'));
@@ -68,6 +82,7 @@ function renderObservation(row, open) {
 
 export function bindPullRequestsView(e, prs, connections, openConnections) {
   let active = false, workspaceId, lastResult, lastConnections;
+  let checkoutRows = [], lastCheckoutRows;
   const picker = e['pr-connection'];
   function chooseTab(showPRs) {
     if (active !== showPRs) e['page-content'].scrollTop = 0;
@@ -85,12 +100,14 @@ export function bindPullRequestsView(e, prs, connections, openConnections) {
     render(workspaceId);
   });
 
-  function render(id) {
+  function render(id, statusRows) {
     if (workspaceId !== id) {
       workspaceId = id;
       active = false;
+      checkoutRows = [];
       prs.reset(id || null);
     }
+    if (statusRows) checkoutRows = statusRows;
     e['worktrees-tab'].setAttribute('aria-pressed',String(!active));
     e['pr-tab'].setAttribute('aria-pressed',String(active));
     e['worktrees-panel'].hidden = active;
@@ -118,9 +135,19 @@ export function bindPullRequestsView(e, prs, connections, openConnections) {
     e['pr-status'].hidden = !e['pr-status'].textContent;
     e['pr-error'].textContent = state.error;
     e['pr-error'].hidden = !state.error;
-    if (lastResult !== state.result) {
+    const resultChanged = lastResult !== state.result;
+    if (resultChanged) {
       lastResult = state.result;
       e['pr-rows'].replaceChildren(...(state.result?.rows ?? []).map(row => renderObservation(row, prs.open)));
+    }
+    if (state.result && (resultChanged || lastCheckoutRows !== checkoutRows)) {
+      lastCheckoutRows = checkoutRows;
+      const byRepository = new Map(checkoutRows.map(row => [row.id, row]));
+      for (const [index, row] of state.result.rows.entries()) {
+        const note = e['pr-rows'].children[index].querySelector('.pr-branch-note');
+        note.textContent = pullRequestBranchNote(row, byRepository.get(row.repositoryId));
+        note.hidden = !note.textContent;
+      }
     }
   }
   return render;

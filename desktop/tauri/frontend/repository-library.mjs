@@ -1,13 +1,19 @@
-import { displayFolder } from './workspace-session.mjs';
+import { displayFolder, messageFor, pathIssueSummary } from './workspace-session.mjs';
+import { backupGuidance, canReviewRegistryBackup } from './drift-recovery-view.mjs';
 
 const rows = document.getElementById('catalog-rows');
 const state = document.getElementById('catalog-state');
 const count = document.getElementById('repository-count');
 const errorPanel = document.getElementById('catalog-error');
 const errorMessage = document.getElementById('catalog-error-message');
+const storageIssue = document.getElementById('catalog-storage-issue');
+const storageBackup = document.getElementById('review-catalog-storage-backup');
+const registryBackup = document.getElementById('review-catalog-registry-backup');
+const recheck = document.getElementById('recheck-repositories');
 let request = 0;
 let catalog;
 let openWorkspace;
+let openBackup;
 const filter = document.getElementById('repository-filter');
 const by = id => document.getElementById(id);
 const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
@@ -36,6 +42,21 @@ function repositoryRow(entry, savedIds) {
     row.append(button);
   }
   if (entry.workspaces?.length) row.append(workspaceLinks(entry));
+  if (entry.issue && entry.issue.asset !== 'storage') {
+    const issue = document.createElement('p');
+    issue.className = 'catalog-issue';
+    issue.textContent = [pathIssueSummary(entry.issue), backupGuidance(entry.issue)].filter(Boolean).join(' ');
+    row.append(issue);
+    if (backupGuidance(entry.issue)) {
+      const backup = document.createElement('button');
+      backup.type = 'button';
+      backup.className = 'button';
+      backup.dataset.reviewBackup = entry.id;
+      backup.textContent = 'Review bare backup';
+      backup.addEventListener('click', () => openBackup?.('repository', entry.id));
+      row.append(backup);
+    }
+  }
   return row;
 }
 
@@ -70,6 +91,11 @@ function renderCatalog() {
   const matches = entries.filter(entry => entry.id.toLowerCase().includes(query) ||
     entry.workspaces?.some(workspace => workspace.name.toLowerCase().includes(query)));
   rows.replaceChildren(...matches.map(entry => repositoryRow(entry, savedIds)));
+  const issue = entries.find(entry => entry.issue?.asset === 'storage')?.issue;
+  storageIssue.hidden = !issue;
+  storageBackup.hidden = !backupGuidance(issue);
+  storageIssue.textContent = issue ? [pathIssueSummary(issue), backupGuidance(issue)].filter(Boolean).join(' ') : '';
+  recheck.hidden = !entries.length;
   count.textContent = matches.length === entries.length ? String(entries.length) : matches.length + ' of ' + entries.length;
   count.hidden = false;
   state.hidden = matches.length > 0;
@@ -80,17 +106,25 @@ export function setRepositoryWorkspaceOpener(open) {
   openWorkspace = open;
 }
 
+export function setRecoveryBackupOpener(open) {
+  openBackup = open;
+}
+
+storageBackup.addEventListener('click', () => openBackup?.('storage'));
+registryBackup.addEventListener('click', () => openBackup?.('registry'));
+
 filter.addEventListener('input', () => { if (catalog) renderCatalog(); });
 
 export async function loadRepositoryLibrary() {
   const current = ++request;
-  catalog = undefined;
   errorPanel.hidden = true;
-  count.hidden = true;
-  rows.replaceChildren();
+  registryBackup.hidden = true;
+  recheck.disabled = true;
   rows.setAttribute('aria-busy', 'true');
-  state.hidden = false;
-  state.textContent = 'Reading the repository catalog…';
+  if (!catalog) {
+    state.hidden = false;
+    state.textContent = 'Reading the repository catalog…';
+  }
   try {
     const entries = await window.__TAURI__.core.invoke('list_repositories');
     if (current !== request) return;
@@ -109,11 +143,15 @@ export async function loadRepositoryLibrary() {
     renderCatalog();
   } catch (error) {
     if (current !== request) return;
-    state.hidden = true;
-    errorMessage.textContent = String(error);
+    if (!catalog) state.hidden = true;
+    errorMessage.textContent = messageFor(error, 'Could not read the repository catalog.');
+    registryBackup.hidden = !canReviewRegistryBackup(error?.code);
     errorPanel.hidden = false;
   } finally {
-    if (current === request) rows.setAttribute('aria-busy', 'false');
+    if (current === request) {
+      recheck.disabled = false;
+      rows.setAttribute('aria-busy', 'false');
+    }
   }
 }
 

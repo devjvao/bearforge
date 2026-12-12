@@ -208,6 +208,7 @@ pub(super) fn list(data: &Path) -> Result<Vec<CloneOperation>, WorkspaceError> {
         let filename = entry.file_name();
         let name = filename.to_string_lossy();
         if crate::workspace_add::operation_filename(&name)
+            || crate::recovery_operation::operation_filename(&name)
             || super::import::operation_id(&name).is_some()
         {
             continue;

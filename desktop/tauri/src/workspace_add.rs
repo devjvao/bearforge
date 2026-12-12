@@ -1,7 +1,10 @@
 mod journal;
 
+pub(crate) use journal::Reservation;
+
 use crate::{
     WorkspaceError, WorkspaceStore,
+    advisories::{Advisory, AdvisoryKind, inspect_workspace_child},
     bare_storage::{StorageBinding, check_pending_operations},
     connections::{ConnectionStore, GitGrantBinding},
     git::{Git, ReviewedOriginBranch},
@@ -304,7 +307,7 @@ fn review(
         .bare_storage
         .as_ref()
         .ok_or_else(|| conflict("Choose a bare repository folder under Storage in Settings."))?;
-    let _store = storage.open()?;
+    let storage_root = storage.open()?;
     let selected = matching(&workspace.folder, &workspace.identity, "workspace")?;
     let bare = storage::open_directory(&storage.folder.join(format!("{repository_id}.git")))
         .map_err(io_error)?;
@@ -319,11 +322,29 @@ fn review(
     )?
     .encoded()?;
     git.verify_managed_origin(&bare.path, origin)
-        .map_err(git_error)?;
+        .map_err(|error| {
+            if expected.is_none()
+                && git.managed_origin_matches(&bare.path, origin, &AtomicBool::new(false))
+                    == Ok(false)
+            {
+                return git_error(format!(
+                    "Origin changed for the managed bare repository at {}. Restore the saved origin before reviewing Add worktree again.",
+                    bare.path.display()
+                ));
+            }
+            git_error(error)
+        })?;
     git.validate_checkout_config(&bare.path)
         .map_err(git_error)?;
     let destination = selected.path.join(repository_id);
-    require_vacant(&destination)?;
+    if exists(&destination)? {
+        let advisory = if expected.is_none() {
+            occupied_checkout_advisory(registry, &storage_root, &destination, git)
+        } else {
+            None
+        };
+        return Err(occupied_checkout(&destination, advisory.as_ref()));
+    }
     git.require_branch_available(&bare.path, branch, &destination)
         .map_err(git_error)?;
     let (branch_source, commit, grant) = match git
@@ -945,11 +966,55 @@ fn exists(path: &Path) -> Result<bool, WorkspaceError> {
 
 fn require_vacant(path: &Path) -> Result<(), WorkspaceError> {
     if exists(path)? {
-        return Err(conflict(
-            "The checkout destination is occupied. Move the existing folder or choose another workspace before adding this repository.",
-        ));
+        return Err(occupied_checkout(path, None));
     }
     Ok(())
+}
+
+fn occupied_checkout_advisory(
+    registry: &Registry,
+    storage_root: &OpenDirectory,
+    destination: &Path,
+    git: &Git,
+) -> Option<Advisory> {
+    let checkout = storage::open_directory(destination).ok()?;
+    if registry.workspaces.values().any(|workspace| {
+        workspace.identity == checkout.identity
+            || storage::paths_equal(&workspace.folder, destination)
+    }) {
+        return None;
+    }
+    inspect_workspace_child(
+        registry,
+        Some(storage_root),
+        &checkout,
+        git,
+        &AtomicBool::new(false),
+    )
+    .ok()?
+}
+
+fn occupied_checkout(path: &Path, advisory: Option<&Advisory>) -> WorkspaceError {
+    let next_step =
+        "Move the existing folder or choose another workspace before adding this repository.";
+    let detail = match advisory {
+        Some(item) if item.kind == AdvisoryKind::UnmanagedClone => format!(
+            "Unmanaged Git clone at {}. {next_step} To copy it into managed storage, use Clone → Local folder.",
+            item.path.display()
+        ),
+        Some(item) if item.kind == AdvisoryKind::UnmanagedLinkedWorktree => {
+            let branch = item.branch.as_deref().unwrap_or("detached HEAD");
+            format!(
+                "Unmanaged linked worktree at {} ({branch}). Review the existing linked worktree or choose another workspace before adding this repository.",
+                item.path.display()
+            )
+        }
+        _ => format!(
+            "Managed checkout path occupied at {}. {next_step}",
+            path.display()
+        ),
+    };
+    conflict(detail)
 }
 
 fn find_git() -> Result<Git, WorkspaceError> {

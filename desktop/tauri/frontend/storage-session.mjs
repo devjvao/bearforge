@@ -1,7 +1,7 @@
 import { messageFor } from './workspace-session.mjs';
 
 export function createStorageSession(invoke, onChange = () => {}) {
-  const state = { status: null, review: null, phase: 'idle', loading: false, readFailed: false, error: '' };
+  const state = { status: null, review: null, phase: 'idle', loading: false, readFailed: false, readErrorCode: '', error: '' };
   let request = 0;
 
   function load() {
@@ -13,6 +13,7 @@ export function createStorageSession(invoke, onChange = () => {}) {
     const current = ++request;
     state.loading = true;
     state.error = saveError;
+    state.readErrorCode = '';
     onChange();
     try {
       const status = await invoke('get_bare_storage');
@@ -23,6 +24,7 @@ export function createStorageSession(invoke, onChange = () => {}) {
     } catch (error) {
       if (current === request) {
         state.readFailed = true;
+        state.readErrorCode = error?.code ?? '';
         const readError = messageFor(error, 'Could not check the saved storage location.');
         state.error = saveError ? `${saveError} ${readError}` : readError;
       }

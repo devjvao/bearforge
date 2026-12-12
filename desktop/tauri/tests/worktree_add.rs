@@ -545,12 +545,178 @@ fn refuses_replaced_bare_repository_foreign_origin_and_newly_occupied_destinatio
     let occupied = f.workspace.join("api");
     fs::create_dir(&occupied).unwrap();
     fs::write(occupied.join("keep"), "user data").unwrap();
+    let error = f
+        .store
+        .confirm_worktree_add(review, &AtomicBool::new(false), |_| {})
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "worktree_add_conflict");
     assert!(
-        f.store
-            .confirm_worktree_add(review, &AtomicBool::new(false), |_| {})
-            .is_err()
+        error
+            .to_string()
+            .contains(occupied.to_string_lossy().as_ref())
     );
     assert_eq!(fs::read(occupied.join("keep")).unwrap(), b"user data");
+    assert!(f.pending().is_empty());
+}
+
+#[test]
+fn add_review_explains_an_ordinary_clone_and_preserves_user_files() {
+    let f = Setup::new();
+    git(&f.root, &["clone", "seed", "Example workspace/api"]);
+    let checkout = f.workspace.join("api");
+    fs::write(checkout.join("tracked.txt"), "staged change").unwrap();
+    git(&checkout, &["add", "tracked.txt"]);
+    fs::write(checkout.join("tracked.txt"), "working copy").unwrap();
+    fs::write(checkout.join("untracked.txt"), "untracked data").unwrap();
+    fs::write(checkout.join(".git/info/exclude"), "ignored.txt\n").unwrap();
+    fs::write(checkout.join("ignored.txt"), "ignored data").unwrap();
+    let index = fs::read(checkout.join(".git/index")).unwrap();
+    let state = f.registry();
+
+    let error = f
+        .store
+        .review_worktree_add(&f.id, "api", "main")
+        .err()
+        .unwrap();
+    let message = error.to_string();
+    assert_eq!(error.code(), "worktree_add_conflict");
+    assert!(message.contains("Unmanaged Git clone"), "{message}");
+    assert!(
+        message.contains(checkout.to_string_lossy().as_ref()),
+        "{message}"
+    );
+    assert!(message.contains("another workspace"), "{message}");
+    assert_eq!(fs::read(checkout.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        fs::read(checkout.join("tracked.txt")).unwrap(),
+        b"working copy"
+    );
+    assert_eq!(
+        fs::read(checkout.join("untracked.txt")).unwrap(),
+        b"untracked data"
+    );
+    assert_eq!(
+        fs::read(checkout.join("ignored.txt")).unwrap(),
+        b"ignored data"
+    );
+    assert_eq!(f.registry(), state);
+    assert!(f.pending().is_empty());
+}
+
+#[test]
+fn add_review_explains_a_verified_linked_worktree_at_the_destination() {
+    let f = Setup::new();
+    git(
+        &f.bare,
+        &[
+            "worktree",
+            "add",
+            "--",
+            "../../Example workspace/api",
+            "main",
+        ],
+    );
+    let checkout = f.workspace.join("api");
+    let state = f.registry();
+    let error = f
+        .store
+        .review_worktree_add(&f.id, "api", "main")
+        .err()
+        .unwrap();
+    let message = error.to_string();
+    assert_eq!(error.code(), "worktree_add_conflict");
+    assert!(message.contains("Unmanaged linked worktree"), "{message}");
+    assert!(
+        message.contains(checkout.to_string_lossy().as_ref()),
+        "{message}"
+    );
+    assert!(message.contains("main"), "{message}");
+    assert_eq!(f.registry(), state);
+    assert!(f.pending().is_empty());
+}
+
+#[test]
+fn add_review_keeps_foreign_linked_checkouts_occupied() {
+    let f = Setup::new();
+    git(
+        &f.seed,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "foreign",
+            "../Example workspace/api",
+        ],
+    );
+    let checkout = f.workspace.join("api");
+    let original_link = fs::read(checkout.join(".git")).unwrap();
+    let state = f.registry();
+
+    let error = f
+        .store
+        .review_worktree_add(&f.id, "api", "main")
+        .err()
+        .unwrap();
+    let message = error.to_string();
+    assert_eq!(error.code(), "worktree_add_conflict");
+    assert!(
+        message.contains("Managed checkout path occupied"),
+        "{message}"
+    );
+    assert!(
+        message.contains(checkout.to_string_lossy().as_ref()),
+        "{message}"
+    );
+    assert!(!message.contains("Unmanaged linked worktree"), "{message}");
+    assert_eq!(fs::read(checkout.join(".git")).unwrap(), original_link);
+    assert_eq!(f.registry(), state);
+    assert!(f.pending().is_empty());
+}
+
+#[test]
+fn add_review_explains_a_changed_origin_without_disclosing_its_url() {
+    let f = Setup::new();
+    let state = f.registry();
+    git(
+        &f.bare,
+        &[
+            "config",
+            "remote.origin.url",
+            "https://user:secret-token@foreign.invalid/team/api.git\t",
+        ],
+    );
+    let config = fs::read(f.bare.join("config")).unwrap();
+    let error = f
+        .store
+        .review_worktree_add(&f.id, "api", "main")
+        .err()
+        .unwrap();
+    let message = error.to_string();
+    assert_eq!(error.code(), "worktree_add_git");
+    assert!(message.contains("Origin changed"), "{message}");
+    assert!(
+        !message.contains("secret-token") && !message.contains("foreign.invalid"),
+        "{message}"
+    );
+    assert_eq!(fs::read(f.bare.join("config")).unwrap(), config);
+    assert_eq!(f.registry(), state);
+    assert!(f.pending().is_empty());
+}
+
+#[test]
+fn add_review_accepts_an_equivalent_local_origin() {
+    let f = Setup::new();
+    let state = f.registry();
+    let original = git(&f.bare, &["config", "--get", "remote.origin.url"]);
+    let equivalent = format!("{original}/../seed");
+    git(&f.bare, &["config", "remote.origin.url", &equivalent]);
+    assert!(f.store.review_worktree_add(&f.id, "api", "main").is_ok());
+    assert_eq!(
+        git(&f.bare, &["config", "--get", "remote.origin.url"]),
+        equivalent
+    );
+    assert_eq!(f.registry(), state);
     assert!(f.pending().is_empty());
 }
 
@@ -558,15 +724,49 @@ fn refuses_replaced_bare_repository_foreign_origin_and_newly_occupied_destinatio
 fn a_branch_registered_to_an_unmanaged_worktree_is_refused_even_if_folder_is_missing() {
     let f = Setup::new();
     let review = f.review("main");
-    let other = f.root.join("manual");
-    git(&f.bare, &["worktree", "add", "--", "../../manual", "main"]);
+    let other = f.root.join("external-checkout");
+    git(
+        &f.bare,
+        &["worktree", "add", "--", "../../external-checkout", "main"],
+    );
+    let error = f
+        .store
+        .review_worktree_add(&f.id, "api", "main")
+        .err()
+        .unwrap();
+    let message = error.to_string();
+    assert!(
+        message.contains("already checked out") && message.contains("external-checkout"),
+        "{message}"
+    );
     assert!(
         f.store
             .confirm_worktree_add(review, &AtomicBool::new(false), |_| {})
             .is_err()
     );
+    git(&f.bare, &["worktree", "lock", "../../external-checkout"]);
+    let error = f
+        .store
+        .review_worktree_add(&f.id, "api", "main")
+        .err()
+        .unwrap();
+    let message = error.to_string();
+    assert!(
+        message.contains("locked registration") && message.contains("external-checkout"),
+        "{message}"
+    );
+    git(&f.bare, &["worktree", "unlock", "../../external-checkout"]);
     fs::rename(other, f.root.join("manual-moved")).unwrap();
-    assert!(f.store.review_worktree_add(&f.id, "api", "main").is_err());
+    let error = f
+        .store
+        .review_worktree_add(&f.id, "api", "main")
+        .err()
+        .unwrap();
+    let message = error.to_string();
+    assert!(
+        message.contains("stale registration") && message.contains("external-checkout"),
+        "{message}"
+    );
     assert!(!f.workspace.join("api").exists());
     assert!(f.pending().is_empty());
 }

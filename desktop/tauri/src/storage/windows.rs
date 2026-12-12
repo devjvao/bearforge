@@ -32,7 +32,7 @@ pub(super) fn require_local_drive(path: &Path, for_bare_storage: bool) -> io::Re
         }
     }
     Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
+        io::ErrorKind::Unsupported,
         "choose a folder on a local drive",
     ))
 }

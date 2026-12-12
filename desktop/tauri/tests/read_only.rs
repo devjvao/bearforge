@@ -115,9 +115,51 @@ fn observes_managed_worktree_without_refreshing_its_index() {
         original_index_time
     );
 
+    git(&checkout, &["switch", "-c", "(detached)"]);
+    let switched = store.workspace_status(&workspace.id).unwrap();
+    let row = serde_json::to_value(&switched.rows[0]).unwrap();
+    assert_eq!(switched.rows[0].status, RowStatus::Drift);
+    assert_eq!(row["expectedBranch"], "review");
+    assert_eq!(row["branch"], "(detached)");
+    assert_eq!(row["detached"], false);
+    assert_eq!(row["issue"]["kind"], "branch_changed");
+    assert!(switched.rows[0].detail.contains("1 local change"));
+
     git(&checkout, &["switch", "--detach"]);
+    git(
+        &checkout,
+        &[
+            "-c",
+            "user.name=Bearforge test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "private detached commit",
+        ],
+    );
+    let admin = bare.join("worktrees/api");
+    let private_head = fs::read_to_string(admin.join("HEAD")).unwrap();
+    let files = [
+        root.join("app-data/state.json"),
+        admin.join("index"),
+        admin.join("HEAD"),
+        admin.join("logs/HEAD"),
+        bare.join("refs/heads/review"),
+    ];
+    let before = files.each_ref().map(|path| fs::read(path).unwrap());
+    let operations = root.join("app-data/operations");
+    let journal_exists = operations.exists();
     let detached = store.workspace_status(&workspace.id).unwrap();
     assert_eq!(detached.rows[0].status, RowStatus::Drift);
+    assert_eq!(detached.rows[0].head, private_head.trim());
+    let row = serde_json::to_value(&detached.rows[0]).unwrap();
+    assert_eq!(row["expectedBranch"], "review");
+    assert_eq!(row["detached"], true);
+    assert_eq!(row["issue"]["kind"], "branch_changed");
+    assert_eq!(files.each_ref().map(|path| fs::read(path).unwrap()), before);
+    assert_eq!(operations.exists(), journal_exists);
 }
 
 #[test]
@@ -259,6 +301,90 @@ fn foreign_checkout_is_reported_as_unreadable() {
     let status = store.workspace_status(&workspace.id).unwrap();
     assert_eq!(status.rows[0].status, RowStatus::Error);
     assert!(status.rows[0].detail.contains("another bare repository"));
+    assert_row_issue(
+        &status.rows[0],
+        "checkout",
+        "invalid_git",
+        &workspace.folder.join("api"),
+    );
+}
+
+#[test]
+fn missing_checkout_distinguishes_a_registration_at_its_saved_path() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let (store, workspace) = create_workspace(root);
+    create_seed(root);
+    configure_storage(root, &store);
+    git(root, &["clone", "--bare", "seed", "bare-clones/api.git"]);
+    set_members(root, &workspace);
+    let bare = root.join("bare-clones/api.git");
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "review",
+            "../../review/api",
+            "main",
+        ],
+    );
+    let checkout = workspace.folder.join("api");
+    let moved = workspace.folder.join("moved");
+    fs::write(checkout.join("untracked.txt"), "keep me").unwrap();
+    let registry = root.join("app-data/state.json");
+    let registered = fs::read(&registry).unwrap();
+
+    fs::rename(&checkout, &moved).unwrap();
+    let stale = store.workspace_status(&workspace.id).unwrap();
+    assert_eq!(stale.rows[0].status, RowStatus::Missing);
+    assert_row_issue(&stale.rows[0], "checkout", "stale_registration", &checkout);
+    fs::rename(&moved, &checkout).unwrap();
+    let restored = store.workspace_status(&workspace.id).unwrap();
+    assert_eq!(restored.rows[0].status, RowStatus::Dirty);
+    assert!(serde_json::to_value(&restored.rows[0]).unwrap()["issue"].is_null());
+
+    git(
+        &bare,
+        &["worktree", "move", "../../review/api", "../../review/moved"],
+    );
+    let missing = store.workspace_status(&workspace.id).unwrap();
+    assert_eq!(missing.rows[0].status, RowStatus::Missing);
+    assert_row_issue(&missing.rows[0], "checkout", "missing", &checkout);
+    assert_eq!(fs::read(moved.join("untracked.txt")).unwrap(), b"keep me");
+    assert_eq!(fs::read(&registry).unwrap(), registered);
+}
+
+#[test]
+fn a_file_or_an_ordinary_clone_at_the_saved_checkout_path_is_occupied() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let (store, workspace) = create_workspace(root);
+    create_seed(root);
+    configure_storage(root, &store);
+    git(root, &["clone", "--bare", "seed", "bare-clones/api.git"]);
+    set_members(root, &workspace);
+    let checkout = workspace.folder.join("api");
+
+    fs::write(&checkout, "user file").unwrap();
+    let file = store.workspace_status(&workspace.id).unwrap();
+    assert_row_issue(&file.rows[0], "checkout", "checkout_occupied", &checkout);
+    fs::rename(&checkout, root.join("user-file")).unwrap();
+    git(root, &["clone", "seed", "review/api"]);
+    let clone = store.workspace_status(&workspace.id).unwrap();
+    assert_row_issue(&clone.rows[0], "checkout", "checkout_occupied", &checkout);
+    assert_eq!(
+        fs::read(checkout.join("tracked.txt")).unwrap(),
+        b"committed"
+    );
+}
+
+fn assert_row_issue(row: &bearforge_tauri::Row, asset: &str, kind: &str, path: &Path) {
+    let row = serde_json::to_value(row).unwrap();
+    assert_eq!(row["issue"]["asset"], asset);
+    assert_eq!(row["issue"]["kind"], kind);
+    assert_eq!(row["issue"]["path"], json!(path));
 }
 
 #[test]
@@ -302,6 +428,62 @@ fn replaced_bare_store_is_unavailable_even_if_old_repos_still_exist() {
     );
     assert!(!status.warnings.is_empty());
     assert_eq!(status.rows[0].id, "api");
+    let storage = root.join("bare-clones").canonicalize().unwrap();
+    let issue = serde_json::to_value(&status).unwrap()["storageIssue"].clone();
+    assert_eq!(issue["asset"], "storage");
+    assert_eq!(issue["kind"], "replaced");
+    assert_eq!(
+        PathBuf::from(issue["path"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        storage
+    );
+    assert_eq!(
+        serde_json::to_value(&status.rows[0]).unwrap()["issue"],
+        issue
+    );
+}
+
+#[test]
+fn checkout_rows_follow_the_original_bare_directory_identity() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let (store, workspace) = create_workspace(root);
+    create_seed(root);
+    configure_storage(root, &store);
+    let cancel = AtomicBool::new(false);
+    let review = store.review_clone(&root.join("seed"), "api").unwrap();
+    store.confirm_clone(review, &cancel, |_| {}).unwrap();
+    let review = store
+        .review_worktree_add(&workspace.id, "api", "main")
+        .unwrap();
+    store.confirm_worktree_add(review, &cancel, |_| {}).unwrap();
+
+    let bare = root.join("bare-clones/api.git");
+    let saved_bare = store.bare_storage().unwrap();
+    let bearforge_tauri::BareStorageStatus::Verified { folder } = saved_bare else {
+        panic!("configured storage should verify");
+    };
+    let expected = folder.join("api.git");
+    let registry = root.join("app-data/state.json");
+    let registered = fs::read(&registry).unwrap();
+    let original = root.join("original.git");
+    fs::rename(&bare, &original).unwrap();
+    let missing = store.workspace_status(&workspace.id).unwrap();
+    assert_eq!(missing.rows[0].status, RowStatus::Error);
+    assert_row_issue(&missing.rows[0], "bare", "missing", &expected);
+
+    git(root, &["clone", "--bare", "seed", "bare-clones/api.git"]);
+    let replaced = store.workspace_status(&workspace.id).unwrap();
+    assert_eq!(replaced.rows[0].status, RowStatus::Error);
+    assert_row_issue(&replaced.rows[0], "bare", "replaced", &expected);
+    fs::rename(&bare, root.join("replacement.git")).unwrap();
+    fs::rename(&original, &bare).unwrap();
+
+    let restored = store.workspace_status(&workspace.id).unwrap();
+    assert_eq!(restored.rows[0].status, RowStatus::Clean);
+    assert!(restored.rows[0].issue.is_none());
+    assert_eq!(fs::read(&registry).unwrap(), registered);
 }
 
 #[test]

@@ -238,8 +238,7 @@ impl Git {
         }
         self.require_repo_root(bare, true)?;
         let url = self.clone_origin(bare)?;
-        let expected = git_path(source)?;
-        if !crate::storage::paths_equal(Path::new(&url), Path::new(&expected)) {
+        if !super::advisory::local_origin_matches(&url, source)? {
             return Err("The clone origin does not match the reviewed repository.".into());
         }
         Ok(())

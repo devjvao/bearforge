@@ -7,6 +7,7 @@ use std::{
 use serde::Serialize;
 
 use crate::{
+    path_issue::{PathAsset, PathIssue, PathIssueKind},
     state::{Registry, WorkspaceRecord},
     storage,
 };
@@ -47,6 +48,8 @@ pub struct WorkspaceListEntry {
     #[serde(flatten)]
     pub workspace: WorkspaceSummary,
     pub worktree_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<PathIssue>,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,6 +60,8 @@ pub struct RepositoryListEntry {
     pub workspaces: Vec<WorkspaceSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connection_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<PathIssue>,
 }
 
 pub struct WorkspaceMember {
@@ -68,6 +73,7 @@ pub struct WorkspaceMember {
 pub struct WorkspaceError {
     code: &'static str,
     message: String,
+    issue: Option<Box<PathIssue>>,
 }
 
 impl WorkspaceError {
@@ -75,11 +81,16 @@ impl WorkspaceError {
         Self {
             code,
             message: message.into(),
+            issue: None,
         }
     }
 
     pub fn code(&self) -> &str {
         self.code
+    }
+
+    pub fn issue(&self) -> Option<&PathIssue> {
+        self.issue.as_deref()
     }
 }
 
@@ -102,6 +113,7 @@ impl WorkspaceStore {
 
     pub fn list_repositories(&self) -> Result<Vec<RepositoryListEntry>, WorkspaceError> {
         let registry = Registry::read(&self.data_dir)?;
+        let storage = registry.bare_storage.as_ref().map(|saved| saved.observe());
         let mut memberships = BTreeMap::<&str, Vec<WorkspaceSummary>>::new();
         for (id, workspace) in &registry.workspaces {
             let workspace_summary = summary(id, workspace);
@@ -124,6 +136,13 @@ impl WorkspaceStore {
                     workspace_count: workspaces.len(),
                     workspaces,
                     connection_id: registry.repository_connection_id(id).map(str::to_owned),
+                    issue: match &storage {
+                        Some(Ok(root)) => {
+                            crate::bare_storage::observe_repository(&registry, root, id).err()
+                        }
+                        Some(Err(issue)) => Some(issue.clone()),
+                        None => None,
+                    },
                 }
             })
             .collect())
@@ -137,6 +156,7 @@ impl WorkspaceStore {
             .map(|(id, record)| WorkspaceListEntry {
                 workspace: summary(id, record),
                 worktree_count: record.members.len(),
+                issue: verify_workspace_folder(record).err(),
             })
             .collect();
         entries.sort_unstable_by(|left, right| {
@@ -213,7 +233,7 @@ impl WorkspaceStore {
 
     pub fn open_workspace(&self, id: &str) -> Result<WorkspaceSummary, WorkspaceError> {
         let registry = Registry::read(&self.data_dir)?;
-        let record = verify_registered_workspace(&registry, id)?;
+        let (record, _directory) = verify_registered_workspace(&registry, id)?;
         Ok(summary(id, record))
     }
 
@@ -222,14 +242,23 @@ impl WorkspaceStore {
         id: &str,
     ) -> Result<(WorkspaceSummary, Vec<WorkspaceMember>), WorkspaceError> {
         let registry = Registry::read(&self.data_dir)?;
-        Self::members_in_registry(&registry, id)
+        let (workspace, members, _directory) =
+            Self::members_with_directory_in_registry(&registry, id)?;
+        Ok((workspace, members))
     }
 
-    pub(crate) fn members_in_registry(
+    pub(crate) fn members_with_directory_in_registry(
         registry: &Registry,
         id: &str,
-    ) -> Result<(WorkspaceSummary, Vec<WorkspaceMember>), WorkspaceError> {
-        let record = verify_registered_workspace(registry, id)?;
+    ) -> Result<
+        (
+            WorkspaceSummary,
+            Vec<WorkspaceMember>,
+            storage::OpenDirectory,
+        ),
+        WorkspaceError,
+    > {
+        let (record, directory) = verify_registered_workspace(registry, id)?;
         let members = record
             .members
             .iter()
@@ -238,7 +267,7 @@ impl WorkspaceStore {
                 branch: member.branch.clone(),
             })
             .collect();
-        Ok((summary(id, record), members))
+        Ok((summary(id, record), members, directory))
     }
 }
 
@@ -270,17 +299,50 @@ fn verify_empty(reviewed: &FolderReview) -> Result<storage::OpenDirectory, Works
 fn verify_registered_workspace<'a>(
     registry: &'a Registry,
     id: &str,
-) -> Result<&'a WorkspaceRecord, WorkspaceError> {
+) -> Result<(&'a WorkspaceRecord, storage::OpenDirectory), WorkspaceError> {
     let record = registry.workspaces.get(id).ok_or_else(|| {
         WorkspaceError::new("not_registered", "This workspace is no longer registered.")
     })?;
-    let directory = storage::open_directory(&record.folder).map_err(folder_error)?;
+    let directory = verify_workspace_folder(record).map_err(|issue| WorkspaceError {
+        code: if matches!(issue.kind, PathIssueKind::Replaced) {
+            "workspace_changed"
+        } else {
+            "invalid_folder"
+        },
+        message: issue.message.clone(),
+        issue: Some(Box::new(issue)),
+    })?;
+    Ok((record, directory))
+}
+
+fn verify_workspace_folder(record: &WorkspaceRecord) -> Result<storage::OpenDirectory, PathIssue> {
+    let directory = storage::open_directory(&record.folder).map_err(|error| {
+        let kind = PathIssueKind::from_directory_error(&error);
+        let message = match kind {
+            PathIssueKind::Missing => {
+                "Restore the original workspace folder to its saved path and check again."
+                    .to_owned()
+            }
+            PathIssueKind::Replaced => {
+                format!(
+                    "The saved workspace path no longer leads to its original folder ({error})."
+                )
+            }
+            _ => format!("Could not inspect the saved workspace folder ({error})."),
+        };
+        PathIssue::new(PathAsset::Workspace, kind, &record.folder, message)
+    })?;
     if directory.identity != record.identity
         || !storage::paths_equal(&directory.path, &record.folder)
     {
-        return Err(workspace_changed());
+        return Err(PathIssue::new(
+            PathAsset::Workspace,
+            PathIssueKind::Replaced,
+            &record.folder,
+            "Restore the original workspace folder to its saved path and check again.",
+        ));
     }
-    Ok(record)
+    Ok(directory)
 }
 
 fn summary(id: &str, record: &WorkspaceRecord) -> WorkspaceSummary {

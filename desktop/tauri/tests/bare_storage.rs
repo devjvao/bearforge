@@ -96,20 +96,28 @@ fn unavailable_setting_retains_its_saved_path_until_the_original_returns() {
     let store = WorkspaceStore::new(temp.path().join("app"));
     let target = directory(temp.path(), "bare");
     save(&store, &target);
+    let state = store.data_dir().join("state.json");
+    let saved = fs::read(&state).unwrap();
+    let assert_issue = |kind: &str| {
+        let status = serde_json::to_value(store.bare_storage().unwrap()).unwrap();
+        assert_eq!(status["kind"], "unavailable");
+        assert_eq!(status["folder"], json!(target));
+        assert_eq!(status["issue"]["asset"], "storage");
+        assert_eq!(status["issue"]["kind"], kind);
+        assert_eq!(status["issue"]["path"], json!(target));
+        assert!(!status["issue"]["message"].as_str().unwrap().is_empty());
+    };
     let retained = temp.path().join("retained");
     fs::rename(&target, &retained).unwrap();
-    assert!(
-        matches!(store.bare_storage().unwrap(), BareStorageStatus::Unavailable { folder, .. } if folder == target)
-    );
+    assert_issue("missing");
     fs::create_dir(&target).unwrap();
-    assert!(
-        matches!(store.bare_storage().unwrap(), BareStorageStatus::Unavailable { folder, .. } if folder == target)
-    );
+    assert_issue("replaced");
     fs::remove_dir(&target).unwrap();
     fs::rename(retained, &target).unwrap();
     assert!(
         matches!(store.bare_storage().unwrap(), BareStorageStatus::Verified { folder } if folder == target)
     );
+    assert_eq!(fs::read(state).unwrap(), saved);
 }
 
 #[test]
@@ -198,6 +206,27 @@ fn confirmation_requires_write_access_without_creating_a_probe() {
         store.bare_storage().unwrap(),
         BareStorageStatus::Unconfigured
     ));
+
+    save(&store, &candidate);
+    let state = store.data_dir().join("state.json");
+    let saved = fs::read(&state).unwrap();
+    let deny_writes = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&candidate)
+        .unwrap();
+    let status = serde_json::to_value(store.bare_storage().unwrap()).unwrap();
+    assert_eq!(status["kind"], "unavailable");
+    assert_eq!(status["issue"]["kind"], "inaccessible");
+    assert_eq!(status["issue"]["path"], json!(candidate));
+    drop(deny_writes);
+    assert!(matches!(
+        store.bare_storage().unwrap(),
+        BareStorageStatus::Verified { .. }
+    ));
+    assert_eq!(fs::read(state).unwrap(), saved);
+    assert_eq!(fs::read_dir(candidate).unwrap().count(), 0);
 }
 
 #[test]

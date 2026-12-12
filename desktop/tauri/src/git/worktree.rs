@@ -106,6 +106,10 @@ impl Git {
 
     fn registrations(&self, bare: &Path) -> Result<Vec<Registration>, String> {
         let data = self.inspect_clone(bare, &["worktree", "list", "--porcelain", "-z"])?;
+        Self::parse_registrations(&data)
+    }
+
+    fn parse_registrations(data: &[u8]) -> Result<Vec<Registration>, String> {
         let mut records = Vec::new();
         let mut current: Option<Registration> = None;
         for token in data.split(|b| *b == 0) {
@@ -138,9 +142,9 @@ impl Git {
                 if token == b"bare" {
                     record.bare = true;
                 }
-                if token.starts_with(b"prunable") || token == b"locked initializing" {
-                    record.incomplete = true;
-                }
+                record.stale |= token == b"prunable" || token.starts_with(b"prunable ");
+                record.locked |= token == b"locked" || token.starts_with(b"locked ");
+                record.incomplete |= record.stale || token == b"locked initializing";
             }
         }
         Ok(records)
@@ -153,6 +157,138 @@ impl Git {
             }
         }
         Ok(false)
+    }
+
+    pub(crate) fn missing_worktree_is_registered(
+        &self,
+        bare: &Path,
+        checkout: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        for record in self.guarded_registrations(bare, cancel)? {
+            if !record.bare && equal_path(&record.path, checkout)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn recovery_registrations(
+        &self,
+        bare: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<RecoveryRegistration>, String> {
+        let mut records: Vec<_> = self
+            .guarded_registrations(bare, cancel)?
+            .into_iter()
+            .filter(|record| !record.bare)
+            .map(RecoveryRegistration::try_from)
+            .collect::<Result<_, _>>()?;
+        records.sort();
+        Ok(records)
+    }
+
+    pub(crate) fn recovery_branch_reserved_by_operation(
+        bare: &Path,
+        branch: &str,
+    ) -> Result<bool, String> {
+        operation_reserves_branch(bare, branch)
+    }
+
+    pub(crate) fn recovery_local_branch_tip(
+        &self,
+        bare: &Path,
+        branch: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>, String> {
+        Self::check_read_cancel(cancel)?;
+        self.validate_add_branch(branch)?;
+        let reference = format!("refs/heads/{branch}");
+        let mut command = self.recovery_read_command(bare)?;
+        command.args([
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)",
+            "--",
+            &reference,
+        ]);
+        Self::check_read_cancel(cancel)?;
+        let data = Self::read_command(command, "for-each-ref")?;
+        for line in data
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let fields: Vec<_> = line.trim_ascii_end().split(|byte| *byte == 0).collect();
+            let [name, oid, object_type, symbolic] = fields.as_slice() else {
+                return Err("Git returned an incomplete branch record.".into());
+            };
+            if *name == reference.as_bytes() {
+                if *object_type != b"commit" || !symbolic.is_empty() {
+                    return Err(
+                        "The saved branch is indirect or has no locally available commit.".into(),
+                    );
+                }
+                return Ok(Some(parse_oid(oid)?));
+            }
+        }
+        // for-each-ref omits dangling symbolic refs. Keep them distinct from absent branches.
+        let mut command = self.recovery_read_command(bare)?;
+        command.args(["symbolic-ref", "--quiet", "--no-recurse", &reference]);
+        Self::check_read_cancel(cancel)?;
+        if Self::read_command_output(command, "symbolic-ref")?
+            .status
+            .success()
+        {
+            return Err("The saved branch is indirect.".into());
+        }
+        Ok(None)
+    }
+
+    fn recovery_read_command(&self, bare: &Path) -> Result<std::process::Command, String> {
+        let git_dir = git_path(bare)?;
+        let mut command = self.isolated_command();
+        command
+            .arg("-C")
+            .arg(bare)
+            .arg("--git-dir")
+            .arg(&git_dir)
+            .env("GIT_COMMON_DIR", &git_dir);
+        Ok(command)
+    }
+
+    fn guarded_registrations(
+        &self,
+        bare: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Registration>, String> {
+        // With no checkout to establish the Git link, name the verified bare
+        // directly so Git cannot discover a containing or foreign repository.
+        Self::check_read_cancel(cancel)?;
+        let Some(_worktrees) = open_bare_registration_directory(bare, cancel)? else {
+            return Ok(Vec::new());
+        };
+        let inspect = |args: &[&str]| {
+            Self::check_read_cancel(cancel)?;
+            let mut command = self.recovery_read_command(bare)?;
+            command.args(args);
+            Self::read_command(command, args[0])
+        };
+        // An explicit common directory changes rev-parse's bare inference.
+        // Use the setting written by a managed clone without following includes.
+        if inspect(&[
+            "config",
+            "--local",
+            "--no-includes",
+            "--type=bool",
+            "--get",
+            "core.bare",
+        ])?
+        .trim_ascii_end()
+            != b"true"
+        {
+            return Err("The managed path is not a bare Git repository.".into());
+        }
+        let data = inspect(&["worktree", "list", "--porcelain", "-z"])?;
+        Self::parse_registrations(&data)
     }
 
     pub(crate) fn require_branch_available(
@@ -169,10 +305,23 @@ impl Git {
             }
             detached |= record.branch.is_empty();
             if equal_path(&record.path, destination)? {
-                return Err("A worktree is already registered at this checkout path.".into());
+                return Err(format!(
+                    "A worktree is already registered at {}. Review that registration or choose another workspace.",
+                    record.path.display()
+                ));
             }
             if record.branch == name.as_bytes() {
-                return Err("This branch is already checked out in another worktree.".into());
+                let conflict = if record.stale {
+                    "Git has a stale registration for this branch"
+                } else if record.locked {
+                    "Git has a locked registration for this branch"
+                } else {
+                    "This branch is already checked out in another worktree"
+                };
+                return Err(format!(
+                    "{conflict} at {}. Review that checkout or choose another branch.",
+                    record.path.display()
+                ));
             }
         }
         if detached && operation_reserves_branch(bare, branch)? {
@@ -463,7 +612,16 @@ impl Git {
         // Read effective driver names without evaluating their commands. The
         // checkout isolates user/system config and explicitly disables LFS.
         let mut cmd = self.command();
-        cmd.arg("-C").arg(bare).args([
+        cmd.arg("-C").arg(bare);
+        Self::validate_checkout_config_command(cmd)
+    }
+
+    pub(crate) fn validate_recovery_checkout_config(&self, bare: &Path) -> Result<(), String> {
+        Self::validate_checkout_config_command(self.recovery_read_command(bare)?)
+    }
+
+    fn validate_checkout_config_command(mut cmd: std::process::Command) -> Result<(), String> {
+        cmd.args([
             "config",
             "--null",
             "--show-scope",
@@ -506,27 +664,52 @@ impl Git {
         self.require_branch_available(bare, branch, destination)?;
         self.validate_checkout_config(bare)?;
         let mut cmd = self.isolated_command();
-        cmd.arg("-C")
-            .arg(bare)
-            .args([
-                "-c",
-                "submodule.recurse=false",
-                "-c",
-                "filter.lfs.smudge=",
-                "-c",
-                "filter.lfs.clean=",
-                "-c",
-                "filter.lfs.process=",
-                "-c",
-                "filter.lfs.required=false",
-                "worktree",
-                "add",
-                "--no-guess-remote",
-                "--",
-                &git_path(destination)?,
-                branch,
-            ])
-            .stdout(Stdio::null());
+        cmd.arg("-C").arg(bare);
+        Self::run_linked_worktree_add(cmd, destination, branch, cancel)
+    }
+
+    pub(crate) fn add_recovered_worktree(
+        &self,
+        bare: &Path,
+        destination: &Path,
+        branch: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.validate_add_branch(branch)?;
+        self.validate_recovery_checkout_config(bare)?;
+        Self::run_linked_worktree_add(
+            self.recovery_read_command(bare)?,
+            destination,
+            branch,
+            cancel,
+        )
+    }
+
+    fn run_linked_worktree_add(
+        mut cmd: std::process::Command,
+        destination: &Path,
+        branch: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        cmd.args([
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "filter.lfs.smudge=",
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+            "worktree",
+            "add",
+            "--no-guess-remote",
+            "--",
+            &git_path(destination)?,
+            branch,
+        ])
+        .stdout(Stdio::null());
         run_clone_with_hint(
             cmd,
             cancel,
@@ -671,6 +854,48 @@ impl Git {
     }
 }
 
+fn open_bare_registration_directory(
+    bare: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<crate::storage::OpenDirectory>, String> {
+    use crate::storage;
+    use std::io::ErrorKind::NotFound;
+
+    let invalid = "The managed bare repository has an unavailable or linked Git metadata path.";
+    match fs::symlink_metadata(bare.join("commondir")) {
+        Err(error) if error.kind() == NotFound => {}
+        _ => return Err("The managed bare repository redirects its common Git directory.".into()),
+    }
+    let check_files = |folder: &Path, names: &[&str]| -> Result<(), String> {
+        for name in names {
+            match fs::symlink_metadata(folder.join(name)) {
+                Ok(metadata) => storage::require_regular_file(&metadata).map_err(|_| invalid)?,
+                Err(error) if error.kind() == NotFound => {}
+                Err(_) => return Err(invalid.into()),
+            }
+        }
+        Ok(())
+    };
+    let worktrees = match storage::open_directory(&bare.join("worktrees")) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == NotFound => return Ok(None),
+        Err(_) => return Err(invalid.into()),
+    };
+    check_files(bare, &["HEAD", "config"])?;
+    for entry in fs::read_dir(&worktrees.path).map_err(|_| invalid)? {
+        Git::check_read_cancel(cancel)?;
+        let path = entry.map_err(|_| invalid)?.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|_| invalid)?;
+        if storage::is_link(&metadata) {
+            return Err(invalid.into());
+        }
+        if metadata.is_dir() {
+            check_files(&path, &["HEAD", "gitdir", "commondir", "locked"])?;
+        }
+    }
+    Ok(Some(worktrees))
+}
+
 // Detached HEAD during rebase or bisect still reserves the original
 // branch. Git's worktree list omits it, although worktree add enforces it.
 fn operation_reserves_branch(bare: &Path, branch: &str) -> Result<bool, String> {
@@ -727,6 +952,48 @@ struct Registration {
     head: String,
     bare: bool,
     incomplete: bool,
+    stale: bool,
+    locked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecoveryRegistration {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    pub locked: bool,
+    pub stale: bool,
+    pub incomplete: bool,
+}
+
+impl TryFrom<Registration> for RecoveryRegistration {
+    type Error = String;
+
+    fn try_from(record: Registration) -> Result<Self, Self::Error> {
+        git_path(&record.path)?;
+        let branch = if record.branch.is_empty() {
+            None
+        } else {
+            let reference = std::str::from_utf8(&record.branch)
+                .map_err(|_| "Git returned an unreadable worktree branch.")?;
+            Some(
+                reference
+                    .strip_prefix("refs/heads/")
+                    .filter(|branch| !branch.is_empty() && !branch.chars().any(char::is_control))
+                    .ok_or("Git returned an invalid worktree branch.")?
+                    .to_owned(),
+            )
+        };
+        Ok(Self {
+            path: record.path,
+            branch,
+            head: (!record.head.is_empty()).then_some(record.head),
+            locked: record.locked,
+            stale: record.stale,
+            incomplete: record.incomplete,
+        })
+    }
 }
 
 fn equal_path(a: &Path, b: &Path) -> Result<bool, String> {

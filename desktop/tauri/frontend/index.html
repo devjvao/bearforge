@@ -69,9 +69,11 @@
               <section class="hero" id="last-opened" aria-labelledby="last-opened-name" hidden>
                 <span class="hero-tag"><svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-clock"></use></svg> Last opened</span>
                 <div><h2 id="last-opened-name"></h2><p id="last-opened-path" class="hero-path mono"></p></div>
+                <p id="last-opened-issue" class="notice" hidden></p>
                 <div class="hero-bottom">
                   <span class="facts"><svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-branch"></use></svg> <span id="last-opened-count"></span></span>
-                  <wa-button id="open-last-workspace" appearance="filled">Open workspace <svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-arrow"></use></svg></wa-button>
+                  <wa-button id="open-last-workspace" appearance="filled"><span id="open-last-workspace-label">Open workspace</span> <svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-arrow"></use></svg></wa-button>
+                  <wa-button id="locate-last-workspace" appearance="outlined" hidden>Locate original</wa-button>
                 </div>
               </section>
               <aside class="attention" id="workspace-attention" aria-labelledby="attention-title" hidden>
@@ -92,6 +94,7 @@
               <div id="workspace-list-error" class="panel-content" hidden>
                 <p id="workspace-list-error-message" class="notice" role="alert"></p>
                 <wa-button id="retry-workspaces" appearance="outlined">Retry</wa-button>
+                <button id="review-workspace-registry-backup" class="button" type="button" hidden>Review registry backup</button>
               </div>
             </section>
           </section>
@@ -100,9 +103,12 @@
             <header class="hero detail-hero">
               <span class="hero-tag"><svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-folder"></use></svg> Workspace</span>
               <div class="workspace-identity"><h1 id="workspace-title" tabindex="-1"></h1><p id="workspace-path" class="hero-path mono"></p></div>
+              <p id="workspace-path-issue" class="notice" role="alert" hidden></p>
+              <p id="status-warning" class="notice" role="alert" hidden></p>
               <div class="hero-bottom">
                 <span id="workspace-detail-count" class="facts"></span>
                 <wa-button id="refresh" appearance="outlined">Refresh status</wa-button>
+                <wa-button id="locate-open-workspace" appearance="outlined" hidden>Locate original</wa-button>
               </div>
             </header>
             <div class="filters workspace-tabs" role="group" aria-label="Workspace sections">
@@ -110,7 +116,6 @@
               <button id="pr-tab" type="button" aria-controls="pr-panel" aria-pressed="false">Pull requests</button>
             </div>
             <div id="worktrees-panel">
-            <p id="status-warning" class="notice" role="alert" hidden></p>
             <ul id="warnings" class="warnings" aria-label="Workspace warnings" hidden></ul>
 
             <div id="add-result" class="operation-result" hidden>
@@ -155,10 +160,26 @@
                   <div><dt>Branch</dt><dd id="detail-branch"></dd></div>
                   <div><dt>Commit</dt><dd id="detail-head"></dd></div>
                   <div><dt>Checkout folder</dt><dd id="detail-folder"></dd></div>
+                  <div id="detail-issue-location" hidden><dt>Affected path</dt><dd id="detail-issue-path"></dd></div>
                 </dl>
                 <p id="detail-description" hidden></p>
+                <button id="review-missing-checkout" type="button" class="button" hidden>Review missing checkout</button>
               </aside>
             </div>
+            <section id="workspace-advisories" class="panel advisory-panel" aria-labelledby="workspace-advisories-title" hidden>
+              <header class="panel-heading">
+                <h2 id="workspace-advisories-title">External Git directories</h2>
+                <div class="page-actions">
+                  <button id="workspace-advisory-check" type="button" class="button" disabled>Check workspace folders</button>
+                  <button id="workspace-advisory-cancel" type="button" class="button" hidden>Cancel check</button>
+                </div>
+              </header>
+              <div class="panel-content advisory-content">
+                <p id="workspace-advisory-status" class="subtle" role="status" hidden></p>
+                <p id="workspace-advisory-error" class="notice" role="alert" hidden></p>
+                <ul id="workspace-advisory-rows" class="advisory-rows" aria-labelledby="workspace-advisories-title" hidden></ul>
+              </div>
+            </section>
             </div>
             <section id="pr-panel" class="panel" aria-labelledby="pr-title" hidden>
               <header class="panel-heading"><h2 id="pr-title">Pull requests</h2></header>
@@ -206,16 +227,36 @@
               </div>
             </div>
             <section class="panel" aria-labelledby="repository-library-heading">
-              <header class="panel-heading"><h2 id="repository-library-heading">Bare repositories</h2><span class="total" id="repository-count" hidden></span></header>
+              <header class="panel-heading">
+                <div class="panel-title"><h2 id="repository-library-heading">Bare repositories</h2><span class="total" id="repository-count" hidden></span></div>
+                <button type="button" class="button" id="recheck-repositories" hidden>Check again</button>
+              </header>
               <div class="catalog-filter">
                 <label for="repository-filter">Filter repositories</label>
                 <input type="search" id="repository-filter" placeholder="Repository or workspace name">
               </div>
+              <p id="catalog-storage-issue" class="notice catalog-storage-issue" role="status" hidden></p>
+              <button id="review-catalog-storage-backup" class="button catalog-storage-backup" type="button" hidden>Review storage backup</button>
               <div id="catalog-rows" tabindex="0" role="list" aria-labelledby="repository-library-heading"></div>
               <p id="catalog-state" class="panel-content" role="status"></p>
               <div id="catalog-error" class="panel-content" hidden>
                 <p id="catalog-error-message" role="alert" class="notice"></p>
                 <wa-button id="retry-repositories" appearance="outlined">Retry</wa-button>
+                <button id="review-catalog-registry-backup" class="button" type="button" hidden>Review registry backup</button>
+              </div>
+            </section>
+            <section id="storage-advisories" class="panel advisory-panel" aria-labelledby="storage-advisories-title" hidden>
+              <header class="panel-heading">
+                <h2 id="storage-advisories-title">Bare repository advisories</h2>
+                <div class="page-actions">
+                  <button id="storage-advisory-check" type="button" class="button" disabled>Check bare storage</button>
+                  <button id="storage-advisory-cancel" type="button" class="button" hidden>Cancel check</button>
+                </div>
+              </header>
+              <div class="panel-content advisory-content" tabindex="0" role="region" aria-labelledby="storage-advisories-title">
+                <p id="storage-advisory-status" class="subtle" role="status" hidden></p>
+                <p id="storage-advisory-error" class="notice" role="alert" hidden></p>
+                <ul id="storage-advisory-rows" class="advisory-rows" aria-labelledby="storage-advisories-title" hidden></ul>
               </div>
             </section>
           </section>
@@ -255,6 +296,8 @@
                 <div class="page-actions">
                   <wa-button id="choose-storage" class="btn primary" appearance="filled" disabled>Choose location</wa-button>
                   <wa-button id="recheck-storage" appearance="outlined" hidden>Check again</wa-button>
+                  <button id="review-storage-backup" class="button" type="button" hidden>Review storage backup</button>
+                  <button id="review-storage-registry-backup" class="button" type="button" hidden>Review registry backup</button>
                 </div>
               </div>
             </section>
@@ -448,6 +491,17 @@
         <div class="dialog-actions">
           <button type="button" id="cancel-storage" class="button" autofocus>Cancel</button>
           <button type="button" id="confirm-storage" class="button button-primary">Save location</button>
+        </div>
+      </dialog>
+      <dialog id="drift-recovery-dialog" aria-labelledby="drift-recovery-title">
+        <h2 id="drift-recovery-title">Review recovery</h2>
+        <p id="drift-recovery-loading" class="subtle" role="status" hidden></p>
+        <p id="drift-recovery-error" class="notice" role="alert" hidden></p>
+        <div id="drift-recovery-facts" hidden></div>
+        <div class="dialog-actions">
+          <button type="button" id="drift-recovery-close" class="button" autofocus>Close</button>
+          <button type="button" id="drift-recovery-confirm" class="button button-primary" hidden></button>
+          <button type="button" id="drift-recovery-pause" class="button" hidden>Pause repair</button>
         </div>
       </dialog>
       <dialog id="workspace-confirmation" aria-labelledby="create-title" aria-describedby="create-path">

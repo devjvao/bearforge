@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createStorageSession } from '../frontend/storage-session.mjs';
-import { createWorkspaceSession as createStreamingWorkspaceSession, displayFolder, workspaceLibrary } from '../frontend/workspace-session.mjs';
+import { createWorkspaceSession as createStreamingWorkspaceSession, displayFolder, pathIssueSummary, pathIssueTitle, workspaceLibrary } from '../frontend/workspace-session.mjs';
+import { pullRequestBranchNote } from '../frontend/pull-requests-view.mjs';
 
 const existing = { id: 'existing', name: 'Existing', folder: 'D:\\Existing' };
 const created = { id: 'created', name: 'New workspace', folder: 'D:\\New workspace' };
@@ -274,6 +275,135 @@ test('a workspace that fails identity verification remains in the list with an e
   assert.equal(session.state.workspace, null);
   assert.deepEqual(session.state.workspaces, [saved]);
   assert.equal(session.state.notice, 'The registered folder changed.');
+});
+
+test('a failed open keeps the saved count and Check again clears the folder issue after restoration', async () => {
+  const issue = { asset: 'workspace', kind: 'missing', path: existing.folder, message: 'Restore the original folder.' };
+  const saved = { ...existing, worktreeCount: 2 };
+  let restored = false;
+  const session = createWorkspaceSession(async command => {
+    if (command === 'list_workspaces') return [saved];
+    if (command === 'open_workspace') {
+      if (restored) return existing;
+      throw { code: 'invalid_folder', message: issue.message, issue };
+    }
+    return emptyStatus;
+  });
+
+  await session.loadWorkspaces();
+  await session.openRegistered(existing.id);
+  assert.deepEqual(session.state.workspaces, [{ ...saved, issue }]);
+  assert.equal(session.state.workspace, null);
+
+  restored = true;
+  await session.openRegistered(existing.id);
+  assert.equal(session.state.workspaces[0].issue, undefined);
+  assert.equal(session.state.workspaces[0].worktreeCount, 2);
+  assert.equal(session.state.workspace.id, existing.id);
+});
+
+test('refresh diagnoses a replaced folder and clears the warning when the original returns', async () => {
+  const issue = { asset: 'workspace', kind: 'replaced', path: existing.folder, message: 'Restore the original folder.' };
+  const saved = { ...existing, worktreeCount: 1 };
+  let replaced = false;
+  const session = createWorkspaceSession(async command => {
+    if (command === 'list_workspaces') return [saved];
+    if (command === 'open_workspace') return existing;
+    if (replaced) throw { code: 'workspace_changed', message: issue.message, issue };
+    return { rows: [{ id: 'api', status: 'clean' }], warnings: [] };
+  });
+
+  await session.loadWorkspaces();
+  await session.openRegistered(existing.id);
+  await tick();
+  replaced = true;
+  await session.refresh();
+  assert.deepEqual(session.state.workspaceIssue, issue);
+  assert.deepEqual(session.state.workspaces, [{ ...saved, issue }]);
+  assert.equal(session.state.workspace.id, existing.id);
+  assert.deepEqual(session.state.rows, []);
+
+  replaced = false;
+  await session.refresh();
+  assert.equal(session.state.workspaceIssue, null);
+  assert.equal(session.state.workspaces[0].issue, undefined);
+  assert.equal(session.state.rows[0].status, 'clean');
+});
+
+test('a late registry list cannot erase a newer folder diagnosis', async () => {
+  const pending = Promise.withResolvers();
+  const issue = { asset: 'workspace', kind: 'inaccessible', path: existing.folder, message: 'Check access.' };
+  const session = createWorkspaceSession(async command => {
+    if (command === 'list_workspaces') return pending.promise;
+    throw { code: 'invalid_folder', message: issue.message, issue };
+  });
+  const loading = session.loadWorkspaces();
+  await session.openRegistered(existing.id);
+  pending.resolve([{ ...existing, worktreeCount: 1 }]);
+  await loading;
+  assert.deepEqual(session.state.workspaces[0].issue, issue);
+});
+
+test('a new generic refresh failure replaces the detail diagnosis and keeps the saved card finding', async () => {
+  const issue = { asset: 'workspace', kind: 'missing', path: existing.folder, message: 'Restore the original workspace.' };
+  let failure = { code: 'invalid_folder', message: issue.message, issue };
+  const session = createWorkspaceSession(async command => {
+    if (command === 'list_workspaces') return [{ ...existing, worktreeCount: 1 }];
+    if (command === 'open_workspace') return existing;
+    throw failure;
+  });
+
+  await session.loadWorkspaces();
+  await session.openRegistered(existing.id);
+  await tick();
+  assert.deepEqual(session.state.workspaceIssue, issue);
+
+  failure = new Error('Could not read the workspace registry.');
+  await session.refresh();
+  assert.equal(session.state.statusError, failure.message);
+  assert.equal(session.state.workspaceIssue, null);
+  assert.deepEqual(session.state.workspaces[0].issue, issue);
+});
+
+test('path diagnoses distinguish storage, bare repositories, checkouts and workspace folders', () => {
+  assert.equal(pathIssueTitle({ asset: 'storage', kind: 'missing' }), 'Storage folder missing');
+  assert.equal(pathIssueTitle({ asset: 'bare', kind: 'missing' }), 'Managed bare missing');
+  assert.equal(pathIssueTitle({ asset: 'workspace', kind: 'inaccessible' }), 'Folder inaccessible');
+  assert.equal(pathIssueTitle({ asset: 'checkout', kind: 'invalid_git' }), 'Invalid checkout Git state');
+  assert.equal(pathIssueTitle({ asset: 'checkout', kind: 'checkout_occupied' }), 'Managed checkout path occupied');
+  assert.equal(pathIssueSummary({ asset: 'checkout', kind: 'missing', path: 'D:\\team\\api', message: 'Restore the original checkout.' }),
+    'Checkout missing. D:\\team\\api. Restore the original checkout.');
+});
+
+test('previous pull request results identify the observed branch after a switch or detach', () => {
+  const prior = { repositoryId: 'api', branch: 'main', observedAt: 1700000000, pullRequests: [] };
+  assert.equal(pullRequestBranchNote(prior, { id: 'api', status: 'drift', branch: 'feature' }),
+    'Observed for main. The checkout is now on feature.');
+  assert.equal(pullRequestBranchNote(prior, { id: 'api', status: 'drift', branch: '(detached)', detached: true }),
+    'Observed for main. The checkout now has a detached HEAD.');
+  assert.equal(pullRequestBranchNote(prior, { id: 'api', status: 'clean', branch: 'main' }), '');
+  assert.equal(pullRequestBranchNote(prior, { id: 'api', status: 'error', branch: '' }), '');
+  assert.equal(pullRequestBranchNote({ ...prior, observedAt: null }, { id: 'api', status: 'drift', branch: 'feature' }), '');
+  assert.equal(prior.observedAt, 1700000000);
+});
+
+test('a storage root failure retains dependent worktree rows and clears after a successful check', async () => {
+  const issue = { asset: 'storage', kind: 'missing', path: 'D:\\Bare', message: 'Restore the storage folder.' };
+  const unavailable = { id: 'api', status: 'unavailable', issue };
+  const clean = { id: 'api', status: 'clean' };
+  let status = { rows: [unavailable], warnings: [issue.message], storageIssue: issue };
+  const session = createWorkspaceSession(async command => command === 'open_workspace' ? existing : status);
+
+  await session.openRegistered(existing.id);
+  await tick();
+  assert.deepEqual(session.state.storageIssue, issue);
+  assert.deepEqual(session.state.rows, [unavailable]);
+  assert.equal(session.state.workspaceIssue, null);
+
+  status = { rows: [clean], warnings: [] };
+  await session.refresh();
+  assert.equal(session.state.storageIssue, null);
+  assert.deepEqual(session.state.rows, [clean]);
 });
 
 test('workspace paths display standard drive and UNC spelling', () => {

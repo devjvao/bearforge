@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     WorkspaceError, WorkspaceStore,
+    path_issue::{PathAsset, PathIssue, PathIssueKind},
     state::Registry,
     storage::{self, DirectoryIdentity, OpenDirectory},
     workspace::{is_empty, overlaps, physical_location},
@@ -23,9 +24,7 @@ impl StorageBinding {
     pub(crate) fn open(&self) -> Result<OpenDirectory, WorkspaceError> {
         let directory =
             storage::open_writable_local_directory(&self.folder).map_err(storage_error)?;
-        if directory.identity != self.identity
-            || !storage::paths_equal(&directory.path, &self.folder)
-        {
+        if !self.matches(&directory) {
             return Err(WorkspaceError::new(
                 "storage_changed",
                 "The bare storage folder was moved or replaced. Restore the original folder at its saved path.",
@@ -33,14 +32,68 @@ impl StorageBinding {
         }
         Ok(directory)
     }
+
+    pub(crate) fn observe(&self) -> Result<OpenDirectory, PathIssue> {
+        let issue = |kind| directory_issue(PathAsset::Storage, kind, &self.folder);
+        let directory = storage::open_writable_local_directory(&self.folder)
+            .map_err(|error| issue(PathIssueKind::from_directory_error(&error)))?;
+        if !self.matches(&directory) {
+            return Err(issue(PathIssueKind::Replaced));
+        }
+        Ok(directory)
+    }
+
+    fn matches(&self, directory: &OpenDirectory) -> bool {
+        directory.identity == self.identity && storage::paths_equal(&directory.path, &self.folder)
+    }
+}
+
+/// Observe a saved bare directory beneath a storage root already verified by the caller.
+pub(crate) fn observe_repository(
+    registry: &Registry,
+    root: &OpenDirectory,
+    repository_id: &str,
+) -> Result<OpenDirectory, PathIssue> {
+    let path = root.path.join(format!("{repository_id}.git"));
+    let issue = |kind| directory_issue(PathAsset::Bare, kind, &path);
+    let directory = storage::open_directory(&path)
+        .map_err(|error| issue(PathIssueKind::from_directory_error(&error)))?;
+    registry
+        .verify_repository_identity(repository_id, &directory.identity)
+        .map_err(|_| issue(PathIssueKind::Replaced))?;
+    if !storage::paths_equal(&directory.path, &path) {
+        return Err(issue(PathIssueKind::Replaced));
+    }
+    Ok(directory)
+}
+
+fn directory_issue(asset: PathAsset, kind: PathIssueKind, path: &Path) -> PathIssue {
+    let message = match kind {
+        PathIssueKind::Missing => {
+            "Restore the original folder at its saved path, then check again."
+        }
+        PathIssueKind::Replaced => {
+            "The folder at this path was replaced. Restore the original, then check again."
+        }
+        _ => {
+            "Check that the saved folder is on an available local drive and that Bearforge can access it."
+        }
+    };
+    PathIssue::new(asset, kind, path, message)
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum BareStorageStatus {
     Unconfigured,
-    Verified { folder: PathBuf },
-    Unavailable { folder: PathBuf, detail: String },
+    Verified {
+        folder: PathBuf,
+    },
+    Unavailable {
+        folder: PathBuf,
+        detail: String,
+        issue: PathIssue,
+    },
 }
 
 #[derive(Debug)]
@@ -61,13 +114,14 @@ impl WorkspaceStore {
         let Some(saved) = registry.bare_storage else {
             return Ok(BareStorageStatus::Unconfigured);
         };
-        Ok(match saved.open() {
+        Ok(match saved.observe() {
             Ok(directory) => BareStorageStatus::Verified {
                 folder: directory.path,
             },
-            Err(error) => BareStorageStatus::Unavailable {
+            Err(issue) => BareStorageStatus::Unavailable {
                 folder: saved.folder,
-                detail: error.to_string(),
+                detail: issue.message.clone(),
+                issue,
             },
         })
     }

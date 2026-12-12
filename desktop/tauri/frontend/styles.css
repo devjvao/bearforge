@@ -157,6 +157,7 @@ svg.i { flex: none; vertical-align: middle; }
 .detail-hero .workspace-identity { grid-area: identity; }
 .detail-hero h1 { font-size: clamp(30px, 3.15vw, 45px); }
 .detail-hero .hero-bottom { grid-area: actions; justify-content: flex-end; gap: 16px; }
+#workspace-path-issue, #status-warning { grid-column: 1 / -1; margin: 0; }
 
 .attention, .workcard, .panel { min-width: 0; background: var(--surface); border: 1px solid var(--border); border-radius: var(--panel-radius); }
 .attention { padding: var(--panel-padding); }
@@ -179,14 +180,20 @@ svg.i { flex: none; vertical-align: middle; }
 .cardgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .workcard { display: block; padding: 16px; text-align: start; overflow-wrap: anywhere; transition: border-color .15s; }
 .workcard:hover { border-color: var(--muted); }
+.workspace-recovery-card { min-width: 0; padding-bottom: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--panel-radius); }
+.workspace-recovery-card > .workcard { width: 100%; border: 0; }
+.workspace-recovery-card > .button { margin-inline: 16px; }
 .card-title { gap: 9px; color: var(--text); font-size: 17px; line-height: 1.3; font-weight: 620; letter-spacing: -.027em; }
 .card-name { min-width: 0; }
 .card-path { display: block; margin: 10px 0 13px; overflow-wrap: anywhere; }
 .card-path, .card-meta { color: var(--muted); font-size: 12px; }
+.card-issue, .card-recheck { display: block; font-size: 12px; margin-top: 8px; }
+.card-recheck { color: var(--primary); text-decoration: underline; }
 .cardgrid.list { grid-template-columns: minmax(0, 1fr); }
 .cardgrid.list .workcard { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) auto; align-items: center; gap: 14px; }
 .cardgrid.list .card-path { margin: 0; }
 .cardgrid.list .card-title > svg:last-child { display: none; }
+.cardgrid.list .card-issue, .cardgrid.list .card-recheck { grid-column: 1 / -1; margin-top: 0; }
 .empty-state {
   display: grid;
   place-items: center;
@@ -201,6 +208,9 @@ svg.i { flex: none; vertical-align: middle; }
 }
 .catalog-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 14px var(--panel-padding); overflow-wrap: anywhere; }
 .catalog-row + .catalog-row { border-top: 1px solid var(--border); }
+.catalog-issue { flex-basis: 100%; margin: 0; font-size: 12px; }
+.catalog-storage-issue { flex: none; margin-inline: var(--panel-padding); max-height: 22%; overflow: auto; }
+.catalog-storage-backup { align-self: flex-start; margin: 0 var(--panel-padding) 10px; }
 .catalog-name { font-weight: 600; min-width: 0; }
 .catalog-usage { margin-inline-start: auto; color: var(--muted); font-size: 12px; }
 .catalog-filter { display: grid; gap: 6px; padding: 10px var(--panel-padding); }
@@ -257,6 +267,7 @@ tbody tr.selected th { box-shadow: inset 2px 0 var(--selected-edge); }
 .details dl { margin: 12px 0; }
 .details dl > div { padding: 7px 0; border-top: 1px solid var(--border); }
 .details dt, .details p { color: var(--muted); font-size: 13px; }
+#review-missing-checkout { margin-top: 12px; }
 
 .notice { padding: 10px 13px; margin-bottom: 12px; color: var(--danger); background: var(--danger-bg); border: 1px solid currentColor; border-radius: var(--radius); overflow-wrap: anywhere; }
 .warnings { margin: 0 0 var(--section-gap); padding: 10px 13px 10px 32px; color: var(--warn); background: var(--warn-bg); border-radius: var(--radius); overflow-wrap: anywhere; }
@@ -312,6 +323,15 @@ dialog {
   border-radius: var(--panel-radius);
   box-shadow: 0 24px 80px #0005;
 }
+#drift-recovery-dialog { width: min(560px, calc(100% - 24px)); overflow-wrap: anywhere; }
+#drift-recovery-dialog > :is(p, div) { margin-top: 12px; }
+#drift-recovery-dialog h3 { margin-top: 12px; }
+.drift-recovery-fact-list > div { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 8px; padding: 5px 0; }
+.drift-recovery-fact-list dt { color: var(--muted); }
+.drift-recovery-fact-list dd { margin: 0; }
+.drift-recovery-member { margin-top: 14px; padding-top: 5px; border-top: 1px solid var(--border); }
+.drift-recovery-notes, .drift-recovery-registrations { margin: 6px 0 0; padding-inline-start: 20px; }
+.drift-recovery-registrations li + li { margin-top: 5px; }
 .operation-fields, .operation-summary, .recovery-content, .recovery-row { display: grid; gap: 8px; }
 .operation-fields, .operation-summary { margin: 14px 0; }
 .operation-fields label { font-weight: 600; }
@@ -468,6 +488,13 @@ wa-button.primary:not([disabled]):hover::part(button), .button.button-primary:no
 .pr-actions .operation-fields { margin: 0; }
 #pr-rows:empty, #operation-list:empty { display: none; }
 .storage-details .notice { margin-top: 10px; }
+.advisory-panel { margin-top: var(--section-gap); }
+.advisory-content { min-height: 0; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
+.advisory-content:not(:has(> :not([hidden]))) { display: none; }
+.advisory-content > p, .advisory-rows p { margin: 0; }
+.advisory-rows { list-style: none; padding: 0; margin: 0; }
+.advisory-rows > li { display: grid; gap: 4px; padding: 10px 0; border-top: 1px solid var(--border); }
+.advisory-details { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 
 /* The catalog keeps its actions and headings above a separately scrolling list. */
 .content.catalog-page, #repositories-view, #repositories-view > .panel {
@@ -482,6 +509,7 @@ wa-button.primary:not([disabled]):hover::part(button), .button.button-primary:no
   overflow: auto;
 }
 #repositories-view > .pagehead, #repositories-view .panel-heading { flex: none; }
+#repositories-view > #storage-advisories { flex: 0 1 auto; max-height: min(38vh, 260px); overflow: hidden; }
 #catalog-rows { min-height: 0; overflow: auto; overscroll-behavior: contain; }
 #import-result { display: flex; flex-direction: column; }
 #import-result > :is(.notification-line, .page-actions) { flex: none; }

@@ -1,3 +1,4 @@
+mod advisory;
 mod https_probe;
 mod local_clone;
 mod remote_clone;
@@ -7,21 +8,24 @@ mod worktree;
 use crate::connections::GitGrantBinding;
 pub(crate) use https_probe::{probe_anonymous_https, probe_authenticated_https};
 pub(crate) use remote_clone::{RemoteUrl, verify_https_access};
+pub use worktree::RecoveryRegistration;
 pub(crate) use worktree::ReviewedOriginBranch;
 
 use std::{
     ffi::OsStr,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use wait_timeout::ChildExt;
 
 const OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(40);
+const ADVISORY_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+const DETACHED_STATUS_MARKER: &str = "(detached)";
 
 pub struct Git(PathBuf, Option<(PathBuf, GitGrantBinding)>);
 
@@ -164,7 +168,31 @@ impl Git {
             }
             return Err(format!("Git status failed ({}).", output.status));
         }
-        parse_status(&output.stdout)
+        let mut observation = parse_status(&output.stdout)?;
+        if observation.detached {
+            // Porcelain uses the same text for a detached HEAD and a branch with this name.
+            Self::check_read_cancel(cancel)?;
+            let mut symbolic_ref = self.isolated_command();
+            symbolic_ref
+                .arg("-C")
+                .arg(checkout)
+                .args(["symbolic-ref", "--quiet", "HEAD"]);
+            let head = Self::read_command_output(symbolic_ref, "symbolic-ref")?;
+            match head.status.code() {
+                Some(0) if head.stdout.trim_ascii_end() == b"refs/heads/(detached)" => {
+                    observation.detached = false;
+                    observation.branch = DETACHED_STATUS_MARKER.to_owned();
+                }
+                Some(1) => {}
+                Some(0) => {
+                    return Err(
+                        "The checkout branch changed during status inspection. Check again.".into(),
+                    );
+                }
+                _ => return Err("Could not verify whether checkout HEAD is detached.".into()),
+            }
+        }
+        Ok(observation)
     }
 
     fn check_read_cancel(cancel: &AtomicBool) -> Result<(), String> {
@@ -243,9 +271,19 @@ impl Git {
     }
 
     fn read_command_with<T: Send + 'static>(
+        command: Command,
+        operation: &str,
+        input: Option<&[u8]>,
+        read_stdout: impl FnOnce(std::process::ChildStdout) -> io::Result<T> + Send + 'static,
+    ) -> Result<(std::process::ExitStatus, T, Vec<u8>), String> {
+        Self::read_command_with_cancellation(command, operation, input, None, read_stdout)
+    }
+
+    fn read_command_with_cancellation<T: Send + 'static>(
         mut command: Command,
         operation: &str,
         input: Option<&[u8]>,
+        cancel: Option<&AtomicBool>,
         read_stdout: impl FnOnce(std::process::ChildStdout) -> io::Result<T> + Send + 'static,
     ) -> Result<(std::process::ExitStatus, T, Vec<u8>), String> {
         if input.is_some() {
@@ -274,7 +312,7 @@ impl Git {
             .stderr
             .take()
             .map(|reader| std::thread::spawn(move || read_output(reader, 1024)));
-        let status = match child.wait_timeout(GIT_TIMEOUT) {
+        let status = match wait_for_read(&mut child, cancel) {
             Ok(Some(status)) => status,
             response => {
                 drop(group);
@@ -282,6 +320,11 @@ impl Git {
                 let _ = child.wait();
                 return Err(match response {
                     Ok(None) => format!("Git {operation} timed out."),
+                    Err(error)
+                        if cancel.is_some() && error.kind() == io::ErrorKind::Interrupted =>
+                    {
+                        format!("Git {operation} was canceled.")
+                    }
                     Err(error) => format!("Could not wait for Git {operation}: {error}"),
                     Ok(Some(_)) => unreachable!(),
                 });
@@ -318,6 +361,25 @@ struct GitOutput {
     stderr: Vec<u8>,
 }
 
+fn wait_for_read(child: &mut Child, cancel: Option<&AtomicBool>) -> io::Result<Option<ExitStatus>> {
+    let Some(cancel) = cancel else {
+        return child.wait_timeout(GIT_TIMEOUT);
+    };
+    let started = Instant::now();
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let remaining = ADVISORY_COMMAND_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        if let Some(status) = child.wait_timeout(remaining.min(Duration::from_millis(80)))? {
+            return Ok(Some(status));
+        }
+    }
+}
+
 fn read_output(mut reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.by_ref().take(limit).read_to_end(&mut bytes)?;
@@ -351,7 +413,7 @@ fn parse_status(output: &[u8]) -> Result<Observation, String> {
     while let Some(record) = records.next() {
         if let Some(value) = record.strip_prefix(b"# branch.head ") {
             branch_seen = true;
-            observation.detached = value == b"(detached)";
+            observation.detached = value == DETACHED_STATUS_MARKER.as_bytes();
             if !observation.detached {
                 observation.branch = String::from_utf8_lossy(value).into_owned();
             }

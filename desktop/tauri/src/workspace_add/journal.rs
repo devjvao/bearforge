@@ -25,15 +25,60 @@ pub(super) enum Phase {
     Verified { identity: DirectoryIdentity },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Reservation {
+pub(crate) struct Reservation {
     name: String,
     identity: DirectoryIdentity,
 }
 
 impl Reservation {
-    pub(super) fn publish(
+    pub(crate) fn create(
+        workspace: &Path,
+        prefix: &str,
+    ) -> Result<(tempfile::TempDir, Self), WorkspaceError> {
+        let directory = Self::stage(workspace, prefix)?;
+        let reservation = Self::capture(directory.path())?;
+        Ok((directory, reservation))
+    }
+
+    pub(crate) fn create_persistent(
+        workspace: &Path,
+        prefix: &str,
+    ) -> Result<Self, WorkspaceError> {
+        // Recovery never deletes an uncheckpointed directory. An external
+        // writer may have placed files in the reservation before a failure.
+        let path = Self::stage(workspace, prefix)?.keep();
+        Self::capture(&path)
+    }
+
+    fn stage(workspace: &Path, prefix: &str) -> Result<tempfile::TempDir, WorkspaceError> {
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(workspace)
+            .map_err(io_error)
+    }
+
+    fn capture(path: &Path) -> Result<Self, WorkspaceError> {
+        let opened = storage::open_directory(path).map_err(io_error)?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| conflict("Invalid reservation name."))?
+            .to_owned();
+        Ok(Self {
+            name,
+            identity: opened.identity,
+        })
+    }
+
+    pub(crate) fn has_prefix(&self, prefix: &str) -> bool {
+        self.name
+            .strip_prefix(prefix)
+            .is_some_and(|tail| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_alphanumeric()))
+    }
+
+    pub(crate) fn publish(
         &self,
         parent: &Path,
         dest: &Path,
@@ -82,21 +127,8 @@ impl Record {
     }
 
     pub(super) fn reserve(&mut self, data: &Path, workspace: &Path) -> Result<(), WorkspaceError> {
-        let dir = tempfile::Builder::new()
-            .prefix(&format!(".bearforge-add-{}-", self.id))
-            .tempdir_in(workspace)
-            .map_err(io_error)?;
-        let opened = storage::open_directory(dir.path()).map_err(io_error)?;
-        let name = dir
-            .path()
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| conflict("Invalid reservation name."))?
-            .to_owned();
-        let reservation = Reservation {
-            name,
-            identity: opened.identity.clone(),
-        };
+        let (dir, reservation) =
+            Reservation::create(workspace, &format!(".bearforge-add-{}-", self.id))?;
         operation_file::retain_for_checkpoint(dir, || {
             self.advance(data, Phase::Reserved { reservation })
         })
@@ -107,12 +139,9 @@ impl Record {
         let p = &record.plan;
         let s = &p.summary;
         let stage_ok = match &record.phase {
-            Phase::Reserved { reservation } => reservation
-                .name
-                .strip_prefix(&format!(".bearforge-add-{id}-"))
-                .is_some_and(|tail| {
-                    !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_alphanumeric())
-                }),
+            Phase::Reserved { reservation } => {
+                reservation.has_prefix(&format!(".bearforge-add-{id}-"))
+            }
             _ => true,
         };
         let safe_absolute = |path: &Path| {

@@ -21,6 +21,64 @@ fn listing_a_fresh_registry_does_not_create_app_data() {
 }
 
 #[test]
+fn a_missing_registry_with_operation_evidence_keeps_recovery_available() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let data = root.join("app-data");
+    let store = WorkspaceStore::new(data.clone());
+    let folder = root.join("saved-workspace");
+    fs::create_dir(&folder).unwrap();
+    let workspace = store
+        .create_workspace(review_empty(&store, &folder))
+        .unwrap();
+    let registry = data.join("state.json");
+    let backup = root.join("registry-backup.json");
+    let pending = data.join("operations/pending");
+    fs::create_dir_all(&pending).unwrap();
+    let operation = pending.join("interrupted.json");
+    fs::write(&operation, b"interrupted operation").unwrap();
+    fs::rename(&registry, &backup).unwrap();
+
+    let error = store.list_workspaces().unwrap_err();
+    assert_eq!(error.code(), "registry_missing");
+    assert!(error.to_string().contains("backup"));
+    assert_eq!(
+        store.list_repositories().unwrap_err().code(),
+        "registry_missing"
+    );
+    assert_eq!(store.list_clone_operations().unwrap().len(), 1);
+    assert_eq!(fs::read(&operation).unwrap(), b"interrupted operation");
+    assert!(!registry.exists());
+
+    fs::rename(backup, registry).unwrap();
+    assert_eq!(
+        store.list_workspaces().unwrap()[0].workspace.id,
+        workspace.id
+    );
+    assert_eq!(fs::read(operation).unwrap(), b"interrupted operation");
+}
+
+#[test]
+fn an_unreadable_registry_is_preserved_and_diagnostics_omit_raw_values() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(data.clone());
+    let registry = data.join("state.json");
+    for bytes in [
+        br#"{"schema_version":"private-external-value","workspaces":{},"repositories":{}}"#
+            .to_vec(),
+        vec![b' '; 2 * 1024 * 1024 + 1],
+    ] {
+        fs::write(&registry, &bytes).unwrap();
+        let error = store.list_workspaces().unwrap_err();
+        assert_eq!(error.code(), "invalid_registry");
+        assert!(error.to_string().contains("backup"));
+        assert!(!error.to_string().contains("private-external-value"));
+        assert_eq!(fs::read(&registry).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn repository_library_lists_saved_memberships_by_id_including_duplicate_names() {
     use serde_json::{Value, json};
 
@@ -80,17 +138,27 @@ fn listing_uses_saved_membership_and_keeps_missing_folders() {
     state["workspaces"][&missing.id]["members"] = json!({"api": {"branch": "main"}});
     let bytes = serde_json::to_vec(&state).unwrap();
     fs::write(&state_path, &bytes).unwrap();
-    fs::remove_dir(&missing.folder).unwrap();
+    let original = temp.path().join("original");
+    fs::rename(&missing.folder, &original).unwrap();
 
-    let entries = WorkspaceStore::new(data).list_workspaces().unwrap();
+    let entries = store.list_workspaces().unwrap();
     assert_eq!(entries.len(), 3);
     assert_eq!(entries[0].workspace.name, "Atlas");
     assert_eq!(entries[1].workspace.name, "Atlas");
     assert!(entries[0].workspace.id < entries[1].workspace.id);
     assert_eq!(entries[0].worktree_count, 0);
     assert_eq!(entries[1].worktree_count, 0);
+    let mut entry = serde_json::to_value(&entries[2]).unwrap();
+    let issue = entry
+        .as_object_mut()
+        .unwrap()
+        .remove("issue")
+        .expect("the saved workspace should have a missing-folder issue");
+    assert_eq!(issue["asset"], "workspace");
+    assert_eq!(issue["kind"], "missing");
+    assert_eq!(issue["path"], json!(missing.folder));
     assert_eq!(
-        serde_json::to_value(&entries[2]).unwrap(),
+        entry,
         json!({
             "id": missing.id,
             "name": "Zulu",
@@ -98,8 +166,103 @@ fn listing_uses_saved_membership_and_keeps_missing_folders() {
             "worktreeCount": 1,
         })
     );
+
+    let open_error = store.open_workspace(&missing.id).unwrap_err();
+    assert_eq!(open_error.code(), "invalid_folder");
+    assert_eq!(serde_json::to_value(open_error.issue()).unwrap(), issue);
+
+    let status_error = store
+        .workspace_status(&missing.id)
+        .err()
+        .expect("status should refuse an unavailable workspace root");
+    assert_eq!(serde_json::to_value(status_error.issue()).unwrap(), issue);
+
+    fs::create_dir(&missing.folder).unwrap();
+    let replacement = missing.folder.join("replacement.txt");
+    fs::write(&replacement, "keep this file").unwrap();
+    let entries = serde_json::to_value(store.list_workspaces().unwrap()).unwrap();
+    assert_eq!(entries[2]["issue"]["kind"], "replaced");
+    assert_eq!(entries[2]["issue"]["path"], json!(missing.folder));
+    assert_eq!(entries[2]["worktreeCount"], 1);
+    assert_eq!(
+        store.open_workspace(&missing.id).unwrap_err().code(),
+        "workspace_changed"
+    );
+    assert_eq!(fs::read_to_string(&replacement).unwrap(), "keep this file");
+
+    fs::rename(&missing.folder, temp.path().join("replacement")).unwrap();
+    fs::write(&missing.folder, "not a directory").unwrap();
+    let entries = serde_json::to_value(store.list_workspaces().unwrap()).unwrap();
+    assert_eq!(entries[2]["issue"]["kind"], "replaced");
+    assert_eq!(entries[2]["issue"]["path"], json!(missing.folder));
     assert!(store.open_workspace(&missing.id).is_err());
+    assert_eq!(
+        fs::read_to_string(&missing.folder).unwrap(),
+        "not a directory"
+    );
+
+    fs::rename(&missing.folder, temp.path().join("replacement-file")).unwrap();
+    fs::rename(original, &missing.folder).unwrap();
+    let entries = serde_json::to_value(store.list_workspaces().unwrap()).unwrap();
+    assert!(entries[2].get("issue").is_none());
+    assert_eq!(entries[2]["worktreeCount"], 1);
+    assert_eq!(store.open_workspace(&missing.id).unwrap().id, missing.id);
+
+    #[cfg(windows)]
+    {
+        let moved = temp.path().join("moved-during-status");
+        let mut rename_blocked = false;
+        store
+            .workspace_status_with_cancel(&missing.id, &Default::default(), |_| {
+                rename_blocked = fs::rename(&missing.folder, &moved).is_err();
+                if !rename_blocked {
+                    fs::rename(&moved, &missing.folder).unwrap();
+                }
+            })
+            .unwrap();
+        assert!(
+            rename_blocked,
+            "status dropped the verified workspace handle"
+        );
+    }
     assert_eq!(fs::read(state_path).unwrap(), bytes);
+}
+
+#[cfg(windows)]
+#[test]
+fn listing_reports_a_workspace_that_cannot_be_opened() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("app-data");
+    let store = WorkspaceStore::new(data.clone());
+    let folder = temp.path().join("workspace");
+    fs::create_dir(&folder).unwrap();
+    let saved = store
+        .create_workspace(review_empty(&store, &folder))
+        .unwrap();
+    let state = data.join("state.json");
+    let before = fs::read(&state).unwrap();
+
+    let locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&folder)
+        .unwrap();
+    let entries = serde_json::to_value(store.list_workspaces().unwrap()).unwrap();
+    assert_eq!(entries[0]["issue"]["kind"], "inaccessible");
+    assert_eq!(entries[0]["issue"]["path"], serde_json::json!(saved.folder));
+    assert_eq!(
+        store.open_workspace(&saved.id).unwrap_err().code(),
+        "invalid_folder"
+    );
+
+    drop(locked);
+    let entries = serde_json::to_value(store.list_workspaces().unwrap()).unwrap();
+    assert!(entries[0].get("issue").is_none());
+    assert_eq!(fs::read(state).unwrap(), before);
 }
 
 #[test]

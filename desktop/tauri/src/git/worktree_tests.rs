@@ -55,6 +55,110 @@ impl Repos {
 }
 
 #[test]
+fn advisory_probes_verify_git_metadata_without_discovering_another_root() {
+    let f = Repos::new();
+    let cancel = AtomicBool::new(false);
+    assert!(
+        f.git
+            .is_standalone_repository(&f.bare, true, &cancel)
+            .unwrap()
+    );
+    assert!(
+        f.git
+            .is_standalone_repository(&f.origin.join(".git"), false, &cancel)
+            .unwrap()
+    );
+    assert!(
+        !f.git
+            .is_standalone_repository(&f.root, true, &cancel)
+            .unwrap()
+    );
+
+    let checkout = f.root.join("checkout");
+    f.git
+        .add_linked_worktree(&f.bare, &checkout, "main", &cancel)
+        .unwrap();
+    let hint = Git::worktree_bare_hint(&checkout).unwrap().unwrap();
+    assert!(equal_path(&hint, &f.bare).unwrap());
+    assert_eq!(
+        f.git
+            .verified_linked_branch(&checkout, &f.bare, &cancel)
+            .unwrap()
+            .as_deref(),
+        Some("main")
+    );
+
+    let other = f.root.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::copy(checkout.join(".git"), other.join(".git")).unwrap();
+    assert!(
+        f.git
+            .verified_linked_branch(&other, &f.bare, &cancel)
+            .is_err()
+    );
+}
+
+#[test]
+fn advisory_origin_comparison_is_local_and_handles_equivalent_paths() {
+    let f = Repos::new();
+    let expected = git_path(&f.origin).unwrap();
+    let equivalent = format!("{expected}/../source");
+    let cancel = AtomicBool::new(false);
+    fixture(&f.bare, &["config", "remote.origin.url", &equivalent]);
+    assert!(
+        f.git
+            .managed_origin_matches(&f.bare, &expected, &cancel)
+            .unwrap()
+    );
+    f.git.verify_managed_origin(&f.bare, &expected).unwrap();
+    fixture(
+        &f.bare,
+        &[
+            "config",
+            "remote.origin.url",
+            "https://account:fixture@example.invalid/other.git",
+        ],
+    );
+    assert!(
+        !f.git
+            .managed_origin_matches(&f.bare, &expected, &cancel)
+            .unwrap()
+    );
+}
+
+#[test]
+fn missing_checkout_probe_refuses_a_redirected_common_directory() {
+    let f = Repos::new();
+    let checkout = f.root.join("checkout");
+    let absent = f.root.join("aside");
+    let foreign = f.root.join("foreign.git");
+    let cancel = AtomicBool::new(false);
+    f.git
+        .add_linked_worktree(&f.bare, &checkout, "main", &cancel)
+        .unwrap();
+    fs::rename(&checkout, absent).unwrap();
+    assert!(
+        f.git
+            .missing_worktree_is_registered(&f.bare, &checkout, &cancel)
+            .unwrap()
+    );
+
+    fs::rename(&f.bare, &foreign).unwrap();
+    fs::create_dir(&f.bare).unwrap();
+    fs::write(f.bare.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(
+        f.bare.join("commondir"),
+        format!("{}\n", git_path(&foreign).unwrap()),
+    )
+    .unwrap();
+    assert!(
+        f.git
+            .missing_worktree_is_registered(&f.bare, &checkout, &cancel)
+            .is_err()
+    );
+}
+
+#[test]
 fn a_new_local_branch_is_created_from_the_reviewed_head_without_origin() {
     let f = Repos::new();
     let branch = "feature/local";

@@ -112,7 +112,20 @@ impl WorkspaceStore {
         let storage = binding.open()?;
         check_pending_operations(self.data_dir())?;
         let destination = storage.path.join(format!("{repository_id}.git"));
-        check_vacancy(&registry, repository_id, &destination)?;
+        if destination_occupied(&registry, repository_id, &destination)? {
+            if let Ok(directory) = storage::open_directory(&destination)
+                && Git::find().is_some_and(|git| {
+                    git.is_standalone_repository(&directory.path, true, &AtomicBool::new(false))
+                        .unwrap_or(false)
+                })
+            {
+                return Err(conflict(format!(
+                    "Unregistered bare repository at {}. Choose a different repository ID or use Clone → Local folder to copy it to a new managed destination.",
+                    directory.path.display()
+                )));
+            }
+            return Err(occupied_destination(&destination));
+        }
         let source = inspect()?;
         if !source.valid_for_storage(&storage.path) {
             return Err(conflict("Choose storage outside the source repository."));
@@ -526,13 +539,28 @@ fn check_resume_capacity(
 }
 
 fn check_vacancy(registry: &Registry, id: &str, destination: &Path) -> Result<(), WorkspaceError> {
+    if destination_occupied(registry, id, destination)? {
+        return Err(occupied_destination(destination));
+    }
+    Ok(())
+}
+
+fn destination_occupied(
+    registry: &Registry,
+    id: &str,
+    destination: &Path,
+) -> Result<bool, WorkspaceError> {
     if registry.repository_origin(id).is_some() {
         return Err(conflict("A repository with this ID is already registered."));
     }
-    if exists(destination)? {
-        return Err(conflict("The bare clone destination is already occupied."));
-    }
-    Ok(())
+    exists(destination)
+}
+
+fn occupied_destination(path: &Path) -> WorkspaceError {
+    conflict(format!(
+        "The bare clone destination is already occupied at {}. Choose a different repository ID and review again.",
+        path.display()
+    ))
 }
 
 fn exists(path: &Path) -> Result<bool, WorkspaceError> {
