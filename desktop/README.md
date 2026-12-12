@@ -98,6 +98,8 @@ With the Windows GNU Rust target, keep the generated `WebView2Loader.dll` alongs
 
 ## Automated checks
 
+Use the [desktop development guidelines](AGENTS.md) when implementing or reviewing changes to the app.
+
 The repository CI runs Clippy, the native Rust tests, and a build of the Tauri application on Windows, macOS, and Linux. Linux also checks Rust formatting. A separate Windows job runs the JavaScript unit tests and exercises the rendered workflows in headless Edge at 1280×800 and 320×480. The browser tests use fixture responses and disposable profiles. [CI workflow](../.github/workflows/ci.yml)
 
 ## Verify the Rust workspace flow
