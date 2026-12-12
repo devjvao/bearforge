@@ -5,14 +5,16 @@ run-name: >-
   ${{ github.event_name == 'pull_request'
       && github.event.action == 'edited'
       && github.event.changes.base == null
-      && format('CI skipped metadata edit for PR #{0}', github.event.pull_request.number)
+      && format('CI skipped metadata edit for PR #{0} run={1}',
+          github.event.pull_request.number, github.run_id)
       || github.event_name == 'pull_request'
-      && format('CI PR #{0} base-sha={1} head-sha={2} head-repo={3} merge-sha={4}',
+      && format('CI PR #{0} base-sha={1} head-sha={2} head-repo={3} merge-sha={4} run={5}',
           github.event.pull_request.number,
           github.event.pull_request.base.sha,
           github.event.pull_request.head.sha,
           github.event.pull_request.head.repo.id,
-          github.sha)
+          github.sha,
+          github.run_id)
       || '' }}
 on:
   push:
@@ -167,7 +169,7 @@ jobs:
         with:
           node-version: '22'
       - name: Run JavaScript unit tests
-        run: node --test (Get-ChildItem -File tests/*.mjs).FullName
+        run: node --test ../../.github/scripts/ocr-ci.test.cjs (Get-ChildItem -File tests/*.mjs).FullName
       - name: Exercise desktop layout in Edge
         run: node tests/browser/provider-smoke.mjs "${env:ProgramFiles(x86)}/Microsoft/Edge/Application/msedge.exe" 1280,800
       - name: Exercise compact layout in Edge

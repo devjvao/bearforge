@@ -23,7 +23,7 @@ module.exports = async function checkCI({ github, context, core, mode }) {
   const expectedPR = process.env.OCR_EXPECTED_PR_NUMBER;
   const expectedRunID = Number(process.env.OCR_EXPECTED_CI_RUN_ID);
   const expectedAttempt = Number(process.env.OCR_EXPECTED_CI_RUN_ATTEMPT);
-  const titlePattern = /^CI PR #([1-9][0-9]*) base-sha=([0-9a-f]{40}) head-sha=([0-9a-f]{40}) head-repo=([1-9][0-9]*) merge-sha=([0-9a-f]{40})$/;
+  const titlePattern = /^CI PR #([1-9][0-9]*) base-sha=([0-9a-f]{40}) head-sha=([0-9a-f]{40}) head-repo=([1-9][0-9]*) merge-sha=([0-9a-f]{40})(?: run=([1-9][0-9]*))?$/;
   const owner = context.repo.owner.toLowerCase();
   const repositoryID = context.payload.repository.id;
   if (context.payload.repository.default_branch !== 'main') {
@@ -31,16 +31,18 @@ module.exports = async function checkCI({ github, context, core, mode }) {
     return;
   }
   if (preWrite && (!expectedPR || !expectedRunID || !expectedAttempt)) return;
+  if (upstream && metadataEditTitle(upstream)) return;
 
-  function parseSnapshot(title) {
-    const match = titlePattern.exec(title || '');
-    if (!match) return null;
+  function parseSnapshot(run) {
+    const match = titlePattern.exec(run.display_title || '');
+    if (!match || (match[6] && Number(match[6]) !== run.id)) return null;
     return {
       prNumber: Number(match[1]),
       baseSha: match[2],
       headSha: match[3],
       headRepoId: Number(match[4]),
-      mergeSha: match[5]
+      mergeSha: match[5],
+      runID: Number(match[6])
     };
   }
 
@@ -81,12 +83,12 @@ module.exports = async function checkCI({ github, context, core, mode }) {
     if (associated.length === 1) return associated[0];
     if (!associated.length) return 0;
     const jobs = await effectiveJobs(run);
-    if (skippedMetadataEdit(jobs)) {
-      const number = metadataEditPR(run);
-      return associated.includes(number) ? number : 0;
-    }
     const checkout = await checkedOutMerge(jobs);
-    return associated.includes(checkout?.prNumber) ? checkout.prNumber : 0;
+    if (checkout) return associated.includes(checkout.prNumber) ? checkout.prNumber : 0;
+    if (cancelledFirstAttempt(run)) {
+      return titleAssociation(run)?.prNumber || 0;
+    }
+    return 0;
   }
 
   let pullNumber = context.issue.number;
@@ -138,7 +140,7 @@ module.exports = async function checkCI({ github, context, core, mode }) {
     return associations.some(association => associationMatches(association, pr));
   }
 
-  async function* listCandidates(maxPages) {
+  async function* listCandidates() {
     const pages = github.paginate.iterator(github.rest.actions.listWorkflowRuns, {
       ...context.repo,
       workflow_id: 'ci.yml',
@@ -147,12 +149,10 @@ module.exports = async function checkCI({ github, context, core, mode }) {
       head_sha: pr.head.sha,
       per_page: 100
     });
-    let count = 0;
     for await (const { data } of pages) {
       const runs = data.filter(matchesPullRequestRun)
         .sort((a, b) => b.run_number - a.run_number || b.run_attempt - a.run_attempt);
       yield* runs;
-      if (++count >= maxPages) break;
     }
   }
 
@@ -258,8 +258,9 @@ module.exports = async function checkCI({ github, context, core, mode }) {
     return !jobs.has('scale') && jobs.get('Metadata edit (scale checks)')?.conclusion === 'skipped';
   }
 
-  function metadataEditPR(run) {
-    return Number(/^CI skipped metadata edit for PR #([1-9][0-9]*)$/.exec(run.display_title || '')?.[1]);
+  function metadataEditTitle(run) {
+    const match = /^CI skipped metadata edit for PR #[1-9][0-9]* run=([1-9][0-9]*)$/.exec(run.display_title || '');
+    return Number(match?.[1]) === run.id;
   }
 
   function sameAttempt(run, other) {
@@ -272,50 +273,47 @@ module.exports = async function checkCI({ github, context, core, mode }) {
 
   function checkoutMatches(run, checkout) {
     return checkout.prNumber === pr.number && checkout.mergeSha === pr.merge_commit_sha
-      && (!checkout.modern || (snapshotIDsMatch(parseSnapshot(run.display_title), pr)
+      && (!checkout.modern || (snapshotIDsMatch(parseSnapshot(run), pr)
           && checkout.baseRef === pr.base.ref && checkout.headRef === pr.head.ref));
   }
 
-  function pendingRunForAnotherPR(run) {
-    if (run.status === 'completed' || run.pull_requests.length < 2) return false;
-    const title = parseSnapshot(run.display_title);
-    // A title alone cannot approve a run. For an ambiguous pending
-    // run, use it only when GitHub corroborates the other PR's identity.
-    return title && title.prNumber !== pr.number && run.pull_requests.some(association =>
+  function titleAssociation(run) {
+    const title = parseSnapshot(run);
+    // Only the new CI run title embeds its own run ID. The older
+    // workflow used the editable PR title, so require checkout for it.
+    if (!title || title.runID !== run.id || title.headSha !== run.head_sha
+        || title.headRepoId !== repositoryID) return null;
+    return run.pull_requests.some(association =>
       Number(association.number) === title.prNumber
       && association.base?.sha === title.baseSha
       && association.head?.ref === run.head_branch && association.head.sha === title.headSha
       && Number(association.head.repo?.id) === title.headRepoId
-      && Number(association.base.repo?.id) === repositoryID
-      && title.headSha === run.head_sha
-      && title.headRepoId === repositoryID);
+      && Number(association.base.repo?.id) === repositoryID) ? title : null;
   }
 
-  async function selectCandidate({ pinned, authorizeWake = false, maxPages = Infinity } = {}) {
+  async function selectCandidate({ pinned, authorizeWake = false } = {}) {
     let wake;
-    for await (const run of listCandidates(maxPages)) {
+    for await (const run of listCandidates()) {
+      if (metadataEditTitle(run)) continue;
       const source = authorizeWake && upstream && sameAttempt(run, upstream);
       // A cancelled first attempt may have stopped before checkout.
       if (cancelledFirstAttempt(run)) {
         if (source && cancelledFirstAttempt(upstream)) {
           const checkout = await checkedOutMerge(await effectiveJobs(run));
           const exact = checkout ? checkoutMatches(run, checkout)
-            : snapshotIDsMatch(parseSnapshot(run.display_title), pr);
+            : snapshotIDsMatch(titleAssociation(run), pr);
           if (exact) wake = run;
         }
         continue;
       }
-      if (pendingRunForAnotherPR(run)) continue;
+      const title = run.pull_requests.length > 1 && titleAssociation(run);
+      const titleForAnotherPR = title && title.prNumber !== pr.number;
+      if (titleForAnotherPR && run.status !== 'completed') continue;
       if (pinned && sameAttempt(run, pinned)) return { run };
       const jobs = await effectiveJobs(run);
-      if (skippedMetadataEdit(jobs)) {
-        if (source && isSuccessful(upstream) && isSuccessful(run) && metadataEditPR(run) === pr.number) {
-          wake = run;
-        }
-        continue;
-      }
+      if (skippedMetadataEdit(jobs)) continue;
       const checkout = await checkedOutMerge(jobs);
-      if (checkout && !checkoutMatches(run, checkout)) continue;
+      if (checkout ? !checkoutMatches(run, checkout) : titleForAnotherPR) continue;
       return { run, jobs, checkout, wake };
     }
     return null;
@@ -335,8 +333,9 @@ module.exports = async function checkCI({ github, context, core, mode }) {
 
   if (preWrite) {
     const current = await currentAttempt(expectedRunID, expectedAttempt);
-    const selected = current && await selectCandidate({ pinned: current, maxPages: 1 });
-    if (selected && sameAttempt(selected.run, current) && isSuccessful(selected.run)) {
+    const selected = current && await selectCandidate({ pinned: current });
+    if (selected && sameAttempt(selected.run, current) && isSuccessful(selected.run)
+        && await liveSnapshotMatches()) {
       core.setOutput('matches', 'true');
     } else {
       core.info('Could not confirm the verified CI attempt is still current before publishing.');
@@ -346,12 +345,16 @@ module.exports = async function checkCI({ github, context, core, mode }) {
 
   const selected = await selectCandidate({ authorizeWake: true });
   const latest = selected?.run;
-  if (!isSuccessful(latest)) {
+  if (!latest) {
     core.info('Wait for CI on the current PR merge commit before requesting review. If the target branch advanced, update the PR branch first.');
     return;
   }
+  if (!isSuccessful(latest)) {
+    core.info(`OCR requires the highest-numbered CI run for this snapshot, #${latest.run_number} (attempt ${latest.run_attempt}). Wait for it to pass or rerun that CI run if it failed.`);
+    return;
+  }
 
-  // A cancelled or metadata-only completion can wake an earlier success.
+  // A cancelled first attempt can wake an earlier success.
   if (upstream && (selected.wake
       ? latest.run_number >= selected.wake.run_number
       : !sameAttempt(latest, upstream))) {
@@ -411,17 +414,21 @@ module.exports = async function checkCI({ github, context, core, mode }) {
     return;
   }
 
-  const { data: livePR } = await github.rest.pulls.get({
-    ...context.repo,
-    pull_number: pullNumber
-  });
-  if (!eligiblePR(livePR) || !snapshotIDsMatch({
-    prNumber: pr.number,
-    baseSha: pr.base.sha,
-    headSha: pr.head.sha,
-    headRepoId: pr.head.repo.id,
-    mergeSha: pr.merge_commit_sha
-  }, livePR) || livePR.base.ref !== pr.base.ref || livePR.head.ref !== pr.head.ref) {
+  async function liveSnapshotMatches() {
+    const { data: livePR } = await github.rest.pulls.get({
+      ...context.repo,
+      pull_number: pullNumber
+    });
+    return eligiblePR(livePR) && snapshotIDsMatch({
+      prNumber: pr.number,
+      baseSha: pr.base.sha,
+      headSha: pr.head.sha,
+      headRepoId: pr.head.repo.id,
+      mergeSha: pr.merge_commit_sha
+    }, livePR) && livePR.base.ref === pr.base.ref && livePR.head.ref === pr.head.ref;
+  }
+
+  if (!await liveSnapshotMatches()) {
     core.info('The pull request changed during CI validation.');
     return;
   }

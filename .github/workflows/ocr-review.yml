@@ -370,7 +370,7 @@ jobs:
             const name = `ocr-result-${OCR_SNAPSHOT_ID}-${OCR_CI_RUN_ID}.${OCR_CI_RUN_ATTEMPT}`;
             const reviewJob = `OCR PR #${prNumber} snapshot=${OCR_SNAPSHOT_ID} merge=${OCR_MERGE_SHA} ci=${OCR_CI_RUN_NUMBER}.${OCR_CI_RUN_ATTEMPT}`;
             const priorJobs = new Map();
-            const completedReports = new Set();
+            const unavailableReports = new Set();
             const pendingSummaries = new Map();
             let latestPublication = 0;
 
@@ -398,7 +398,7 @@ jobs:
             });
             for (const comment of comments.reverse()) {
               if (comment.user?.login !== `${OCR_APP_SLUG}[bot]` || !comment.body?.startsWith(prefix)) continue;
-              const receipt = /^([1-9]\d*):([1-9]\d*) -->\n<!-- ocr-publication:(pending|complete) -->\n/
+              const receipt = /^([1-9]\d*):([1-9]\d*) -->\n<!-- ocr-publication:(pending|complete|unrecoverable) -->\n/
                 .exec(comment.body.slice(prefix.length));
               if (!receipt) continue;
               const publicationRun = Number(receipt[1]);
@@ -413,28 +413,35 @@ jobs:
                 if (!pendingSummaries.has(reportRun)) pendingSummaries.set(reportRun, comment.id);
                 continue;
               }
-              const postedAt = Date.parse(job.steps?.find(step => step.name === 'Post review comments')?.completed_at
-                || comment.updated_at);
-              if (context.eventName !== 'issue_comment' || !(requestedAt > postedAt)) {
+              unavailableReports.add(reportRun);
+              if (receipt[3] === 'unrecoverable') continue;
+              const postedAt = Date.parse(comment.updated_at);
+              if (context.eventName !== 'issue_comment' || !(requestedAt >= postedAt)) {
                 core.info('An overlapping request already published the review for this CI attempt.');
                 return;
               }
-              completedReports.add(reportRun);
               latestPublication = Math.max(latestPublication, postedAt);
             }
 
             const artifacts = await github.paginate(github.rest.actions.listArtifactsForRepo, {
               ...context.repo, name, per_page: 100
             });
+            let restoreRun;
             for (const artifact of artifacts) {
               const reportRun = artifact.workflow_run?.id;
-              if (artifact.name !== name || artifact.expired || !reportRun || completedReports.has(reportRun)
+              if (artifact.name !== name || artifact.expired || !reportRun || unavailableReports.has(reportRun)
                   || Date.parse(artifact.created_at) <= latestPublication) continue;
               const job = await readReviewJob(reportRun);
               if (!job?.steps?.some(step => step.name === 'Save the sanitized review report before publishing')) continue;
+              restoreRun = reportRun;
               core.setOutput('resume_run_id', reportRun);
               if (pendingSummaries.has(reportRun)) core.setOutput('resume_summary_id', pendingSummaries.get(reportRun));
               break;
+            }
+            const missingRun = pendingSummaries.has(restoreRun) ? restoreRun : pendingSummaries.keys().next().value;
+            if (pendingSummaries.has(missingRun)) {
+              core.setOutput('pending_summary_id', pendingSummaries.get(missingRun));
+              core.setOutput('pending_report_run', missingRun);
             }
             core.setOutput('artifact_name', name);
             core.setOutput('needed', 'true');
@@ -468,14 +475,40 @@ jobs:
         if: steps.overlap.outputs.resume_run_id != ''
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
+        with: &ocr_artifact_download
           name: ${{ steps.overlap.outputs.artifact_name }}
           run-id: ${{ steps.overlap.outputs.resume_run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/ocr-restored
 
+      - name: Retry a failed report download
+        id: report-retry
+        if: steps.report-download.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: *ocr_artifact_download
+
+      - name: Verify the restored report before reusing it
+        id: restored-report
+        if: steps.report-download.outcome == 'success' || steps.report-retry.outcome == 'success'
+        continue-on-error: true
+        env:
+          MERGE_BASE: ${{ steps.review-objects.outputs.merge_base }}
+          HEAD_SHA: ${{ needs.resolve-review.outputs.head_sha }}
+        shell: bash
+        run: |
+          restored="$RUNNER_TEMP/ocr-restored/ocr-result.json"
+          if ! jq -e --arg base "$MERGE_BASE" --arg head "$HEAD_SHA" \
+            '.manifest.terminal_state == "complete" and
+             .manifest.input.resolved_base == $base and .manifest.input.resolved_head == $head and
+             ((.comments // []) | type == "array")' "$restored" >/dev/null 2>&1; then
+            echo 'The saved OCR report is missing or could not be verified.'
+            exit 1
+          fi
+          install -m 600 "$restored" "$RUNNER_TEMP/ocr-result.json"
+
       - name: Install and configure the OCR CLI
-        if: steps.overlap.outputs.needed == 'true' && steps.report-download.outcome != 'success'
+        if: steps.overlap.outputs.needed == 'true' && steps.restored-report.outcome != 'success'
         env:
           OCR_NO_UPDATE: '1'
           OCR_LLM_URL: ${{ vars.OCR_LLM_URL || 'https://api.openai.com/v1/responses' }}
@@ -496,11 +529,45 @@ jobs:
 
       - name: Recheck the pull request and CI attempt before generating findings
         id: review-current
-        if: steps.overlap.outputs.needed == 'true' && steps.report-download.outcome != 'success'
+        if: steps.overlap.outputs.needed == 'true' && steps.restored-report.outcome != 'success'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
         env: *ocr_review_snapshot
         with:
           script: *check_ci
+
+      - name: Mark an interrupted publication whose report cannot be restored
+        if: steps.review-current.outputs.matches == 'true' && steps.overlap.outputs.pending_summary_id != ''
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
+        env:
+          OCR_PR: ${{ needs.resolve-review.outputs.pr_number }}
+          OCR_CI: ${{ needs.resolve-review.outputs.ci_run_id }}
+          OCR_CI_ATTEMPT: ${{ needs.resolve-review.outputs.ci_run_attempt }}
+          OCR_REPORT_RUN: ${{ steps.overlap.outputs.pending_report_run }}
+          OCR_COMMENT_ID: ${{ steps.overlap.outputs.pending_summary_id }}
+          OCR_APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const comment_id = Number(process.env.OCR_COMMENT_ID);
+            let comment;
+            try {
+              ({ data: comment } = await github.rest.issues.getComment({ ...context.repo, comment_id }));
+            } catch (error) {
+              if (error.status === 404) return;
+              throw error;
+            }
+            const { OCR_PR, OCR_CI, OCR_CI_ATTEMPT, OCR_REPORT_RUN, OCR_APP_SLUG } = process.env;
+            const { owner, repo } = context.repo;
+            const issueURL = `${process.env.GITHUB_API_URL}/repos/${owner}/${repo}/issues/${OCR_PR}`;
+            const receipt = /^<!-- ocr-summary -->\n<!-- ocr-ci:(\d+):(\d+):\d+:(\d+) -->\n<!-- ocr-publication:pending -->\n/
+              .exec(comment.body || '');
+            if (comment.issue_url !== issueURL || comment.user?.login !== `${OCR_APP_SLUG}[bot]`
+                || receipt?.[1] !== OCR_CI || receipt[2] !== OCR_CI_ATTEMPT || receipt[3] !== OCR_REPORT_RUN) {
+              throw new Error('OCR could not verify the interrupted summary.');
+            }
+            const body = comment.body.replace('<!-- ocr-publication:pending -->', '<!-- ocr-publication:unrecoverable -->')
+              + '\n\n> Publication stopped and the saved OCR report could not be restored. Any inline findings already posted remain on this PR.';
+            await github.rest.issues.updateComment({ ...context.repo, comment_id, body });
 
       # Range review reads Git objects. The scratch worktree stays empty.
       - name: Review the verified commits
@@ -514,15 +581,27 @@ jobs:
         shell: bash
         run: |
           raw="$RUNNER_TEMP/ocr-result.raw.json"
-          trap 'rm -f "$raw"' EXIT
+          umask 077
+          diagnostics=$(mktemp "$RUNNER_TEMP/ocr-stderr.XXXXXX")
+          trap 'rm -f "$raw" "$diagnostics"' EXIT
           if [[ -z "$OCR_LLM_TOKEN" ]]; then
             echo 'OCR_LLM_AUTH_TOKEN is missing.' >&2
             exit 1
           fi
           if ! "$RUNNER_TEMP/ocr" review --repo "$RUNNER_TEMP/ocr-repo" --from "$MERGE_BASE" --to "$HEAD_SHA" \
             --format json --audience agent --timeout 15 --effort high \
-            > "$raw" 2>/dev/null; then
-            echo 'OCR could not complete the review.' >&2
+            > "$raw" 2>"$diagnostics"; then
+            if grep -Eqi '(HTTP[/ :0-9.]* (401|403)|unauthorized|authentication failed)' "$diagnostics"; then
+              echo 'OCR provider authentication or authorization failed.' >&2
+            elif grep -Eqi '(HTTP[/ :0-9.]* 429|rate.limit)' "$diagnostics"; then
+              echo 'OCR provider rate limit reached.' >&2
+            elif grep -Eqi '(model_not_found|invalid model|unknown model)' "$diagnostics"; then
+              echo 'OCR provider rejected the configured model.' >&2
+            elif grep -Eqi '(timed out|timeout|deadline exceeded)' "$diagnostics"; then
+              echo 'OCR provider request timed out.' >&2
+            else
+              echo 'OCR could not complete the review.' >&2
+            fi
             exit 1
           fi
 
@@ -543,25 +622,8 @@ jobs:
           path: ${{ runner.temp }}/ocr-result.json
           if-no-files-found: error
 
-      - name: Validate the report for publication
-        id: report-ready
-        if: steps.review.outcome == 'success' || steps.report-download.outcome == 'success'
-        env:
-          MERGE_BASE: ${{ steps.review-objects.outputs.merge_base }}
-          HEAD_SHA: ${{ needs.resolve-review.outputs.head_sha }}
-          RESTORED: ${{ steps.report-download.outcome == 'success' }}
-        shell: bash
-        run: |
-          if [[ "$RESTORED" == 'true' ]]; then
-            install -m 600 "$RUNNER_TEMP/ocr-restored/ocr-result.json" "$RUNNER_TEMP/ocr-result.json"
-          fi
-          jq -e --arg base "$MERGE_BASE" --arg head "$HEAD_SHA" \
-            '.manifest.terminal_state == "complete" and
-             .manifest.input.resolved_base == $base and .manifest.input.resolved_head == $head' \
-            "$RUNNER_TEMP/ocr-result.json" > /dev/null
-
       - name: Check out the pinned OCR comment publisher
-        if: steps.report-ready.outcome == 'success'
+        if: steps.review.outcome == 'success' || steps.restored-report.outcome == 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: alibaba/open-code-review
@@ -573,7 +635,7 @@ jobs:
 
       - name: Recheck the pull request and CI attempt before publishing
         id: publish-current
-        if: steps.report-ready.outcome == 'success'
+        if: steps.review.outcome == 'success' || steps.restored-report.outcome == 'success'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
         env: *ocr_review_snapshot
         with:
@@ -593,8 +655,8 @@ jobs:
           OCR_EXPECTED_CI_RUN_ID: ${{ needs.resolve-review.outputs.ci_run_id }}
           OCR_EXPECTED_CI_RUN_ATTEMPT: ${{ needs.resolve-review.outputs.ci_run_attempt }}
           OCR_ACTIONS_TOKEN: ${{ github.token }}
-          OCR_RESUME_RUN_ID: ${{ steps.report-download.outcome == 'success' && steps.overlap.outputs.resume_run_id || '' }}
-          OCR_RESUME_SUMMARY_ID: ${{ steps.report-download.outcome == 'success' && steps.overlap.outputs.resume_summary_id || '' }}
+          OCR_RESUME_RUN_ID: ${{ steps.restored-report.outcome == 'success' && steps.overlap.outputs.resume_run_id || '' }}
+          OCR_RESUME_SUMMARY_ID: ${{ steps.restored-report.outcome == 'success' && steps.overlap.outputs.resume_summary_id || '' }}
           OCR_RESUME_APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
@@ -602,7 +664,8 @@ jobs:
             const fs = require('node:fs');
             const path = require('node:path');
             const checkCI = require(path.join(process.env.RUNNER_TEMP, 'bearforge-ocr-ci.cjs'));
-            const { runPostReviewComments, formatComment, lineSpan, buildSummaryBody, formatWarnings } =
+            const { runPostReviewComments, formatComment, lineSpan, buildSummaryBody,
+              formatWarnings, isLineResolutionFailure } =
               require(path.join(process.env.GITHUB_WORKSPACE, '.tmp/ocr-upstream/scripts/github-actions/post-review-comments.js'));
             const prNumber = Number(process.env.OCR_EXPECTED_PR_NUMBER);
             const headSHA = process.env.OCR_EXPECTED_HEAD_SHA;
@@ -614,14 +677,22 @@ jobs:
             const summary = '<!-- ocr-summary -->';
             const pending = '<!-- ocr-publication:pending -->';
             const complete = '<!-- ocr-publication:complete -->';
-            const stale = new Error('The pull request or verified CI attempt changed during publication.');
+            const stale = Object.assign(new Error('The pull request or verified CI attempt changed during publication.'),
+              { status: 409 });
             const appSlug = process.env.OCR_RESUME_APP_SLUG;
             const appLogin = `${appSlug}[bot]`;
             const { owner, repo } = context.repo;
+            const issueURL = `${process.env.GITHUB_API_URL}/repos/${owner}/${repo}/issues/${prNumber}`;
+            const pulls = github.rest.pulls;
             const issueComments = github.rest.issues;
+            const writtenReviewIDs = new Set();
+            const permanentlyRejected = new Set();
+            let confirmedPlacementFailures = 0;
             let writeFailure;
             let attemptedWrite = false;
             let savedSummary;
+            let completionBody;
+            let correcting;
             const reader = new github.constructor({
               auth: process.env.OCR_ACTIONS_TOKEN,
               baseUrl: process.env.GITHUB_API_URL
@@ -645,6 +716,8 @@ jobs:
 
             github.hook.before('request', async options => {
               if (!['POST', 'PATCH'].includes(options.method)) return;
+              if (options.method === 'PATCH' && correcting && correcting.id === options.comment_id
+                  && options.url.includes(`/${correcting.scope}/comments`)) return;
               if (writeFailure) throw writeFailure;
               try {
                 await verifyCI('pre-write');
@@ -657,6 +730,92 @@ jobs:
               }
               attemptedWrite = true;
             });
+
+            async function writeInlineReview(params) {
+              // The pinned publisher uses a blank review body for the final
+              // per-comment fallback, after resolving any batch-level rejects.
+              const singleton = params.body === '' && params.comments?.length === 1
+                ? params.comments[0].body : undefined;
+              if (singleton) permanentlyRejected.delete(singleton);
+              let response;
+              try {
+                response = await pulls.createReview(params);
+              } catch (error) {
+                if (singleton && error.status === 422 && isLineResolutionFailure(error)) {
+                  permanentlyRejected.add(singleton);
+                }
+                throw error;
+              }
+              const id = response.data?.id;
+              if (!Number.isSafeInteger(id) || id < 1) {
+                writeFailure = new Error('OCR could not identify a published inline review.');
+                return response;
+              }
+              writtenReviewIDs.add(id);
+              try {
+                await verifyCI('pre-write');
+              } catch (error) {
+                // The write landed. Return its response so the publisher does
+                // not retry it, and prevent every later publication mutation.
+                writeFailure = error;
+              }
+              return response;
+            }
+
+            async function correctComment(scope, id, body) {
+              correcting = { scope, id };
+              try {
+                const update = scope === 'issues' ? issueComments.updateComment : pulls.updateReviewComment;
+                await update({ owner, repo, comment_id: id, body });
+              } finally {
+                correcting = undefined;
+              }
+            }
+
+            function ownSummary(comment, id) {
+              return comment.id === id && comment.issue_url === issueURL && comment.user?.login === appLogin;
+            }
+
+            async function invalidateCompletion() {
+              if (!completionBody) return;
+              const id = savedSummary.id;
+              try {
+                const { data: current } = await issueComments.getComment({ owner, repo, comment_id: id });
+                if (ownSummary(current, id) && current.body === completionBody) {
+                  await correctComment('issues', id, completionBody.replace(complete, pending)
+                    + '\n\n> OCR could not confirm this review is current.');
+                }
+              } catch (error) {
+                core.warning(`Could not invalidate OCR summary ${id} (HTTP ${error.status ?? 'unknown'}).`);
+              }
+            }
+
+            async function annotateStaleReviews() {
+              for (const reviewID of writtenReviewIDs) {
+                let comments;
+                try {
+                  const { data: review } = await pulls.getReview({ owner, repo, pull_number: prNumber, review_id: reviewID });
+                  if (review.id !== reviewID || review.user?.login !== appLogin || review.commit_id !== headSHA) continue;
+                  comments = await github.paginate(pulls.listCommentsForReview, {
+                    owner, repo, pull_number: prNumber, review_id: reviewID, per_page: 100
+                  });
+                } catch (error) {
+                  core.warning(`Could not inspect stale OCR review ${reviewID} (HTTP ${error.status ?? 'unknown'}).`);
+                  continue;
+                }
+                for (const comment of comments) {
+                  if (comment.pull_request_review_id !== reviewID || comment.user?.login !== appLogin
+                      || comment.original_commit_id !== headSHA || comment.in_reply_to_id
+                      || !comment.body?.startsWith(`<!-- ocr-${reportRunID}-`)) continue;
+                  try {
+                    await correctComment('pulls', comment.id, comment.body
+                      + '\n\n> OCR finding is stale because the pull request or verified CI attempt changed during publication.');
+                  } catch (error) {
+                    core.warning(`Could not annotate stale OCR finding ${comment.id} (HTTP ${error.status ?? 'unknown'}).`);
+                  }
+                }
+              }
+            }
 
             let resultPath = path.join(process.env.RUNNER_TEMP, 'ocr-result.json');
             let posterContext = context;
@@ -735,6 +894,7 @@ jobs:
             const publisher = Object.create(github, {
               rest: { value: {
                 ...github.rest,
+                pulls: { ...pulls, createReview: writeInlineReview },
                 issues: { ...issueComments, createComment: writePublisherSummary, updateComment: writePublisherSummary }
               } }
             });
@@ -742,6 +902,15 @@ jobs:
             let failedInline = 0;
             const publisherCore = {
               ...core,
+              info(message) {
+                // These are concrete placements rejected by the pinned
+                // publisher's diff classifier before the singleton fallback.
+                if (message.startsWith('[422-fallback] Comment for ')
+                    && /could not be resolved \((outside PR diff hunks|malformed comment location)\); routing to summary failure\.$/.test(message)) {
+                  confirmedPlacementFailures++;
+                }
+                core.info(message);
+              },
               setOutput(name, value) {
                 if (name === 'summary_comment_url') {
                   summaryURL = value;
@@ -758,10 +927,9 @@ jobs:
               if (resume && process.env.OCR_RESUME_SUMMARY_ID) {
                 const id = Number(process.env.OCR_RESUME_SUMMARY_ID);
                 const { data: prior } = await issueComments.getComment({ owner, repo, comment_id: id });
-                const issueURL = `${process.env.GITHUB_API_URL}/repos/${owner}/${repo}/issues/${prNumber}`;
                 const receipt = /^<!-- ocr-summary -->\n<!-- ocr-ci:([1-9]\d*):([1-9]\d*):[1-9]\d*:([1-9]\d*) -->\n/
                   .exec(prior.body || '');
-                if (prior.id !== id || prior.issue_url !== issueURL || prior.user?.login !== appLogin
+                if (!ownSummary(prior, id)
                     || Number(receipt?.[1]) !== ciID || Number(receipt?.[2]) !== ciAttempt
                     || Number(receipt?.[3]) !== reportRunID) {
                   throw new Error('OCR could not verify the summary to resume.');
@@ -786,20 +954,25 @@ jobs:
                 });
               }
               if (writeFailure) throw writeFailure;
-              if (!summaryURL || !savedSummary || failedInline > 0) {
+              if (!summaryURL || !savedSummary || failedInline !== confirmedPlacementFailures + permanentlyRejected.size) {
                 throw new Error('OCR could not finish publishing the review. Any posted summary remains pending.');
               }
               await verifyCI();
-              const body = savedSummary.body.replace(pending, complete);
+              completionBody = savedSummary.body.replace(pending, complete);
               const { data: updated } = await issueComments.updateComment({
-                owner, repo, comment_id: savedSummary.id, body
+                owner, repo, comment_id: savedSummary.id, body: completionBody
               });
-              if (updated.id !== savedSummary.id || updated.body !== body) {
+              if (updated.id !== savedSummary.id || updated.body !== completionBody) {
                 throw new Error('OCR could not confirm its completed summary write.');
               }
+              await verifyCI('pre-write');
+              completionBody = undefined;
               core.setOutput('summary_comment_url', updated.html_url);
             } catch (error) {
-              if (error !== stale) throw error;
+              await invalidateCompletion();
+              const failure = writeFailure || error;
+              if (failure !== stale) throw failure;
+              await annotateStaleReviews();
               if (attemptedWrite) core.setFailed(stale.message);
               else core.info(stale.message);
             }
