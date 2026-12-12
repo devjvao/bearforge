@@ -15,7 +15,7 @@ jobs:
       && github.event.issue.pull_request
       && github.event.comment.user.type != 'Bot'
       && github.event.comment.user.login == github.repository_owner
-      && github.event.comment.body == '/ocr review'
+      && github.event.comment.body == '/open-code-review'
     concurrency:
       group: ocr-${{ github.event.issue.number }}
       cancel-in-progress: false
@@ -31,7 +31,7 @@ jobs:
         with:
           script: |
             // Actions expression comparisons are case-insensitive.
-            if (context.payload.comment.body !== '/ocr review') return;
+            if (context.payload.comment.body !== '/open-code-review') return;
             const { data: pr } = await github.rest.pulls.get({
               ...context.repo,
               pull_number: context.issue.number

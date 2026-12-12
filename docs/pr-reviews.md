@@ -78,7 +78,7 @@ can review an open PR, including a draft, by posting this exact text as a new
 comment in the PR's Conversation tab:
 
 ```text
-/ocr review
+/open-code-review
 ```
 
 Each request resolves the PR's current base branch and head commit. Post a new
@@ -101,14 +101,14 @@ allows users with repository write access to approve these runs; if more writers
 are added, they can approve test CI too. Owner pushes to `main` and the release
 workflow's CI checks continue to run automatically.
 
-Test workflow approval and `/ocr review` are independent. See
+Test workflow approval and `/open-code-review` are independent. See
 [GitHub's approval policy documentation](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#controlling-changes-from-forks-to-workflows-in-public-repositories)
 and [how to approve a workflow run](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/approve-runs-from-forks).
 
 ## Validation and maintenance
 
 Once the credentials are configured and the workflow is merged, post
-`/ocr review` on a small open PR and check **Actions > OpenCodeReview PR Review**.
+`/open-code-review` on a small open PR and check **Actions > OpenCodeReview PR Review**.
 Confirm that it reviews the current PR and publishes under the App's identity.
 Raw review output and logs are uploaded as workflow artifacts by the OCR action.
 Reviews consume OpenAI API tokens, including when manually requested again.
