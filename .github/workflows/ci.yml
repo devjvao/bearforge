@@ -1,67 +1,20 @@
 name: CI
-# The run title records the checked-out PR commit IDs. The checkout step
-# records full branch names separately so long refs cannot exceed the title limit.
-run-name: >-
-  ${{ github.event_name == 'pull_request'
-      && github.event.action == 'edited'
-      && github.event.changes.base == null
-      && format('CI skipped metadata edit for PR #{0} run={1}',
-          github.event.pull_request.number, github.run_id)
-      || github.event_name == 'pull_request'
-      && format('CI PR #{0} base-sha={1} head-sha={2} head-repo={3} merge-sha={4} run={5}',
-          github.event.pull_request.number,
-          github.event.pull_request.base.sha,
-          github.event.pull_request.head.sha,
-          github.event.pull_request.head.repo.id,
-          github.sha,
-          github.run_id)
-      || '' }}
 on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, edited]
   workflow_call:
 permissions:
   contents: read
-concurrency:
-  # First attempts for the same PR merge commit share a group. Owner-triggered
-  # runs use their own group for automatic OCR. Retargets use run IDs in case
-  # two base branches share a commit. Metadata edits, reruns, pushes, and
-  # releases also use run IDs.
-  group: >-
-    ${{ github.event_name == 'pull_request'
-        && github.run_attempt == '1'
-        && github.event.action != 'edited'
-        && format('ci-pr-{0}-{1}-{2}', github.event.pull_request.number, github.sha,
-            github.triggering_actor == github.repository_owner && 'owner' || 'other')
-        || format('ci-run-{0}', github.run_id) }}
-  cancel-in-progress: >-
-    ${{ github.event_name == 'pull_request'
-        && github.run_attempt == '1'
-        && github.event.action != 'edited' }}
 jobs:
-  # Give metadata-only skips separate check names so they cannot satisfy
-  # branch protection rules for the real test jobs.
   test:
-    name: >-
-      ${{ github.event_name == 'pull_request' && github.event.action == 'edited'
-          && github.event.changes.base == null && 'Metadata edit (Go checks)'
-          || format('test ({0})', matrix.os) }}
-    if: &run-checks >-
-      github.event_name != 'pull_request'
-      || github.event.action != 'edited'
-      || github.event.changes.base != null
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
@@ -76,26 +29,10 @@ jobs:
         run: go test -race ./...
       - run: go build ./cmd/bearforge
   scale:
-    name: >-
-      ${{ github.event_name == 'pull_request' && github.event.action == 'edited'
-          && github.event.changes.base == null && 'Metadata edit (scale checks)' || 'scale' }}
-    if: *run-checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # OCR reads this step's name and conclusion from the CI attempt's job metadata.
-      - name: OCR CI checkout ${{ github.ref }} ${{ github.sha }}
-        if: github.event_name == 'pull_request'
-        env:
-          OCR_CI_BASE_REF: ${{ github.event.pull_request.base.ref }}
-          OCR_CI_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          printf 'OCR CI snapshot base-ref=%s head-ref=%s\n' "$OCR_CI_BASE_REF" "$OCR_CI_HEAD_REF"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
@@ -106,11 +43,7 @@ jobs:
         run: go test ./internal/app -run TestPhase2Scale60 -count=1 -timeout=12m
 
   desktop-native:
-    name: >-
-      ${{ github.event_name == 'pull_request' && github.event.action == 'edited'
-          && github.event.changes.base == null && 'Metadata edit (native checks)'
-          || format('Desktop native ({0})', matrix.os) }}
-    if: *run-checks
+    name: Desktop native (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -152,10 +85,7 @@ jobs:
         run: cargo build --locked --bin bearforge-tauri
 
   desktop-frontend:
-    name: >-
-      ${{ github.event_name == 'pull_request' && github.event.action == 'edited'
-          && github.event.changes.base == null && 'Metadata edit (frontend checks)' || 'Desktop frontend' }}
-    if: *run-checks
+    name: Desktop frontend
     runs-on: windows-latest
     timeout-minutes: 10
     defaults:
@@ -169,7 +99,7 @@ jobs:
         with:
           node-version: '22'
       - name: Run JavaScript unit tests
-        run: node --test ../../.github/scripts/ocr-ci.test.cjs (Get-ChildItem -File tests/*.mjs).FullName
+        run: node --test (Get-ChildItem -File tests/*.mjs).FullName
       - name: Exercise desktop layout in Edge
         run: node tests/browser/provider-smoke.mjs "${env:ProgramFiles(x86)}/Microsoft/Edge/Application/msedge.exe" 1280,800
       - name: Exercise compact layout in Edge
