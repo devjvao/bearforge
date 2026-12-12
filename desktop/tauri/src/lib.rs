@@ -1,7 +1,17 @@
+pub use advisories::{Advisory, AdvisoryKind, AdvisoryScan, AdvisoryScope};
+mod advisories;
 mod bare_storage;
+mod checkout_recovery;
+pub use checkout_recovery::{CheckoutRecoveryReview, CheckoutRecoverySummary};
 pub mod connections;
 mod git;
 mod operation_file;
+mod path_issue;
+mod recovery_backup;
+mod recovery_operation;
+pub use path_issue::{PathAsset, PathIssue, PathIssueKind};
+pub use recovery_backup::RecoveryBackupReview;
+pub use recovery_operation::{RecoveryOperation, RecoveryOperationKind};
 mod repository_clone;
 mod repository_import;
 pub use repository_clone::ImportResult;
@@ -11,12 +21,14 @@ mod storage;
 mod workspace;
 mod workspace_add;
 mod workspace_pull_requests;
+mod workspace_relocation;
 mod workspace_status;
 pub use workspace_add::{
     BranchSource, PointerCheckout, WorktreeAddOperation, WorktreeAddOutcome, WorktreeAddReview,
     WorktreeAddSummary,
 };
 pub use workspace_pull_requests::{PullRequestObservation, WorkspacePullRequests};
+pub use workspace_relocation::WorkspaceRelocationReview;
 
 pub use bare_storage::{BareStorageReview, BareStorageStatus};
 pub use repository_clone::{

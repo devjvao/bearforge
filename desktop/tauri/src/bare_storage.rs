@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     WorkspaceError, WorkspaceStore,
+    git::Git,
+    path_issue::{PathAsset, PathIssue, PathIssueKind},
     state::Registry,
     storage::{self, DirectoryIdentity, OpenDirectory},
     workspace::{is_empty, overlaps, physical_location},
@@ -23,9 +25,7 @@ impl StorageBinding {
     pub(crate) fn open(&self) -> Result<OpenDirectory, WorkspaceError> {
         let directory =
             storage::open_writable_local_directory(&self.folder).map_err(storage_error)?;
-        if directory.identity != self.identity
-            || !storage::paths_equal(&directory.path, &self.folder)
-        {
+        if !self.matches(&directory) {
             return Err(WorkspaceError::new(
                 "storage_changed",
                 "The bare storage folder was moved or replaced. Restore the original folder at its saved path.",
@@ -33,14 +33,161 @@ impl StorageBinding {
         }
         Ok(directory)
     }
+
+    pub(crate) fn observe(&self) -> Result<OpenDirectory, PathIssue> {
+        let replaced =
+            || directory_issue(PathAsset::Storage, PathIssueKind::Replaced, &self.folder);
+        let original = storage::open_directory(&self.folder)
+            .map_err(|error| storage_observation_error(&self.folder, error))?;
+        if !self.matches(&original) {
+            return Err(replaced());
+        }
+        let directory = match storage::open_writable_local_directory(&self.folder) {
+            Ok(directory) => directory,
+            Err(error) => {
+                verify_observed_storage_root(&original)?;
+                return Err(storage_observation_error(&self.folder, error));
+            }
+        };
+        if !self.matches(&directory) {
+            return Err(replaced());
+        }
+        Ok(directory)
+    }
+
+    fn matches(&self, directory: &OpenDirectory) -> bool {
+        directory.identity == self.identity && storage::paths_equal(&directory.path, &self.folder)
+    }
+}
+
+/// Observe a saved bare directory beneath a storage root already verified by the caller.
+pub(crate) fn observe_repository(
+    registry: &Registry,
+    root: &OpenDirectory,
+    repository_id: &str,
+) -> Result<OpenDirectory, PathIssue> {
+    observe_repository_with_lookup(registry, root, repository_id, |name| root.open_child(name))
+}
+
+fn observe_repository_with_lookup(
+    registry: &Registry,
+    root: &OpenDirectory,
+    repository_id: &str,
+    open_child: impl FnOnce(&std::ffi::OsStr) -> io::Result<OpenDirectory>,
+) -> Result<OpenDirectory, PathIssue> {
+    let name = format!("{repository_id}.git");
+    let path = root.path.join(&name);
+    let observed = open_child(std::ffi::OsStr::new(&name));
+    // The child handle can still refer to the original when its root has moved.
+    verify_observed_storage_root(root)?;
+    let issue = |kind| directory_issue(PathAsset::Bare, kind, &path);
+    let directory = observed.map_err(|error| issue(PathIssueKind::from_directory_error(&error)))?;
+    registry
+        .verify_repository_identity(repository_id, &directory.identity)
+        .map_err(|_| issue(PathIssueKind::Replaced))?;
+    if !storage::paths_equal(&directory.path, &path) {
+        return Err(issue(PathIssueKind::Replaced));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    directory.check_search_access().map_err(|error| {
+        PathIssue::new(
+            PathAsset::Bare,
+            PathIssueKind::Inaccessible,
+            &path,
+            format!("Git needs search access to the managed bare folder ({error})."),
+        )
+    })?;
+    Ok(directory)
+}
+
+fn verify_observed_storage_root(root: &OpenDirectory) -> Result<(), PathIssue> {
+    let observed = storage::open_directory(&root.path)
+        .map_err(|error| storage_observation_error(&root.path, error))?;
+    if observed.identity != root.identity || !storage::paths_equal(&observed.path, &root.path) {
+        return Err(directory_issue(
+            PathAsset::Storage,
+            PathIssueKind::Replaced,
+            &root.path,
+        ));
+    }
+    Ok(())
+}
+
+fn storage_observation_error(path: &Path, error: io::Error) -> PathIssue {
+    let kind = PathIssueKind::from_directory_error(&error);
+    if kind == PathIssueKind::Inaccessible {
+        return PathIssue::new(
+            PathAsset::Storage,
+            kind,
+            path,
+            format!(
+                "Bare storage requires a writable local folder. Could not access the saved folder ({error})."
+            ),
+        );
+    }
+    directory_issue(PathAsset::Storage, kind, path)
+}
+
+pub(crate) fn verify_repository_metadata(bare: &OpenDirectory) -> Result<(), PathIssue> {
+    let message = match Git::has_standalone_metadata_at(bare) {
+        Ok(true) => return Ok(()),
+        Ok(false) => "The managed bare repository is missing essential Git metadata.".into(),
+        Err(error) => {
+            format!("Could not verify the managed bare repository's Git metadata ({error}).")
+        }
+    };
+    Err(PathIssue::new(
+        PathAsset::Bare,
+        PathIssueKind::InvalidGit,
+        &bare.path,
+        message,
+    ))
+}
+
+pub(crate) fn verify_catalog_repository(
+    registry: &Registry,
+    root: &OpenDirectory,
+    repository_id: &str,
+) -> Result<(), PathIssue> {
+    let bare = observe_repository(registry, root, repository_id)?;
+    if registry.repository_identity(repository_id).is_none() {
+        return Err(PathIssue::new(
+            PathAsset::Bare,
+            PathIssueKind::IdentityUnverified,
+            &bare.path,
+            "The catalog has no saved identity for this bare repository. Verify the original folder before relying on it.",
+        ));
+    }
+    verify_repository_metadata(&bare)
+}
+
+fn directory_issue(asset: PathAsset, kind: PathIssueKind, path: &Path) -> PathIssue {
+    let message = match kind {
+        PathIssueKind::Missing => {
+            "Restore the original folder at its saved path, then check again."
+        }
+        PathIssueKind::Replaced => {
+            "The folder at this path was replaced. Restore the original, then check again."
+        }
+        _ => {
+            "Check that the saved folder is on an available local drive and that Bearforge can access it."
+        }
+    };
+    PathIssue::new(asset, kind, path, message)
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum BareStorageStatus {
     Unconfigured,
-    Verified { folder: PathBuf },
-    Unavailable { folder: PathBuf, detail: String },
+    Verified {
+        folder: PathBuf,
+    },
+    Unavailable {
+        folder: PathBuf,
+        detail: String,
+        issue: PathIssue,
+    },
 }
 
 #[derive(Debug)]
@@ -61,13 +208,14 @@ impl WorkspaceStore {
         let Some(saved) = registry.bare_storage else {
             return Ok(BareStorageStatus::Unconfigured);
         };
-        Ok(match saved.open() {
-            Ok(directory) => BareStorageStatus::Verified {
-                folder: directory.path,
-            },
-            Err(error) => BareStorageStatus::Unavailable {
+        Ok(match saved.observe() {
+            Ok(_) => BareStorageStatus::Verified {
                 folder: saved.folder,
-                detail: error.to_string(),
+            },
+            Err(issue) => BareStorageStatus::Unavailable {
+                folder: saved.folder,
+                detail: issue.message.clone(),
+                issue,
             },
         })
     }
@@ -117,7 +265,7 @@ impl WorkspaceStore {
             require_empty(&checked.path)
         })?;
         Ok(BareStorageStatus::Verified {
-            folder: directory.path,
+            folder: review.candidate.folder,
         })
     }
 }
@@ -208,4 +356,47 @@ fn storage_error(error: io::Error) -> WorkspaceError {
         "storage_unavailable",
         format!("Could not access a writable local bare storage folder ({error})."),
     )
+}
+
+#[cfg(all(test, unix))]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    fn repository_lookup_reports_storage_replacement_after_either_child_result() {
+        for child_exists in [true, false] {
+            let fixture = tempfile::tempdir().unwrap();
+            let parent = fixture.path().canonicalize().unwrap();
+            let storage = parent.join("storage");
+            let moved = parent.join("moved");
+            let bare = storage.join("api.git");
+            fs::create_dir_all(&bare).unwrap();
+            let root = storage::open_directory(&storage).unwrap();
+            let directory = storage::open_directory(&bare).unwrap();
+            let mut registry = Registry::default();
+            registry.register_repository(
+                "api".into(),
+                "https://example.invalid/api".into(),
+                directory.identity,
+                None,
+            );
+            if !child_exists {
+                fs::remove_dir(&bare).unwrap();
+            }
+
+            let issue = observe_repository_with_lookup(&registry, &root, "api", |name| {
+                let result = root.open_child(name);
+                assert_eq!(result.is_ok(), child_exists);
+                fs::rename(&storage, &moved).unwrap();
+                fs::create_dir(&storage).unwrap();
+                result
+            })
+            .err()
+            .expect("the storage path changed during the lookup");
+
+            assert_eq!(issue.asset, PathAsset::Storage);
+            assert_eq!(issue.kind, PathIssueKind::Replaced);
+            assert_eq!(issue.path, storage);
+        }
+    }
 }

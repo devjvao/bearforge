@@ -82,6 +82,41 @@ fn local_clone_has_independent_objects_and_the_exact_reviewed_origin() {
     assert!(git.verify_bare_clone(&bare, &source).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn clone_rejects_an_origin_with_an_unsearchable_directory_before_parent_traversal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let source = root.join("source");
+    let intermediate = root.join("intermediate");
+    let bare = root.join("staged.git");
+    for path in [&source, &intermediate, &bare] {
+        fs::create_dir(path).unwrap();
+    }
+    fixture_git(&source, &["init", "--initial-branch=main"]);
+    fixture_git(&bare, &["init", "--bare", "--initial-branch=main"]);
+    let alias = intermediate.join("../source");
+    fixture_git(
+        &bare,
+        &["config", "remote.origin.url", alias.to_str().unwrap()],
+    );
+    let git = Git::find().unwrap();
+    git.verify_bare_clone(&bare, &source).unwrap();
+
+    let permissions = fs::metadata(&intermediate).unwrap().permissions();
+    fs::set_permissions(&intermediate, fs::Permissions::from_mode(0o600)).unwrap();
+    let traversal_fails = alias.join(".").metadata().is_err();
+    let verification = git.verify_bare_clone(&bare, &source);
+    fs::set_permissions(&intermediate, permissions).unwrap();
+
+    // Privileged test users can traverse a directory even without search bits.
+    if traversal_fails {
+        assert!(verification.is_err());
+    }
+}
+
 #[test]
 fn cancellation_before_git_starts_creates_no_destination() {
     let tmp = tempfile::tempdir().unwrap();

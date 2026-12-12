@@ -1,6 +1,6 @@
 use super::{Git, same_directory, strip_line_end};
 use std::{
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -238,8 +238,16 @@ impl Git {
         }
         self.require_repo_root(bare, true)?;
         let url = self.clone_origin(bare)?;
+        let configured = Path::new(&url);
         let expected = git_path(source)?;
-        if !crate::storage::paths_equal(Path::new(&url), Path::new(&expected)) {
+        let exact = git_path(configured)
+            .is_ok_and(|path| crate::storage::paths_equal(Path::new(&path), Path::new(&expected)));
+        // A completed clone may resume after the exact source path has moved.
+        // An alias, however, must be traversable with its original components.
+        if !exact
+            && (!super::advisory::local_origin_matches(&url, source)?
+                || !configured.join(".").is_dir())
+        {
             return Err("The clone origin does not match the reviewed repository.".into());
         }
         Ok(())
@@ -358,19 +366,76 @@ pub(super) fn run_clone(
 }
 
 pub(super) fn run_clone_with_hint(
-    mut command: Command,
+    command: Command,
     cancel: &AtomicBool,
     timeout: Duration,
     failure: &str,
 ) -> Result<(), String> {
-    if cancel.load(Ordering::Acquire) {
-        return Err("Git operation canceled.".into());
+    run_git_write(command, cancel, timeout, failure).map_err(|error| error.message)
+}
+
+#[derive(Debug)]
+pub(crate) struct GitWriteFailure {
+    pub(crate) message: String,
+    // A recovery caller may inspect for no effects only when Git never ran
+    // or every supervised process has exited.
+    pub(crate) stopped: bool,
+    // A supervised process was launched far enough to execute Git.
+    pub(crate) started: bool,
+}
+
+impl GitWriteFailure {
+    pub(super) fn not_started(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            stopped: true,
+            started: false,
+        }
     }
-    let (mut child, group) = spawn_group(&mut command)
-        .map_err(|error| format!("Could not start supervised Git: {error}"))?;
+}
+
+pub(super) fn run_git_write(
+    command: Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    failure: &str,
+) -> Result<(), GitWriteFailure> {
+    run_git_write_inner(command, cancel, Some(cancel), timeout, failure)
+}
+
+pub(super) fn run_git_write_with_pause_before_spawn(
+    command: Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    failure: &str,
+) -> Result<(), GitWriteFailure> {
+    run_git_write_inner(command, cancel, None, timeout, failure)
+}
+
+fn run_git_write_inner(
+    mut command: Command,
+    before_spawn: &AtomicBool,
+    while_running: Option<&AtomicBool>,
+    timeout: Duration,
+    failure: &str,
+) -> Result<(), GitWriteFailure> {
+    if before_spawn.load(Ordering::Acquire) {
+        return Err(GitWriteFailure::not_started("Git operation canceled."));
+    }
+    let pause_before_launch = while_running.is_none().then_some(before_spawn);
+    let (mut child, group) = spawn_group_with_startup_pause(&mut command, pause_before_launch)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::Interrupted
+                && pause_before_launch.is_some_and(|cancel| cancel.load(Ordering::Acquire))
+            {
+                GitWriteFailure::not_started("Git operation canceled.")
+            } else {
+                GitWriteFailure::not_started(format!("Could not start supervised Git: {error}"))
+            }
+        })?;
     let started = Instant::now();
     let outcome = loop {
-        if cancel.load(Ordering::Acquire) {
+        if while_running.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
             break Err("Git operation canceled.".into());
         }
         if started.elapsed() >= timeout {
@@ -380,14 +445,29 @@ pub(super) fn run_clone_with_hint(
             Ok(None) => continue,
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
-                return Err(format!("{failure} ({status})."));
+                #[cfg(windows)]
+                let stopped = {
+                    drop(child);
+                    windows_job::has_no_processes(&group)
+                };
+                #[cfg(unix)]
+                let stopped = false;
+                return Err(GitWriteFailure {
+                    message: format!("{failure} ({status})."),
+                    stopped,
+                    started: true,
+                });
             }
             Err(error) => break Err(format!("Could not wait for Git clone: {error}")),
         }
     };
     drop(group);
     reap(&mut child);
-    outcome
+    outcome.map_err(|message| GitWriteFailure {
+        message,
+        stopped: false,
+        started: true,
+    })
 }
 
 // Capture and mutation commands share process-tree lifetime. Git for
@@ -406,18 +486,37 @@ impl Drop for GitGroup {
     }
 }
 
-pub(super) fn spawn_group(command: &mut Command) -> std::io::Result<(Child, GitGroup)> {
+pub(super) fn spawn_group(command: &mut Command) -> io::Result<(Child, GitGroup)> {
+    spawn_group_with_startup_pause(command, None)
+}
+
+fn spawn_group_with_startup_pause(
+    command: &mut Command,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<(Child, GitGroup)> {
     #[cfg(windows)]
     {
-        windows_job::spawn(command)
+        windows_job::spawn(command, cancel)
     }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let child = command.process_group(0).spawn()?;
+        command.process_group(0);
+        check_startup_pause(cancel)?;
+        let child = command.spawn()?;
         let group = GitGroup(child.id());
         Ok((child, group))
     }
+}
+
+fn check_startup_pause(cancel: Option<&AtomicBool>) -> io::Result<()> {
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Git operation canceled.",
+        ));
+    }
+    Ok(())
 }
 
 fn reap(child: &mut Child) {
@@ -427,7 +526,7 @@ fn reap(child: &mut Child) {
 
 #[cfg(windows)]
 mod windows_job {
-    use super::reap;
+    use super::{AtomicBool, check_startup_pause, reap};
     use std::{
         io,
         os::windows::{
@@ -435,17 +534,50 @@ mod windows_job {
             process::{ChildExt, CommandExt},
         },
         process::{Child, Command},
+        time::{Duration, Instant},
     };
     use windows_sys::Win32::System::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject,
         },
         Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread},
     };
 
-    pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, OwnedHandle)> {
+    pub(super) fn has_no_processes(job: &OwnedHandle) -> bool {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // The child can signal its exit before the job count is updated. Only
+        // a successful zero count proves that no member of the job remains.
+        let started = Instant::now();
+        loop {
+            let result = unsafe {
+                QueryInformationJobObject(
+                    job.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut accounting).cast(),
+                    std::mem::size_of_val(&accounting) as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if result == 0 {
+                return false;
+            }
+            if accounting.ActiveProcesses == 0 {
+                return true;
+            }
+            if started.elapsed() >= Duration::from_millis(200) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub(super) fn spawn(
+        command: &mut Command,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<(Child, OwnedHandle)> {
         // Start suspended: the Windows Git launcher must join the job before it
         // spawns upload-pack or another process that could outlive the mutation lock.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -466,12 +598,20 @@ mod windows_job {
         {
             return Err(io::Error::last_os_error());
         }
-        let mut child = command
-            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
-            .spawn()?;
-        if unsafe { AssignProcessToJobObject(handle, child.as_raw_handle()) } == 0
-            || unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } == u32::MAX
-        {
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        check_startup_pause(cancel)?;
+        let mut child = command.spawn()?;
+        if unsafe { AssignProcessToJobObject(handle, child.as_raw_handle()) } == 0 {
+            let error = io::Error::last_os_error();
+            reap(&mut child);
+            return Err(error);
+        }
+        // The launcher still cannot execute, so a Pause can discard it here.
+        if let Err(error) = check_startup_pause(cancel) {
+            reap(&mut child);
+            return Err(error);
+        }
+        if unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } == u32::MAX {
             let error = io::Error::last_os_error();
             reap(&mut child);
             return Err(error);
@@ -484,6 +624,107 @@ mod windows_job {
 mod process_tests {
     use super::*;
     use std::{env, fs, thread};
+
+    #[test]
+    fn checkout_write_is_not_spawned_after_pause() {
+        let temp = tempfile::tempdir().unwrap();
+        let command = Command::new(temp.path().join("missing-git-fixture"));
+        let cancel = AtomicBool::new(true);
+        let error = run_git_write_with_pause_before_spawn(
+            command,
+            &cancel,
+            Duration::from_secs(5),
+            "Git write failed",
+        )
+        .unwrap_err();
+
+        assert!(!error.started);
+        assert!(error.stopped);
+        assert!(error.message.contains("canceled"), "{}", error.message);
+    }
+
+    #[test]
+    fn pause_allows_a_started_checkout_write_to_finish() {
+        const NAME: &str =
+            "git::local_clone::process_tests::pause_allows_a_started_checkout_write_to_finish";
+        const FOLDER: &str = "BEARFORGE_TEST_ACTIVE_CHECKOUT_FOLDER";
+        let timeout = Duration::from_secs(10);
+        if let Some(folder) = env::var_os(FOLDER) {
+            let path = Path::new(&folder);
+            fs::write(path.join("running"), "").unwrap();
+            let deadline = Instant::now() + timeout;
+            while !path.join("finish").exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(path.join("finish").exists());
+            fs::write(path.join("finished"), "").unwrap();
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args(["--exact", NAME])
+            .env(FOLDER, dir)
+            .stdout(Stdio::null());
+        let cancel = AtomicBool::new(false);
+        let (send, result) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let outcome = run_git_write_with_pause_before_spawn(
+                    command,
+                    &cancel,
+                    timeout,
+                    "Git write failed",
+                );
+                send.send(outcome).unwrap();
+            });
+            let deadline = Instant::now() + timeout;
+            while !dir.join("running").exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(dir.join("running").exists(), "checkout write never started");
+            cancel.store(true, Ordering::Release);
+            let during_pause = result.recv_timeout(Duration::from_millis(250));
+            fs::write(dir.join("finish"), "").unwrap();
+            assert!(
+                matches!(
+                    during_pause,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ),
+                "the checkout write ended before the fixture released it: {during_pause:?}"
+            );
+            result.recv_timeout(timeout).unwrap().unwrap();
+        });
+        assert!(dir.join("finished").exists());
+    }
+
+    #[test]
+    fn failed_git_write_distinguishes_a_stopped_child_from_an_unknown_outcome() {
+        const NAME: &str = "git::local_clone::process_tests::failed_git_write_distinguishes_a_stopped_child_from_an_unknown_outcome";
+        const ROLE: &str = "BEARFORGE_TEST_FAILED_GIT_WRITE";
+        if env::var_os(ROLE).is_some() {
+            std::process::exit(7);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let missing = Command::new(temp.path().join("missing-git-fixture"));
+        let error = run_git_write(missing, &cancel, Duration::from_secs(5), "Git write failed")
+            .unwrap_err();
+        assert!(error.stopped);
+        assert!(error.message.contains("start"));
+
+        let mut child = Command::new(env::current_exe().unwrap());
+        child
+            .args(["--exact", NAME])
+            .env(ROLE, "yes")
+            .stdout(Stdio::null());
+        let error =
+            run_git_write(child, &cancel, Duration::from_secs(5), "Git write failed").unwrap_err();
+        assert!(error.message.contains("7"), "{}", error.message);
+        assert_eq!(error.stopped, cfg!(windows));
+    }
 
     #[test]
     fn cancellation_stops_active_git_descendants() {

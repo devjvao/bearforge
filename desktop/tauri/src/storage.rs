@@ -1,3 +1,4 @@
+pub(crate) mod bound_file;
 pub(crate) mod publication;
 #[cfg(windows)]
 mod windows;
@@ -5,6 +6,7 @@ mod windows;
 pub(crate) use windows::{entry_identity, publish_directory, remove_empty_directory};
 
 use std::{
+    ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
     io,
     path::{Component, Path, PathBuf},
@@ -26,6 +28,95 @@ pub(crate) struct OpenDirectory {
     _handle: File,
 }
 
+impl OpenDirectory {
+    #[cfg(unix)]
+    pub(crate) fn handle(&self) -> &File {
+        &self._handle
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn check_search_access(&self) -> io::Result<()> {
+        check_unix_directory_access(&self._handle, libc::X_OK)
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        open_directory(&self.path).is_ok_and(|current| {
+            current.identity == self.identity && paths_equal(&current.path, &self.path)
+        })
+    }
+
+    pub(crate) fn open_child(&self, name: &OsStr) -> io::Result<Self> {
+        require_leaf(name)?;
+        let path = self.path.join(name);
+        #[cfg(unix)]
+        {
+            let handle = rustix::fs::openat(
+                self.handle(),
+                name,
+                unix_directory_flags(),
+                rustix::fs::Mode::empty(),
+            )?;
+            Self::from_unix_handle(path, handle.into())
+        }
+        #[cfg(windows)]
+        {
+            let child = windows::open_directory(&path, false)?;
+            if !child
+                .path
+                .parent()
+                .is_some_and(|parent| paths_equal(parent, &self.path))
+                || !self.is_current()
+            {
+                return Err(io::Error::other(
+                    "The directory path changed during inspection.",
+                ));
+            }
+            Ok(child)
+        }
+    }
+
+    pub(crate) fn open_regular_file(&self, name: &OsStr) -> io::Result<File> {
+        require_leaf(name)?;
+        #[cfg(unix)]
+        let file: File = {
+            use rustix::fs::{Mode, OFlags, openat};
+            // A FIFO substituted for a regular file must not block before the
+            // file type can be checked. Final-component links are never followed.
+            openat(
+                self.handle(),
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?
+            .into()
+        };
+        #[cfg(windows)]
+        let file = windows::open_child_file(self, name)?;
+        require_regular_file(&file.metadata()?)?;
+        Ok(file)
+    }
+
+    #[cfg(unix)]
+    fn from_unix_handle(path: PathBuf, handle: File) -> io::Result<Self> {
+        Ok(Self {
+            path,
+            identity: unix_identity(&handle.metadata()?),
+            _handle: handle,
+        })
+    }
+}
+
+fn require_leaf(name: &OsStr) -> io::Result<()> {
+    if Path::new(name).components().next() == Some(Component::Normal(name)) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a directory entry name",
+        ))
+    }
+}
+
 pub(crate) fn open_directory(path: &Path) -> io::Result<OpenDirectory> {
     open_checked(path, false)
 }
@@ -41,28 +132,63 @@ fn open_checked(path: &Path, for_bare_storage: bool) -> io::Result<OpenDirectory
             "choose an absolute directory",
         ));
     }
-    check_directory_chain(path)?;
     #[cfg(windows)]
-    return windows::open_directory(path, for_bare_storage);
+    {
+        check_directory_chain(path)?;
+        windows::open_directory(path, for_bare_storage)
+    }
     #[cfg(unix)]
     {
-        let handle = File::open(path)?;
-        let metadata = handle.metadata()?;
-        if !metadata.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a real directory",
-            ));
+        use rustix::fs::{Mode, open, openat};
+
+        let clean_path: PathBuf = path.components().collect();
+        let mut names = clean_path
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .peekable();
+        let root_flags = if names.peek().is_some() {
+            unix_ancestor_flags()
+        } else {
+            unix_directory_flags()
+        };
+        let mut handle = open("/", root_flags, Mode::empty())?;
+        while let Some(name) = names.next() {
+            let flags = if names.peek().is_some() {
+                unix_ancestor_flags()
+            } else {
+                unix_directory_flags()
+            };
+            handle = openat(&handle, name, flags, Mode::empty())?;
         }
+        let directory = OpenDirectory::from_unix_handle(clean_path, handle.into())?;
         if for_bare_storage {
-            check_unix_storage(&handle)?;
+            check_unix_storage(directory.handle())?;
         }
-        Ok(OpenDirectory {
-            path: fs::canonicalize(path)?,
-            identity: unix_identity(&metadata),
-            _handle: handle,
-        })
+        Ok(directory)
     }
+}
+
+#[cfg(unix)]
+fn unix_directory_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+#[cfg(unix)]
+fn unix_ancestor_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    let access = OFlags::from_bits_retain(libc::O_SEARCH as _);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let access = OFlags::RDONLY;
+    unix_directory_flags() | access
 }
 
 #[cfg(unix)]
@@ -77,6 +203,13 @@ fn unix_identity(metadata: &Metadata) -> DirectoryIdentity {
         file: metadata.ino(),
         created: created.unwrap_or(0),
     }
+}
+
+pub(crate) fn opened_file_identity(file: &File) -> io::Result<DirectoryIdentity> {
+    #[cfg(unix)]
+    return file.metadata().map(|metadata| unix_identity(&metadata));
+    #[cfg(windows)]
+    windows::opened_file_identity(file)
 }
 
 // The caller has verified the parent. Observe the entry itself, including a
@@ -129,9 +262,15 @@ fn check_unix_storage(handle: &File) -> io::Result<()> {
             "choose a folder on a supported local filesystem",
         ));
     }
-    // Check effective process credentials against this directory without a test write.
-    if unsafe { libc::faccessat(fd, c".".as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) } != 0
-    {
+    check_unix_directory_access(handle, libc::W_OK | libc::X_OK)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_unix_directory_access(handle: &File, mode: libc::c_int) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // Check the held directory using effective credentials and without a probe file.
+    if unsafe { libc::faccessat(handle.as_raw_fd(), c".".as_ptr(), mode, libc::AT_EACCESS) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -241,5 +380,80 @@ pub(crate) fn require_regular_file(metadata: &Metadata) -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             "expected a regular file",
         ))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{ffi::CString, io::Read, os::unix::ffi::OsStrExt};
+
+    #[test]
+    fn verified_parent_reads_original_metadata_after_replacement() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let saved = root.join("bare");
+        let admin = saved.join("worktrees/api");
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(admin.join("HEAD"), "original").unwrap();
+        let bare = open_directory(&saved).unwrap();
+        fs::rename(&saved, root.join("moved")).unwrap();
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(admin.join("HEAD"), "replacement").unwrap();
+
+        let worktrees = bare.open_child(OsStr::new("worktrees")).unwrap();
+        let opened_admin = worktrees.open_child(OsStr::new("api")).unwrap();
+        let mut head = String::new();
+        opened_admin
+            .open_regular_file(OsStr::new("HEAD"))
+            .unwrap()
+            .read_to_string(&mut head)
+            .unwrap();
+        assert_eq!(head, "original");
+        assert!(!bare.is_current());
+        assert!(!worktrees.is_current());
+        assert!(!opened_admin.is_current());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn directory_open_accepts_a_traversal_only_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let ancestor = root.join("ancestor");
+        let leaf = ancestor.join("leaf");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o100)).unwrap();
+        let cannot_list = fs::read_dir(&ancestor).is_err();
+        let directory = open_directory(&leaf);
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+        if cannot_list {
+            assert_eq!(directory.unwrap().path, leaf);
+        }
+    }
+
+    #[test]
+    fn directory_and_metadata_opens_reject_fifos_and_symlinks() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let fifo = root.join("fifo");
+        let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // The test owns this name inside its temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let directory = open_directory(&root).unwrap();
+        assert!(open_directory(&fifo).is_err());
+        assert!(directory.open_child(OsStr::new("fifo")).is_err());
+        assert!(directory.open_regular_file(OsStr::new("fifo")).is_err());
+
+        fs::write(root.join("target"), "outside the verified entry").unwrap();
+        std::os::unix::fs::symlink(root.join("target"), root.join("link")).unwrap();
+        assert!(directory.open_regular_file(OsStr::new("link")).is_err());
+        assert!(
+            directory
+                .open_regular_file(OsStr::new("../target"))
+                .is_err()
+        );
     }
 }

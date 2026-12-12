@@ -8,6 +8,7 @@ const storageLimitation = 'Saved connections require Windows Credential Manager.
 let credentialStorageLimitation = null;
 const workspaces = [{id:'alpha',name:'Alpha',folder:'D:/work/alpha',worktreeCount:1},
   {id:'beta',name:'Beta',folder:'D:/work/beta',worktreeCount:0}];
+const relocatedAlpha = {...workspaces[0],folder:'D:/moved/alpha'};
 const rows = [['a','team/api'],['b','other/api'],['blocked','other/blocked']].map(([id,fullName])=>({
   id,fullName,repositoryId:fullName.split('/')[1],cloneUrl:'https://github.com/' + fullName + '.git',
   disabledReason:id === 'blocked' ? 'Already managed' : null,
@@ -22,6 +23,30 @@ let catalogStatus;
 let openedCatalogWorkspace;
 const catalogWorkspaces = workspaces.map((workspace,i)=>({...workspace,name:'Atlas',folder:'D:/work/'+(i+1)+'/Atlas'}));
 let selected, pendingBatch, pendingPR, pendingReview, pendingStatus, listFailure = false;
+let prCheckoutStatus;
+let pendingAdvisory, canceledAdvisory;
+let driftRecoveryFixture;
+let failAdvisoryWorkspaceStatus = false;
+const workspaceMissing = {asset:'workspace',kind:'missing',path:'D:/work/alpha',message:'Restore the original folder if it is available.'};
+const checkoutMissing = {asset:'checkout',kind:'stale_registration',path:'D:/work/beta/api',message:'The checkout is missing and its registration remains.'};
+const registryMissing = {code:'registry_missing',message:'The saved registry is missing. Preserve the pending operation journals.'};
+const storageMissing = {asset:'storage',kind:'missing',path:'D:/bare',message:'Restore the original bare storage folder if it is available.'};
+const bareMissing = {asset:'bare',kind:'missing',path:'D:/bare/tools.git',message:'Restore the original bare repository if it is available.'};
+let pendingRecovery = null;
+let recoveredAlpha = false;
+let successfulRelocationFixture = false;
+let recreateCheckoutFixture = false;
+let checkoutRecreated = false;
+let recreatedCheckoutObserved = false;
+function observedWorkspaces() {
+  const [alpha,beta] = workspaces;
+  if (recoveredAlpha) return [relocatedAlpha,beta];
+  if (driftRecoveryFixture === 'paths') return [{...alpha,issue:workspaceMissing},beta];
+  return workspaces;
+}
+function checkoutStatus(branch, checkoutObservationStarted) {
+  return {rows:[{id:'a',folder:'D:/work/alpha/a',branch,head:'abcdef',status:'clean',checkoutObservationStarted}],warnings:[]};
+}
 const sourceBranch = 'codex/2-5-add-courts-to-a-venue-with-pricing';
 const pullRequests = [
   {number:25,title:'Fix workspace import',targetBranch:'main',state:'open',url:'https://github.com/acme/a/pull/25'},
@@ -32,28 +57,117 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
   if (layoutResponses && Object.hasOwn(layoutResponses, command)) return layoutResponses[command];
   calls.push(command);
   switch (command) {
-    case 'list_workspaces': return workspaces;
+    case 'list_workspaces':
+      if (driftRecoveryFixture === 'registry') throw registryMissing;
+      return observedWorkspaces().map(workspace=>({...workspace,workspaceObservation:calls.length}));
+    case 'choose_workspace_relocation':
+      if (args.workspaceId !== 'alpha') throw Error('Expected to locate Alpha');
+      return {workspaceId:'alpha',savedPath:workspaces[0].folder,observedPath:relocatedAlpha.folder,savedIdentity:'vol/45',
+        observedIdentity:'vol/45',identityMatch:true,blockers:[],canConfirm:true,token:'location-token',
+        members:Array.from({length:12}, (_, index) => ({ repositoryId:'member-' + index,
+          savedPath:workspaces[0].folder + '/member-' + index, observedPath:relocatedAlpha.folder + '/member-' + index,
+          expectedBranch:'main',observedBranch:'main',expectedHead:'abc123',observedHead:'abc123',blockers:[] })),
+        preserves:['Files in the original workspace.'],cannotRecover:[]};
+    case 'review_missing_checkout':
+      if (args.workspaceId !== 'beta' || args.repositoryId !== 'api') throw Error('Expected to review Beta/api');
+      if (recreateCheckoutFixture) return {workspaceId:'beta',repositoryId:'api',savedPath:checkoutMissing.path,
+        barePath:'D:/bare/api.git',workspaceIdentityVerified:true,bareIdentityVerified:true,expectedBranch:'main',
+        expectedHead:'abcdef',registrations:[],blockers:[],canConfirm:true,token:'checkout-token'};
+      return {workspaceId:'beta',repositoryId:'api',savedPath:'D:/work/beta/api',barePath:'D:/bare/api.git',
+        workspaceIdentityVerified:true,bareIdentityVerified:true,expectedBranch:'main',expectedHead:'abcdef',
+        registrations:[{path:'D:/work/beta/api',branch:'main',head:'abcdef',locked:true,stale:true,atSavedPath:true}],
+        blockers:['Resolve the locked Git registration.'],preserves:['The bare repository and its local refs.'],
+        cannotRecover:['Uncommitted files from the missing checkout.']};
+    case 'cancel_recovery_review': return;
+    case 'list_recovery_operations': return pendingRecovery ? [pendingRecovery] : [];
+    case 'confirm_recovery_repair':
+      if (recreateCheckoutFixture && args.token === 'checkout-token' && args.requestId) {
+        checkoutRecreated = true;
+        return null;
+      }
+      if (args.token !== 'location-token' || !args.requestId) throw Error('Expected the reviewed recovery token');
+      if (successfulRelocationFixture) {
+        recoveredAlpha = true;
+        return null;
+      }
+      pendingRecovery = {id:'reviewed-relocation',kind:'relocate',workspaceId:'alpha',
+        destination:relocatedAlpha.folder,canResume:true,detail:'Ready to continue the recorded repair.'};
+      throw Error('The repair was interrupted.');
+    case 'resume_recovery_repair':
+      if (args.id !== pendingRecovery?.id || args.kind !== 'relocate' || !args.requestId) throw Error('Expected the recorded repair');
+      pendingRecovery = null;
+      recoveredAlpha = true;
+      return null;
+    case 'begin_recovery_backup_review': return 'registry-backup-review';
+    case 'cancel_recovery_backup_review': return;
+    case 'choose_recovery_backup':
+      if (args.scope !== 'registry' || args.requestId !== 'registry-backup-review') throw Error('Expected the registry backup review');
+      return {scope:'registry',savedPath:'D:/data/state.json',observedPath:'D:/backup/state.json',
+        members:[],blockers:['Review the operation journal before restoring this backup.']};
     case 'choose_workspace_folder': throw Error('Could not inspect the folder (O sistema não pode encontrar o arquivo especificado. (os error 2)).');
-    case 'open_workspace':
+    case 'open_workspace': {
+      const scope = catalogMembershipFixture ? catalogWorkspaces : observedWorkspaces();
       if (catalogMembershipFixture) {
         openedCatalogWorkspace = args.workspaceId;
-        return catalogWorkspaces.find(row=>row.id===args.workspaceId);
       }
-      return workspaces.find(row=>row.id===args.workspaceId);
+      return {...scope.find(row=>row.id===args.workspaceId),workspaceObservation:calls.length};
+    }
     case 'begin_workspace_status': return String(calls.length);
     case 'cancel_workspace_status': return;
-    case 'workspace_status':
+    case 'workspace_status': {
+      if (failAdvisoryWorkspaceStatus) throw registryMissing;
+      const scope = catalogMembershipFixture ? catalogWorkspaces : observedWorkspaces();
+      const workspace = scope.find(row=>row.id===args.workspaceId);
+      const workspaceObservation = calls.length;
+      const observed = snapshot => ({...snapshot,workspace,workspaceObservation});
+      if (driftRecoveryFixture === 'paths' && args.workspaceId === 'beta') {
+        if (checkoutRecreated) {
+          recreatedCheckoutObserved = true;
+          const rows = [
+            {id:'other',folder:'D:/work/beta/other',branch:'main',status:'dirty'},
+            {id:'api',folder:checkoutMissing.path,branch:'main',expectedBranch:'main',status:'clean'},
+          ];
+          for (const row of rows) args.onRow.onmessage(row);
+          return {rows,warnings:[]};
+        }
+        return observed({rows:[{id:'api',folder:checkoutMissing.path,expectedBranch:'main',status:'missing',issue:checkoutMissing}],warnings:[]});
+      }
       if (catalogMembershipFixture) {
         const rows = ['aaa','api'].map(id=>({id,branch:'main',folder:'D:/work/Atlas/'+id,head:'abcdef',status:'clean'}));
         args.onRow.onmessage(rows[0]);
         return new Promise(resolve => {
           catalogStatus = { emitPreferred: () => args.onRow.onmessage(rows[1]),
-            finish: () => resolve({rows:rows.map(row=>({...row})),warnings:[]}) };
+            finish: () => resolve(observed({rows:rows.map(row=>({...row})),warnings:[]})) };
         });
       }
-      if (pendingStatus) return new Promise(resolve=>{pendingStatus=resolve;});
-      return {rows:[],warnings:[]};
-    case 'get_bare_storage': return {kind:'verified',folder:'D:/bare'};
+      if (pendingStatus) return new Promise(resolve=>{pendingStatus=snapshot=>resolve(observed(snapshot));});
+      if (args.workspaceId === 'alpha' && prCheckoutStatus) return observed(prCheckoutStatus);
+      return observed({rows:[],warnings:[]});
+    }
+    case 'get_bare_storage':
+      if (driftRecoveryFixture === 'registry') throw registryMissing;
+      if (driftRecoveryFixture === 'empty-storage') {
+        return {kind:'unavailable',folder:storageMissing.path,detail:storageMissing.message,issue:storageMissing};
+      }
+      return {kind:'verified',folder:'D:/bare'};
+    case 'begin_advisory_scan': return String(calls.length);
+    case 'cancel_advisory_scan': canceledAdvisory = args.requestId; return;
+    case 'scan_path_advisories': {
+      const expected = args.scope === 'storage' ? 'D:/bare' : observedWorkspaces().find(row=>row.id===args.workspaceId)?.folder;
+      if (args.expectedFolder !== expected) throw Error('Expected advisory folder binding');
+      if (args.scope === 'storage') return {advisories:[
+        {kind:'unregistered_bare',path:'D:/bare/manual.git'},
+        {kind:'origin_changed',path:'D:/bare/api.git',repositoryId:'api'},
+      ],capped:false,inaccessible:false};
+      if (args.workspaceId === 'alpha') {
+        if (recoveredAlpha) return {advisories:[],capped:false,inaccessible:false};
+        return new Promise(resolve => {pendingAdvisory = {id:args.requestId,resolve};});
+      }
+      return {advisories:[
+        {kind:'unmanaged_clone',path:'D:/work/beta/own'},
+        {kind:'unmanaged_linked_worktree',path:'D:/work/beta/other',branch:'review',repositoryId:'api'},
+      ],capped:true,inaccessible:true};
+    }
     case 'list_clone_operations': if (listFailure) throw Error('Could not read operation records'); return pausedClone ? [pausedClone] : [];
     case 'review_clone_abandon':
       if (args.id !== pausedClone.id) throw Error('Wrong clone');
@@ -68,6 +182,12 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
       pausedClone = null;
       return ['D:/bare/.bearforge-clone-stage'];
     case 'list_repositories':
+      if (driftRecoveryFixture === 'registry') throw registryMissing;
+      if (driftRecoveryFixture === 'empty-storage') return [];
+      if (driftRecoveryFixture === 'catalog-ready') return [
+        {id:'api',workspaceCount:2,workspaces:observedWorkspaces(),connectionId:'removed'},
+        {id:'tools',workspaceCount:0,issue:bareMissing},
+      ];
       if (catalogMembershipFixture) return [
         {id:'api',workspaceCount:2,workspaces:catalogWorkspaces},
         {id:'tools',workspaceCount:1,workspaces:[catalogWorkspaces[0]]},
@@ -160,9 +280,9 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
     case 'inspect_workspace_pull_requests':
       if (args.workspaceId !== 'alpha') throw Error('Wrong workspace');
       if (pendingPR) return new Promise(resolve=>{pendingPR = resolve;});
-      return {workspaceId:'alpha',rows:[{repositoryId:'a',branch:sourceBranch,observedAt:1800000000,pullRequests,error:null},
+      return {workspaceId:'alpha',rows:[{repositoryId:'a',branch:sourceBranch,observedAt:1800000000,checkoutObservation:20,pullRequests,error:null},
         {repositoryId:'b',branch:null,observedAt:1800000000,pullRequests:[],error:'Checkout missing'},
-        {repositoryId:'c',branch:'unpublished',observedAt:1800000000,pullRequests:[],error:null}]};
+        {repositoryId:'c',branch:'unpublished',observedAt:0,pullRequests:[],error:null}]};
     case 'open_pull_request':
       browserRequests.push(args);
       if (browserRequests.length === 1) throw Error('Could not start your browser.');
@@ -403,12 +523,19 @@ async function run() {
   click('show-workspaces'); by('workspace-list').querySelector('[data-workspace=alpha]').click();
   await until(()=>!by('detail-view').hidden && by('worktree-list').getAttribute('aria-busy')==='false', 'reopen added workspace');
   check(!by('add-result').checkVisibility(),'dismissed worktree notification stays closed');
-  click('refresh'); click('pr-tab'); await until(()=>!by('pr-inspect').disabled,'inspection action');
+  prCheckoutStatus = checkoutStatus('main',10);
+  click('refresh');
+  await until(()=>by('worktree-list').getAttribute('aria-busy')==='false' && by('repository-rows').textContent.includes('main'),
+    'previous local main observation');
+  click('pr-tab'); await until(()=>!by('pr-inspect').disabled,'inspection action');
   check(!calls.includes('inspect_workspace_pull_requests'),'offline local refresh');
   click('pr-inspect'); await until(()=>by('pr-rows').textContent.includes('#25'),'request results');
   check(by('pr-rows').querySelector('time')?.dateTime && by('pr-rows').textContent.includes('Checkout missing'),'per-repository observations');
   const [repo, missing, noMatch] = by('pr-rows').children;
+  check(noMatch.querySelector('time')?.dateTime === new Date(0).toISOString(), 'a zero observation timestamp is displayed');
   check(repo.querySelectorAll('h3').length === 1, 'one heading per repository');
+  const branchNote = repo.querySelector('.pr-branch-note');
+  check(branchNote.hidden && !branchNote.textContent, 'the older local main snapshot does not describe the checkout after PR inspection');
   const records = [...repo.querySelectorAll('.pr-record')];
   check(records.length === pullRequests.length, 'each matching PR has a separate record');
   for (const [index, record] of records.entries()) {
@@ -434,13 +561,20 @@ async function run() {
   await until(()=>browserRequests.length === 2 && !open.hasAttribute('aria-disabled'), 'retry opening a pull request');
   check(browserRequests.every(args => args.workspaceId === 'alpha' && args.repositoryId === 'a' && args.number === 27 && !('url' in args))
     && !records[1].textContent.includes('Could not start your browser.'), 'Open uses the selected observation and clears the previous error');
+  prCheckoutStatus = checkoutStatus('later-local',30);
+  click('refresh');
+  await until(()=>!branchNote.hidden && branchNote.textContent.includes('now on later-local'), 'a newer checkout observation updates the PR branch note');
+  check(by('pr-rows').textContent.includes('#25'), 'a newer local checkout observation keeps the PR results');
   pendingPR = true; click('pr-inspect');
   await until(()=>typeof pendingPR==='function','pending refresh');
   pendingStatus=true; click('refresh');
   await until(()=>typeof pendingStatus==='function','parallel local refresh');
+  check(branchNote.hidden && !branchNote.textContent && by('pr-rows').textContent.includes('#25'),
+    'a pending local refresh clears the branch note while retaining PR results');
   const localDone = pendingStatus; pendingStatus=null; localDone({rows:[],warnings:[]});
   await until(()=>by('worktree-list').getAttribute('aria-busy')==='false','independent local completion');
   check(by('pr-inspect').disabled && by('pr-rows').textContent.includes('#25'),'retain shown PR snapshot during local refresh');
+  prCheckoutStatus = null;
   click('workspace-back'); by('workspace-list').querySelector('[data-workspace=beta]').click();
   await until(()=>by('workspace-title').textContent==='Beta','workspace switch');
   check(calls.includes('cancel_pull_request_inspection'),'workspace navigation cancels the previous provider request');
@@ -496,6 +630,178 @@ async function run() {
   await until(()=>!by('confirm-reassignment').disabled, 'separate authorized grant');
   click('confirm-reassignment');
   await until(()=>!by('reassign-dialog').open && !reassign() && orphanedConnection === 'other','repository now uses the replacement account');
+
+  check(!calls.includes('begin_advisory_scan'),'navigation does not start advisory scans');
+  const catalogCount = by('repository-count').textContent;
+  click('storage-advisory-check');
+  await until(()=>by('storage-advisory-rows').children.length===2,'bare storage advisory rows');
+  check(by('storage-advisory-rows').textContent.includes('D:/bare/manual.git') &&
+    by('storage-advisory-rows').textContent.includes('Origin changed') &&
+    by('repository-count').textContent===catalogCount &&
+    !by('catalog-rows').textContent.includes('manual.git'),'advisories preserve the managed repository list');
+
+  click('show-workspaces');
+  await until(()=>by('workspace-list').querySelector('[data-workspace=alpha]'),'saved Alpha workspace');
+  by('workspace-list').querySelector('[data-workspace=alpha]').click();
+  await until(()=>by('workspace-title').textContent==='Alpha' && !by('workspace-advisory-check').disabled,'Alpha advisory action');
+  click('workspace-advisory-check');
+  await until(()=>pendingAdvisory,'pending advisory scan');
+  click('workspace-back');
+  await until(()=>by('workspace-list').querySelector('[data-workspace=beta]'),'saved Beta workspace');
+  by('workspace-list').querySelector('[data-workspace=beta]').click();
+  await until(()=>by('workspace-title').textContent==='Beta' && !by('workspace-advisory-check').disabled,'Beta advisory action');
+  await until(()=>by('workspace-detail-count').textContent==='0 worktrees','workspace displays a zero worktree count');
+  check(canceledAdvisory===pendingAdvisory.id,'workspace navigation cancels the current advisory request');
+  pendingAdvisory.resolve({advisories:[{kind:'unmanaged_clone',path:'D:/work/alpha/stale'}],capped:false,inaccessible:false});
+  click('workspace-advisory-check');
+  await until(()=>by('workspace-advisory-rows').children.length===2,'current workspace advisory rows');
+  check(by('workspace-advisory-rows').textContent.includes('D:/work/beta/other') &&
+    by('workspace-advisory-rows').textContent.includes('Branch review') &&
+    !by('workspace-advisory-rows').textContent.includes('alpha/stale') &&
+    by('workspace-advisory-status').textContent.includes('scan limit') &&
+    by('workspace-advisory-status').textContent.includes('could not be checked') &&
+    by('repository-rows').children.length===0,'advisories preserve worktree rows and show incomplete checks');
+  check(document.documentElement.scrollWidth <= window.innerWidth+1,'advisories fit the viewport');
+
+  failAdvisoryWorkspaceStatus = true;
+  click('refresh');
+  await until(()=>by('status-warning').checkVisibility(),'workspace registry failure');
+  check(by('workspace-advisories').hidden && by('workspace-advisory-rows').children.length===0,
+    'workspace status failure clears and hides advisory results');
+  failAdvisoryWorkspaceStatus = false;
+
+  driftRecoveryFixture = 'paths';
+  click('workspace-back');
+  await until(()=>by('workspace-list').querySelector('[data-locate-workspace=alpha]:enabled'),'Locate original workspace action');
+  by('workspace-list').querySelector('[data-locate-workspace=alpha]').click();
+  await until(()=>by('drift-recovery-dialog').open && by('drift-recovery-facts').textContent.includes('D:/moved/alpha'),'original folder review');
+  check(by('drift-recovery-facts').textContent.includes('Original directory verified') &&
+    by('drift-recovery-confirm').checkVisibility(),'verified original location offers explicit confirmation');
+  const reviewFacts = by('drift-recovery-facts');
+  const reviewStatus = by('drift-recovery-review-status');
+  const inReviewViewport = id => {
+    const bounds = by(id).getBoundingClientRect();
+    const dialogBounds = by('drift-recovery-dialog').getBoundingClientRect();
+    return bounds.height > 0 && bounds.top >= Math.max(0, dialogBounds.top) &&
+      bounds.bottom <= Math.min(window.innerHeight, dialogBounds.bottom);
+  };
+  check(reviewStatus.getAttribute('role') === 'status' && !reviewStatus.hidden &&
+    reviewStatus.textContent === 'Review ready.', 'long reviews announce completion in a persistent status region');
+  check(reviewFacts.clientHeight > 0 && reviewFacts.scrollHeight > reviewFacts.clientHeight && reviewFacts.tabIndex === 0 &&
+    inReviewViewport('drift-recovery-confirm'), 'long review evidence scrolls independently of confirmation');
+  reviewFacts.scrollTop = reviewFacts.scrollHeight;
+  check(reviewFacts.scrollTop > 0 && inReviewViewport('drift-recovery-confirm'), 'confirmation stays visible after scrolling review evidence');
+  click('drift-recovery-confirm');
+  await until(()=>by('drift-recovery-error').textContent.includes('interrupted'),'interrupted repair stays visible');
+  check(inReviewViewport('drift-recovery-error') && inReviewViewport('drift-recovery-close'),
+    'interrupted repair feedback remains visible next to the close action');
+  await until(()=>by('drift-recovery-resume-hint')?.checkVisibility() &&
+    by('drift-recovery-resume-hint').textContent.includes('Operations and recovery'),
+    'a confirmed pending journal explains where to resume the interrupted repair');
+  click('drift-recovery-close');
+  click('show-settings');
+  click('settings-operations');
+  await until(()=>by('operation-list').querySelector('[data-workflow=repair]'),'pending repair is listed');
+  by('operation-list').querySelector('[data-workflow=repair]').click();
+  await until(()=>by('recovery-feedback').textContent.includes('Recovered workspace location'),'repair resume finishes');
+  click('show-workspaces');
+  await until(()=>by('workspace-list').textContent.includes(relocatedAlpha.folder),'relocated workspace list refreshes');
+  by('workspace-list').querySelector('[data-workspace=alpha]').click();
+  await until(()=>by('detail-view').checkVisibility() && by('workspace-title').textContent==='Alpha' &&
+    by('workspace-path').textContent===relocatedAlpha.folder, 'relocated Alpha opens at its saved destination');
+  click('workspace-advisory-check');
+  await until(()=>by('workspace-advisory-status').textContent.includes('No unmanaged Git directories found.'),
+    'relocated Alpha advisory is bound to its saved destination');
+  click('workspace-back');
+  await until(()=>by('workspace-list').querySelector('[data-workspace=beta]'),'Beta remains available after opening relocated Alpha');
+  by('workspace-list').querySelector('[data-workspace=beta]').click();
+  await until(()=>by('review-missing-checkout').checkVisibility() && !by('review-missing-checkout').disabled,'missing checkout action');
+  const checkoutOpener = by('review-missing-checkout');
+  checkoutOpener.focus();
+  click('review-missing-checkout');
+  await until(()=>by('drift-recovery-facts').textContent.includes('Resolve the locked Git registration.'),'missing checkout review');
+  check(by('drift-recovery-facts').textContent.includes('Uncommitted files') &&
+    by('drift-recovery-confirm').hidden &&
+    by('drift-recovery-dialog').scrollWidth<=by('drift-recovery-dialog').clientWidth+1,'checkout review explains lost files and fits the viewport');
+  click('drift-recovery-close');
+  await until(()=>document.activeElement===checkoutOpener,'closing a review restores its available opener');
+  recreateCheckoutFixture = true;
+  click('show-attention');
+  checkoutOpener.focus();
+  click('review-missing-checkout');
+  await until(()=>by('drift-recovery-confirm').checkVisibility() && !by('drift-recovery-confirm').disabled,
+    'verified checkout repair from Needs attention');
+  click('drift-recovery-confirm');
+  await until(()=>recreatedCheckoutObserved && !by('drift-recovery-dialog').open &&
+    by('worktree-list').getAttribute('aria-busy')==='false', 'checkout repair and local refresh completed');
+  check(by('show-all').getAttribute('aria-pressed')==='true' && by('detail-title').textContent==='api' &&
+    by('repository-rows').querySelector('[data-repository=api] button').getAttribute('aria-pressed')==='true',
+    'repair switches to All and keeps the repaired checkout selected');
+  check(!checkoutOpener.checkVisibility() && document.activeElement===by('workspace-title'),
+    'focus stays on the workspace heading after checkout recovery removes its opener');
+  recreateCheckoutFixture = false;
+
+  successfulRelocationFixture = true;
+  recoveredAlpha = false;
+  click('workspace-back');
+  const locateAlpha = () => by('workspace-list').querySelector('[data-locate-workspace=alpha]:enabled');
+  await until(()=>locateAlpha(),'Locate original action for a successful initial relocation');
+  const locateOpener = locateAlpha();
+  locateOpener.focus();
+  locateOpener.click();
+  await until(()=>by('drift-recovery-confirm').checkVisibility() && !by('drift-recovery-confirm').disabled,
+    'initial relocation is ready to confirm');
+  click('drift-recovery-confirm');
+  await until(()=>!by('drift-recovery-dialog').open && by('workspace-list').textContent.includes(relocatedAlpha.folder) &&
+    !by('workspace-list').querySelector('[data-locate-workspace=alpha]'), 'successful relocation removes its Locate opener');
+  check(!locateOpener.isConnected && document.activeElement===by('workspaces-title'),
+    'focus stays on the workspace library heading when relocation replaces its card');
+  successfulRelocationFixture = false;
+
+  driftRecoveryFixture = 'catalog-ready';
+  click('show-repositories');
+  const visibleCatalogActions = () => [...by('catalog-rows').querySelectorAll('a[data-workspace-id], [data-reassign], [data-review-backup]')]
+    .filter(action => action.checkVisibility() && !action.disabled && action.getAttribute('aria-disabled') !== 'true' && !action.closest('[inert]'));
+  await until(()=>visibleCatalogActions().length===4 && by('storage-advisory-check').checkVisibility(),
+    'verified storage and current catalog actions before registry loss');
+  driftRecoveryFixture = 'registry';
+  click('recheck-repositories');
+  const failedCatalog = () => by('catalog-error-message').textContent===registryMissing.message &&
+    by('catalog-rows').getAttribute('aria-busy')==='false' && by('storage-advisories').hidden;
+  await until(failedCatalog,'structured catalog recovery guidance and hidden storage advisory');
+  check(by('retry-repositories').checkVisibility(),'catalog Retry remains available after registry loss');
+  const staleActions = visibleCatalogActions().length;
+  set('repository-filter','api');
+  const staleFilteredActions = visibleCatalogActions().length;
+  set('repository-filter','');
+  click('review-catalog-registry-backup');
+  await until(()=>by('drift-recovery-facts').textContent.includes('D:/backup/state.json'),'registry backup review');
+  check(by('drift-recovery-confirm').hidden && by('drift-recovery-facts').textContent.includes('Review the operation journal'),
+    'backup checks preserve pending operation evidence');
+  click('drift-recovery-close');
+  click('show-settings');
+  click('settings-storage');
+  await until(()=>by('storage-error').textContent===registryMissing.message &&
+    by('review-storage-registry-backup').checkVisibility(),'Settings offers registry backup after the storage read fails');
+  click('review-storage-registry-backup');
+  await until(()=>by('drift-recovery-facts').textContent.includes('D:/backup/state.json'),'storage settings opens registry backup review');
+  click('drift-recovery-close');
+
+  click('show-repositories');
+  await until(failedCatalog,'catalog still reports the missing registry before retry');
+  driftRecoveryFixture = 'catalog-ready';
+  click('retry-repositories');
+  await until(()=>visibleCatalogActions().length===4 && !by('catalog-error').checkVisibility() &&
+    by('storage-advisory-check').checkVisibility(),'Retry restores the catalog and verified-storage advisory');
+  check(staleActions===0 && staleFilteredActions===0,'a failed catalog read clears stale workspace, reassignment and backup actions even after filtering');
+
+  driftRecoveryFixture = 'empty-storage';
+  click('recheck-repositories');
+  await until(()=>by('repository-count').textContent==='0' && by('catalog-storage-issue').checkVisibility(),
+    'unavailable saved storage is explained even with no repositories');
+  check(by('catalog-storage-issue').textContent.includes(storageMissing.message) &&
+    by('review-catalog-storage-backup').checkVisibility() && by('recheck-repositories').checkVisibility() &&
+    by('storage-advisories').hidden,'empty catalog keeps storage backup and Check again controls available');
   await report('passed');
 }
 window.addEventListener('DOMContentLoaded',()=>run().catch(error=>report(error.stack || String(error))));

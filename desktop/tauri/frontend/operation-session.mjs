@@ -13,6 +13,10 @@ const workflows = {
     list: 'list_worktree_add_operations', resume: 'resume_worktree_add',
     starting: 'Adding', done: 'Added', label: 'worktree addition',
   },
+  repair: {
+    list: 'list_recovery_operations', resume: 'resume_recovery_repair',
+    starting: 'Repairing', done: 'Recovered', label: 'repair',
+  },
 };
 
 export function createOperationSession(kind, invoke, onChange, reload) {
@@ -50,7 +54,8 @@ export function createOperationSession(kind, invoke, onChange, reload) {
     state.affectedWorkspaceId = record.workspaceId ?? null;
     state.pausing = false;
     state.failed = false;
-    const subject = kind === 'import' ? String(record.rows.length) + (record.rows.length === 1 ? ' repository' : ' repositories') : record.repositoryId;
+    const subject = kind === 'import' ? String(record.rows.length) + (record.rows.length === 1 ? ' repository' : ' repositories')
+      : record.repositoryId || 'workspace location';
     if (kind === 'import' && command !== workflow.resume) state.results = null;
     state.feedback = (command === workflow.resume ? 'Resuming' : workflow.starting) + ' ' + subject + '…';
     onChange();
@@ -99,14 +104,21 @@ export function createOperationSession(kind, invoke, onChange, reload) {
       clearTimeout(timer);
       state.requestId = null;
       state.pausing = false;
-      await Promise.all([loadOperations(), reload(record.workspaceId, record.repositoryId, completed && !state.failed)]);
+      const succeeded = completed && !state.failed;
+      const reloadRecord = () => reload(record.workspaceId, record.repositoryId, succeeded);
+      if (kind === 'repair') {
+        // Release the review when the native repair has reported its outcome.
+        void Promise.allSettled([loadOperations(), Promise.resolve().then(reloadRecord)]);
+      } else {
+        await Promise.all([loadOperations(), reloadRecord()]);
+      }
     }
   }
 
   function resume(id) {
     if (state.requestId || state.operationsLoading || state.operationsError) return;
     const operation = state.operations.find(record => record.id === id && (record.canResume ?? (kind === 'import' && record.rows?.some(row => row.status !== 'completed'))));
-    if (operation) return run(workflow.resume, { id }, operation);
+    if (operation) return run(workflow.resume, kind === 'repair' ? { id, kind: operation.kind } : { id }, operation);
   }
 
   async function reviewAbandon(id) {

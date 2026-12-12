@@ -1,13 +1,21 @@
-import { displayFolder } from './workspace-session.mjs';
+import { displayFolder, messageFor, pathIssueSummary } from './workspace-session.mjs';
+import { backupGuidance, canReviewRegistryBackup } from './drift-recovery-view.mjs';
 
 const rows = document.getElementById('catalog-rows');
 const state = document.getElementById('catalog-state');
 const count = document.getElementById('repository-count');
 const errorPanel = document.getElementById('catalog-error');
 const errorMessage = document.getElementById('catalog-error-message');
+const storageIssue = document.getElementById('catalog-storage-issue');
+const storageBackup = document.getElementById('review-catalog-storage-backup');
+const registryBackup = document.getElementById('review-catalog-registry-backup');
+const recheck = document.getElementById('recheck-repositories');
 let request = 0;
 let catalog;
+let storageStatusIssue;
+let catalogRegistryUnavailable = false;
 let openWorkspace;
+let openBackup;
 const filter = document.getElementById('repository-filter');
 const by = id => document.getElementById(id);
 const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
@@ -36,6 +44,21 @@ function repositoryRow(entry, savedIds) {
     row.append(button);
   }
   if (entry.workspaces?.length) row.append(workspaceLinks(entry));
+  if (entry.issue && entry.issue.asset !== 'storage') {
+    const issue = document.createElement('p');
+    issue.className = 'catalog-issue';
+    issue.textContent = [pathIssueSummary(entry.issue), backupGuidance(entry.issue)].filter(Boolean).join(' ');
+    row.append(issue);
+    if (backupGuidance(entry.issue)) {
+      const backup = document.createElement('button');
+      backup.type = 'button';
+      backup.className = 'button';
+      backup.dataset.reviewBackup = entry.id;
+      backup.textContent = 'Review bare backup';
+      backup.addEventListener('click', () => openBackup?.('repository', entry.id));
+      row.append(backup);
+    }
+  }
   return row;
 }
 
@@ -70,27 +93,52 @@ function renderCatalog() {
   const matches = entries.filter(entry => entry.id.toLowerCase().includes(query) ||
     entry.workspaces?.some(workspace => workspace.name.toLowerCase().includes(query)));
   rows.replaceChildren(...matches.map(entry => repositoryRow(entry, savedIds)));
+  renderCatalogStorageIssue();
   count.textContent = matches.length === entries.length ? String(entries.length) : matches.length + ' of ' + entries.length;
   count.hidden = false;
   state.hidden = matches.length > 0;
   state.textContent = entries.length ? 'No repositories match this filter.' : 'No bare repositories in the desktop catalog yet.';
 }
 
+function renderCatalogStorageIssue() {
+  const catalogIssue = catalog?.entries.find(entry => entry.issue?.asset === 'storage')?.issue;
+  const issue = catalogRegistryUnavailable ? null : (catalogIssue ?? storageStatusIssue);
+  const guidance = backupGuidance(issue);
+  storageIssue.hidden = !issue;
+  storageBackup.hidden = !guidance;
+  storageIssue.textContent = issue ? [pathIssueSummary(issue), guidance].filter(Boolean).join(' ') : '';
+  recheck.hidden = !issue && !catalog?.entries.length;
+}
+
+export function setRepositoryStorageIssue(issue) {
+  if (storageStatusIssue === issue) return;
+  storageStatusIssue = issue;
+  renderCatalogStorageIssue();
+}
+
 export function setRepositoryWorkspaceOpener(open) {
   openWorkspace = open;
 }
+
+export function setRecoveryBackupOpener(open) {
+  openBackup = open;
+}
+
+storageBackup.addEventListener('click', () => openBackup?.('storage'));
+registryBackup.addEventListener('click', () => openBackup?.('registry'));
 
 filter.addEventListener('input', () => { if (catalog) renderCatalog(); });
 
 export async function loadRepositoryLibrary() {
   const current = ++request;
-  catalog = undefined;
   errorPanel.hidden = true;
-  count.hidden = true;
-  rows.replaceChildren();
+  registryBackup.hidden = true;
+  recheck.disabled = true;
   rows.setAttribute('aria-busy', 'true');
-  state.hidden = false;
-  state.textContent = 'Reading the repository catalog…';
+  if (!catalog) {
+    state.hidden = false;
+    state.textContent = 'Reading the repository catalog…';
+  }
   try {
     const entries = await window.__TAURI__.core.invoke('list_repositories');
     if (current !== request) return;
@@ -105,19 +153,32 @@ export async function loadRepositoryLibrary() {
       }
     }
     if (current !== request) return;
+    catalogRegistryUnavailable = false;
     catalog = {entries, savedIds};
     renderCatalog();
   } catch (error) {
     if (current !== request) return;
+    catalog = null;
+    catalogRegistryUnavailable = canReviewRegistryBackup(error?.code);
+    rows.replaceChildren();
+    count.textContent = '';
+    count.hidden = true;
     state.hidden = true;
-    errorMessage.textContent = String(error);
+    renderCatalogStorageIssue();
+    if (reassignment) {
+      reassignment.stale = true;
+      closeReassignment();
+    }
+    errorMessage.textContent = messageFor(error, 'Could not read the repository catalog.');
+    registryBackup.hidden = !catalogRegistryUnavailable;
     errorPanel.hidden = false;
   } finally {
-    if (current === request) rows.setAttribute('aria-busy', 'false');
+    if (current === request) {
+      recheck.disabled = false;
+      rows.setAttribute('aria-busy', 'false');
+    }
   }
 }
-
-document.getElementById('retry-repositories').addEventListener('click', loadRepositoryLibrary);
 
 function renderReassignment() {
   const { options, busy, message } = reassignment;
@@ -160,7 +221,7 @@ function closeReassignment() {
 
 async function applyReassignment(authorize) {
   const review = reassignment;
-  if (!review?.options || review.busy) return;
+  if (!review?.options || review.busy || review.stale) return;
   const account = review.options.accounts.find(item => item.id === select.value);
   if (!account || account.authorized === authorize) return;
   review.busy = true;
@@ -187,7 +248,8 @@ async function applyReassignment(authorize) {
     review.message = String(error);
   }
   review.busy = false;
-  renderReassignment();
+  if (review.stale) closeReassignment();
+  else renderReassignment();
 }
 
 select.addEventListener('change', () => { reassignment.message = ''; renderReassignment(); });

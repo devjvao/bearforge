@@ -113,6 +113,151 @@ fn review_is_read_only_and_confirm_registers_a_real_bare_clone() {
 }
 
 #[test]
+fn advisories_recognize_the_published_clone_by_its_pending_identity() {
+    use bearforge_tauri::{AdvisoryKind, AdvisoryScope};
+
+    let f = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    let scan = || {
+        f.store
+            .scan_path_advisories(AdvisoryScope::Storage, &cancel)
+            .unwrap()
+    };
+    assert!(scan().advisories.is_empty());
+    assert!(!f.store.data_dir().join("operations").exists());
+    let id = f.pause("Registering bare repository");
+    let journal = f
+        .store
+        .data_dir()
+        .join(format!("operations/pending/{id}.json"));
+    let checkpoint = fs::read(&journal).unwrap();
+    let owned = scan();
+    assert!(owned.advisories.is_empty(), "{owned:?}");
+    assert!(!owned.inaccessible, "{owned:?}");
+
+    let destination = f.bare.join("api.git");
+    fs::rename(&destination, f.root().join("preserved.git")).unwrap();
+    git(f.root(), &["clone", "--bare", "seed", "bare/api.git"]);
+    let replacement = scan();
+    assert_eq!(replacement.advisories.len(), 1, "{replacement:?}");
+    assert_eq!(
+        replacement.advisories[0].kind,
+        AdvisoryKind::UnregisteredBare
+    );
+    assert_eq!(replacement.advisories[0].path, destination);
+    assert_eq!(fs::read(journal).unwrap(), checkpoint);
+}
+
+#[test]
+fn library_reports_missing_and_replaced_managed_bare_without_writes() {
+    let f = Fixture::new();
+    f.store
+        .confirm_clone(f.review(), &AtomicBool::new(false), |_| {})
+        .unwrap();
+    let bare = f.bare.join("api.git");
+    let retained = f.root().join("original");
+    let state = f.store.data_dir().join("state.json");
+    let catalog = fs::read(&state).unwrap();
+    let original_tip = git(&bare, &["rev-parse", "main"]);
+    let assert_issue = |asset: &str, kind: &str, path: &Path| {
+        let rows = serde_json::to_value(f.store.list_repositories().unwrap()).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], "api");
+        assert_eq!(rows[0]["issue"]["asset"], asset);
+        assert_eq!(rows[0]["issue"]["kind"], kind);
+        assert_eq!(rows[0]["issue"]["path"], serde_json::json!(path));
+    };
+
+    fs::rename(&bare, &retained).unwrap();
+    assert_issue("bare", "missing", &bare);
+    git(f.root(), &["clone", "--bare", "seed", "bare/api.git"]);
+    assert_issue("bare", "replaced", &bare);
+    assert_eq!(git(&bare, &["rev-parse", "main"]), original_tip);
+    fs::rename(&bare, f.root().join("replacement")).unwrap();
+    fs::rename(&retained, &bare).unwrap();
+
+    let moved_storage = f.root().join("storage-moved");
+    fs::rename(&f.bare, &moved_storage).unwrap();
+    assert_issue("storage", "missing", &f.bare);
+    fs::rename(moved_storage, &f.bare).unwrap();
+    let rows = serde_json::to_value(f.store.list_repositories().unwrap()).unwrap();
+    assert!(rows[0].get("issue").is_none());
+    assert_eq!(fs::read(state).unwrap(), catalog);
+    assert_eq!(git(&bare, &["rev-parse", "main"]), original_tip);
+    assert!(f.store.list_clone_operations().unwrap().is_empty());
+}
+
+#[test]
+fn clone_review_explains_an_unregistered_bare_destination_without_writes() {
+    let f = Fixture::new();
+    let storage = f.bare.canonicalize().unwrap();
+    let occupied = storage.join("api.git");
+    git(f.root(), &["clone", "--bare", "seed", "bare/api.git"]);
+    let tip = git(&occupied, &["rev-parse", "main"]);
+    let config = fs::read(occupied.join("config")).unwrap();
+    let state_path = f.store.data_dir().join("state.json");
+    let state = fs::read(&state_path).unwrap();
+
+    let error = f.store.review_clone(&f.source, "api").err().unwrap();
+    let message = error.to_string();
+    assert_eq!(error.code(), "clone_conflict");
+    assert!(
+        message.contains(occupied.to_string_lossy().as_ref()),
+        "{message}"
+    );
+    assert!(
+        message.contains("Unregistered bare repository"),
+        "{message}"
+    );
+    assert!(message.contains("Local folder"), "{message}");
+
+    let ordinary = storage.join("ordinary.git");
+    fs::create_dir(&ordinary).unwrap();
+    let error = f.store.review_clone(&f.source, "ordinary").err().unwrap();
+    let message = error.to_string();
+    assert_eq!(error.code(), "clone_conflict");
+    assert!(
+        message.contains(ordinary.to_string_lossy().as_ref()),
+        "{message}"
+    );
+    assert!(
+        !message.contains("Unregistered bare repository"),
+        "{message}"
+    );
+    assert_eq!(git(&occupied, &["rev-parse", "main"]), tip);
+    assert_eq!(fs::read(occupied.join("config")).unwrap(), config);
+    assert_eq!(fs::read(state_path).unwrap(), state);
+    assert!(f.store.list_repositories().unwrap().is_empty());
+    assert!(f.store.list_clone_operations().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn clone_review_uses_the_generic_conflict_for_linked_refs() {
+    let f = Fixture::new();
+    let occupied = f.bare.join("api.git");
+    git(f.root(), &["clone", "--bare", "seed", "bare/api.git"]);
+    let external_refs = f.root().join("external-refs");
+    let refs = occupied.join("refs");
+    fs::rename(&refs, &external_refs).unwrap();
+    std::os::unix::fs::symlink(&external_refs, &refs).unwrap();
+    let state_path = f.store.data_dir().join("state.json");
+    let state = fs::read(&state_path).unwrap();
+
+    let error = f.store.review_clone(&f.source, "api").unwrap_err();
+    assert_eq!(error.code(), "clone_conflict");
+    let message = error.to_string();
+    assert!(message.contains("occupied"), "{message}");
+    assert!(
+        !message.contains("Unregistered bare repository"),
+        "{message}"
+    );
+    assert_eq!(fs::read_link(refs).unwrap(), external_refs);
+    assert_eq!(fs::read(state_path).unwrap(), state);
+    assert!(f.store.list_clone_operations().unwrap().is_empty());
+}
+
+#[test]
 fn refuses_invalid_inputs_stale_reviews_and_an_occupied_destination() {
     let f = Fixture::new();
     assert!(f.store.review_clone(&f.source, "../escape").is_err());
@@ -130,12 +275,20 @@ fn refuses_invalid_inputs_stale_reviews_and_an_occupied_destination() {
             .is_err()
     );
     let review = f.review();
-    fs::create_dir(f.bare.join("api.git")).unwrap();
+    let occupied = f.bare.join("api.git");
+    fs::create_dir(&occupied).unwrap();
+    fs::write(occupied.join("keep"), "user data").unwrap();
+    let error = f
+        .store
+        .confirm_clone(review, &AtomicBool::new(false), |_| {})
+        .unwrap_err();
+    assert_eq!(error.code(), "clone_conflict");
     assert!(
-        f.store
-            .confirm_clone(review, &AtomicBool::new(false), |_| {})
-            .is_err()
+        error
+            .to_string()
+            .contains(occupied.to_string_lossy().as_ref())
     );
+    assert_eq!(fs::read(occupied.join("keep")).unwrap(), b"user data");
     assert!(f.store.list_clone_operations().unwrap().is_empty());
     assert!(f.store.list_repositories().unwrap().is_empty());
 }

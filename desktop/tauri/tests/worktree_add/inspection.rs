@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn workspace_status_observes_the_folder_before_streaming_worktree_rows() {
+    let f = Setup::new();
+    f.confirm(f.review("main"));
+    let mut listed_after_status_check = None;
+    let status = f
+        .store
+        .workspace_status_with_cancel(&f.id, &AtomicBool::new(false), |_| {
+            listed_after_status_check = f.store.list_workspaces().unwrap()[0]
+                .workspace
+                .folder_observation();
+        })
+        .unwrap();
+
+    let workspace = status.workspace.unwrap();
+    assert_eq!(workspace.folder, f.workspace);
+    assert!(workspace.folder_observation().unwrap() < listed_after_status_check.unwrap());
+}
+
+#[test]
 fn worktree_status_checks_both_the_registration_and_its_backlink() {
     let f = Setup::new();
     f.confirm(f.review("main"));
