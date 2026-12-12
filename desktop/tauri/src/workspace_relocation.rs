@@ -276,15 +276,18 @@ fn check_destination(
 }
 
 fn claimed_path_matches(path: &Path, selected: &OpenDirectory) -> bool {
-    if storage::paths_equal(path, &selected.path) {
-        return true;
-    }
     #[cfg(windows)]
-    return path.to_string_lossy().to_uppercase() == selected.path.to_string_lossy().to_uppercase()
-        && storage::open_directory(path)
-            .is_ok_and(|current| current.identity == selected.identity);
+    {
+        storage::paths_equal(path, &selected.path)
+            || (path.to_string_lossy().to_uppercase()
+                == selected.path.to_string_lossy().to_uppercase()
+                && storage::open_directory(path)
+                    .is_ok_and(|current| current.identity == selected.identity))
+    }
     #[cfg(not(windows))]
-    false
+    {
+        storage::paths_equal(path, &selected.path)
+    }
 }
 
 fn inspect_members(
