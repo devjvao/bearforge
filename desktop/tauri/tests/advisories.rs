@@ -674,18 +674,23 @@ fn non_utf8_advisory_does_not_discard_valid_ipc_rows() {
     let workspace = root.join("workspace");
     let id = register_workspace(&store, &workspace);
     git(&workspace, &["init", "-q", "valid"]);
-    git(&workspace, &["init", "-q", "renamed"]);
-    fs::rename(
-        workspace.join("renamed"),
+    git(&root, &["init", "-q", "renamed"]);
+    let has_non_utf8_child = match fs::rename(
+        root.join("renamed"),
         workspace.join(OsStr::from_bytes(b"non-utf8-\xff")),
-    )
-    .unwrap();
+    ) {
+        Ok(()) => true,
+        // Some filesystems reject non-UTF-8 names. The source stays outside
+        // the workspace so the valid checkout can still exercise IPC.
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => false,
+        Err(error) => panic!("could not prepare the non-UTF-8 checkout fixture: {error}"),
+    };
 
     let scan = store
         .scan_path_advisories(AdvisoryScope::Workspace(&id), &AtomicBool::new(false))
         .unwrap();
     let payload = serde_json::to_value(scan).expect("valid sibling must survive IPC");
-    assert_eq!(payload["inaccessible"], true);
+    assert_eq!(payload["inaccessible"], has_non_utf8_child);
     assert_eq!(payload["advisories"].as_array().unwrap().len(), 1);
     assert_eq!(
         payload["advisories"][0]["path"],
