@@ -178,11 +178,47 @@ fn advisory_scan_respects_case_distinct_folders_and_checkout_backlinks() {
         (
             vec![
                 (workspace.join("API"), AdvisoryKind::UnmanagedClone),
-                (linked, AdvisoryKind::UnmanagedLinkedWorktree),
+                (linked.clone(), AdvisoryKind::UnmanagedLinkedWorktree),
             ],
             vec![(storage.join("API.git"), AdvisoryKind::UnregisteredBare)],
         )
     );
+
+    // A verified registration under "worktrees" cannot stand in for a
+    // distinct parent named "WORKTREES" in the checkout's pointer.
+    if supports_distinct_case_names(&bare) {
+        fs::create_dir(bare.join("WORKTREES")).unwrap();
+        let pointer = linked.join(".git");
+        let original = fs::read_to_string(&pointer).unwrap();
+        let alternate = original
+            .replace("/worktrees/", "/WORKTREES/")
+            .replace("\\worktrees\\", "\\WORKTREES\\");
+        assert_ne!(alternate, original);
+        fs::write(&pointer, alternate).unwrap();
+        let scan = store
+            .scan_path_advisories(AdvisoryScope::Workspace(&id), &cancel)
+            .unwrap();
+        assert!(
+            scan.advisories.iter().all(|item| item.path != linked),
+            "{scan:?}"
+        );
+        fs::write(pointer, original).unwrap();
+    }
+
+    // The registration's common-directory pointer must resolve to the
+    // verified managed bare, even when both spellings are plausible.
+    let commondir = bare.join("worktrees/linked/commondir");
+    let original = fs::read(&commondir).unwrap();
+    fs::write(&commondir, "../../../API.git\n").unwrap();
+    let scan = store
+        .scan_path_advisories(AdvisoryScope::Workspace(&id), &cancel)
+        .unwrap();
+    assert!(scan.inaccessible, "{scan:?}");
+    assert!(
+        scan.advisories.iter().all(|item| item.path != linked),
+        "{scan:?}"
+    );
+    fs::write(commondir, original).unwrap();
 
     fs::rename(workspace.join("api"), root.join("retained-checkout")).unwrap();
     fs::write(workspace.join("api"), "ordinary file at the saved path").unwrap();
@@ -625,4 +661,104 @@ fn advisory_scans_infer_repository_mode_at_conventional_locations() {
     assert_eq!(bares.advisories.len(), 1, "{bares:?}");
     assert_eq!(bares.advisories[0].kind, AdvisoryKind::UnregisteredBare);
     assert_eq!(bares.advisories[0].path, bare);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_advisory_does_not_discard_valid_ipc_rows() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(root.join("data"));
+    let workspace = root.join("workspace");
+    let id = register_workspace(&store, &workspace);
+    git(&workspace, &["init", "-q", "valid"]);
+    git(&workspace, &["init", "-q", "renamed"]);
+    fs::rename(
+        workspace.join("renamed"),
+        workspace.join(OsStr::from_bytes(b"non-utf8-\xff")),
+    )
+    .unwrap();
+
+    let scan = store
+        .scan_path_advisories(AdvisoryScope::Workspace(&id), &AtomicBool::new(false))
+        .unwrap();
+    let payload = serde_json::to_value(scan).expect("valid sibling must survive IPC");
+    assert_eq!(payload["inaccessible"], true);
+    assert_eq!(payload["advisories"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        payload["advisories"][0]["path"],
+        serde_json::json!(workspace.join("valid"))
+    );
+}
+
+#[test]
+fn advisory_does_not_classify_an_unsupported_repository_format() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(root.join("data"));
+    let workspace = root.join("workspace");
+    let id = register_workspace(&store, &workspace);
+    git(&workspace, &["init", "-q", "invalid"]);
+    git(&workspace, &["init", "-q", "valid"]);
+    fs::write(
+        workspace.join("invalid/.git/config"),
+        "[core]\nrepositoryFormatVersion = 999\nbare = false\n",
+    )
+    .unwrap();
+
+    let scan = store
+        .scan_path_advisories(AdvisoryScope::Workspace(&id), &AtomicBool::new(false))
+        .unwrap();
+    assert!(scan.inaccessible);
+    assert_eq!(scan.advisories.len(), 1, "{scan:?}");
+    assert_eq!(scan.advisories[0].path, workspace.join("valid"));
+}
+
+#[test]
+fn separate_git_directory_cannot_cross_a_nested_workspace_boundary() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(root.join("data"));
+    let workspace = root.join("workspace");
+    let id = register_workspace(&store, &workspace);
+    let nested = workspace.join("nested");
+    register_workspace(&store, &nested);
+    git(&nested, &["init", "--bare", "-q", "claimed.git"]);
+    git(
+        &nested.join("claimed.git"),
+        &["config", "--unset", "core.bare"],
+    );
+    let outside = workspace.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join(".git"), "gitdir: ../nested/claimed.git\n").unwrap();
+
+    let scan = store
+        .scan_path_advisories(AdvisoryScope::Workspace(&id), &AtomicBool::new(false))
+        .unwrap();
+    assert!(scan.advisories.is_empty(), "{scan:?}");
+}
+
+#[test]
+fn incomplete_pending_claims_suppress_unmanaged_findings() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(root.join("data"));
+    let workspace = root.join("workspace");
+    let id = register_workspace(&store, &workspace);
+    git(&workspace, &["init", "-q", "unknown"]);
+    let pending = store.data_dir().join("operations/pending");
+    fs::create_dir_all(&pending).unwrap();
+    // A journal that cannot be opened might own a candidate destination.
+    fs::create_dir(pending.join("add.json")).unwrap();
+    for index in 0..260 {
+        fs::write(pending.join(format!("unverified-{index}")), []).unwrap();
+    }
+
+    let scan = store
+        .scan_path_advisories(AdvisoryScope::Workspace(&id), &AtomicBool::new(false))
+        .unwrap();
+    assert!(scan.capped);
+    assert!(scan.advisories.is_empty(), "{scan:?}");
 }

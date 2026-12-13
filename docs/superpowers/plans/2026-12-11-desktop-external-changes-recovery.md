@@ -296,6 +296,130 @@ Automatic checkout recreation is available on Windows, where the app holds the v
 
 - [x] Reject multiple origin values through the control-character check on Git’s NUL-delimited output. [OCR 56](https://github.com/devjvao/bearforge/pull/36#discussion_r4896563596)
 
+## Second OCR follow-up
+
+The second review opened 99 threads against the fixes from the first review. The entries below track each GitHub thread.
+
+### Advisory scans and presentation
+
+- [x] Invalidate advisory results after successful local mutations. [OCR review 2, item 1](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700479)
+- [x] Restore focus when the visible advisory panel loses Cancel. [OCR review 2, item 2](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700483)
+- [x] Keep the advisory live region mounted while idle. [OCR review 2, item 3](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700487)
+- [x] Suspend advisories during an active workspace status refresh. [OCR review 2, item 7](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700503)
+- [x] Keep advisory progress, empty states, and errors reachable on small windows. [OCR review 2, item 19](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700538)
+- [x] Enumerate the verified advisory directory on Unix. [OCR review 2, item 28](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700561)
+- [x] Keep serializable advisory rows when a child name is unsupported. [OCR review 2, item 29](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700563)
+- [x] Recognize a renamed bare suffix when the saved path still names it. [OCR review 2, item 30](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700566)
+- [x] Classify pending ownership only from complete evidence. [OCR review 2, item 31](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700567)
+- [x] Claim each advisory and backup request once. [OCR review 2, item 52](https://github.com/devjvao/bearforge/pull/36#discussion_r4897704262)
+- [x] Recognize a bare repository with inferred configuration. [OCR review 2, item 55](https://github.com/devjvao/bearforge/pull/36#discussion_r4897704677)
+- [x] Include active worktree config in managed-origin verification. [OCR review 2, item 56](https://github.com/devjvao/bearforge/pull/36#discussion_r4897704810)
+- [x] Keep advisory discovery out of separately registered workspaces. [OCR review 2, item 57](https://github.com/devjvao/bearforge/pull/36#discussion_r4897704963)
+- [x] Verify the linked checkout's effective root. [OCR review 2, item 58](https://github.com/devjvao/bearforge/pull/36#discussion_r4897705140)
+- [x] Read linked HEAD from the correct ref backend. [OCR review 2, item 59](https://github.com/devjvao/bearforge/pull/36#discussion_r4897705340)
+- [x] Verify the actual worktree admin directory on case-sensitive Windows. [OCR review 2, item 61](https://github.com/devjvao/bearforge/pull/36#discussion_r4897705754)
+- [x] Verify common-directory identity for linked checkouts. [OCR review 2, item 62](https://github.com/devjvao/bearforge/pull/36#discussion_r4897705924)
+- [x] Compare aliased origins by directory identity. [OCR review 2, item 63](https://github.com/devjvao/bearforge/pull/36#discussion_r4897706097)
+- [x] Validate the repository format and extensions. [OCR review 2, item 64](https://github.com/devjvao/bearforge/pull/36#discussion_r4897706266)
+- [x] Keep valid advisory siblings when serializing results. [OCR review 2, item 85](https://github.com/devjvao/bearforge/pull/36#discussion_r4897710457)
+
+### Workspace and repository observations
+
+- [x] Keep recovery actions disabled after a partial status failure. [OCR review 2, item 6](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700499)
+- [x] Withhold PR branch comparisons for an unavailable workspace. [OCR review 2, item 8](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700505)
+- [x] Preserve warnings independent of the storage banner. [OCR review 2, item 9](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700510)
+- [x] Mark the status observation immediately before Git reads the branch. [OCR review 2, item 16](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700531)
+- [x] Use an authoritative storage root observation in the Library. [OCR review 2, item 17](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700534)
+- [x] Invalidate obsolete reassignment reviews after catalog refresh. [OCR review 2, item 18](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700536)
+- [x] Clear recent attention when the recorded folder changes. [OCR review 2, item 20](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700540)
+- [x] Scan the relocated folder before displaying a completed status. [OCR review 2, item 21](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700543)
+- [x] Clear obsolete folder errors independently of status failures. [OCR review 2, item 22](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700548)
+- [x] Order streamed rows against the native folder observation. [OCR review 2, item 23](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700549)
+- [x] Use the observed registry path when the new folder is unavailable. [OCR review 2, item 24](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700552)
+- [x] Order managed picker results in native code. [OCR review 2, item 25](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700556)
+- [x] Refuse to open an older verified result after a newer folder diagnosis. [OCR review 2, item 26](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700557)
+- [x] Ignore a failed open superseded by a healthy observation. [OCR review 2, item 27](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700559)
+- [x] Use equivalent read permissions in the Windows storage preflight. [OCR review 2, item 32](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700573)
+- [x] Verify the saved storage path after a successful permission probe. [OCR review 2, item 33](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700575)
+- [x] Recheck a bare repository opened as a storage child. [OCR review 2, item 34](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700576)
+- [x] Reject invalid Git configuration in registered bare metadata. [OCR review 2, item 35](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700581)
+- [x] Include an observation in the managed-folder IPC result. [OCR review 2, item 82](https://github.com/devjvao/bearforge/pull/36#discussion_r4897709989)
+- [x] Preserve registry I/O codes and keep backup review available. [OCR review 2, item 83](https://github.com/devjvao/bearforge/pull/36#discussion_r4897710136)
+- [x] Carry the verified folder observation with streamed status. [OCR review 2, item 84](https://github.com/devjvao/bearforge/pull/36#discussion_r4897710295)
+- [x] Treat a saved checkout symlink as occupied. [OCR review 2, item 89](https://github.com/devjvao/bearforge/pull/36#discussion_r4897711020)
+
+### Recovery reviews and controls
+
+- [x] Keep a reviewed repair until the shared operation can start. [OCR review 2, item 4](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700494)
+- [x] Preserve navigation when delayed repair reads finish. [OCR review 2, item 5](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700497)
+- [x] Reserve repair review requests before async dispatch. [OCR review 2, item 10](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700515)
+- [x] Distinguish explicit detached registrations from incomplete evidence. [OCR review 2, item 11](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700519)
+- [x] Acknowledge Pause only for a registered native operation. [OCR review 2, item 12](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700521)
+- [x] Simplify the import subject formatting. [OCR review 2, item 13](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700522)
+- [x] Preserve a newer checkout selection and filter. [OCR review 2, item 14](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700525)
+- [x] Refresh the affected workspace immediately after repair. [OCR review 2, item 15](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700527)
+- [x] Cancel native review probes on dismissal or replacement. [OCR review 2, item 50](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700620)
+- [x] Prevent Pause from being lost before native repair registration. [OCR review 2, item 51](https://github.com/devjvao/bearforge/pull/36#discussion_r4897704101)
+- [x] Handle an unrepresentable backup picker path at the IPC boundary. [OCR review 2, item 53](https://github.com/devjvao/bearforge/pull/36#discussion_r4897704377)
+- [x] Expose recovery registration types to library consumers. [OCR review 2, item 81](https://github.com/devjvao/bearforge/pull/36#discussion_r4897709831)
+
+### Checkout viability, writes and verification
+
+- [x] Check the exact loose ref Git will resolve for recovery. [OCR review 2, item 36](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700585)
+- [x] Compare stale registrations using the verified checkout path. [OCR review 2, item 37](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700587)
+- [x] Check branch aliases across saved workspace claims. [OCR review 2, item 38](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700591)
+- [x] Check ref aliases in in-progress Git operations. [OCR review 2, item 39](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700594)
+- [x] Review checkout names that Git for Windows cannot materialize. [OCR review 2, item 40](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700596)
+- [x] Keep a failed case-sensitivity probe out of the workspace. [OCR review 2, item 43](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700602)
+- [x] Keep checkout writes bound to verified Git configuration. [OCR review 2, item 46](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700607)
+- [x] Preserve files added independently to the reserved checkout. [OCR review 2, item 47](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700610)
+- [x] Bind recovery to the reviewed branch and commit. [OCR review 2, item 48](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700614)
+- [x] Keep the Git worktree administration directory bound during writes. [OCR review 2, item 49](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700617)
+- [x] Bind the recovery writer to the validated repository metadata. [OCR review 2, item 65](https://github.com/devjvao/bearforge/pull/36#discussion_r4897706429)
+- [x] Preserve errors from Git branch-name validation. [OCR review 2, item 72](https://github.com/devjvao/bearforge/pull/36#discussion_r4897707886)
+- [x] Check that reachable objects can be read. [OCR review 2, item 73](https://github.com/devjvao/bearforge/pull/36#discussion_r4897708074)
+- [x] Pin the configuration and administration paths during Windows recovery. [OCR review 2, item 74](https://github.com/devjvao/bearforge/pull/36#discussion_r4897708293)
+- [x] Establish configuration trust before live relocation probes. [OCR review 2, item 75](https://github.com/devjvao/bearforge/pull/36#discussion_r4897708575)
+- [x] Avoid touching the shared index during relocation review. [OCR review 2, item 76](https://github.com/devjvao/bearforge/pull/36#discussion_r4897708780)
+- [x] Distinguish index differences from failed comparisons. [OCR review 2, item 77](https://github.com/devjvao/bearforge/pull/36#discussion_r4897709017)
+- [x] Keep sparse checkout from producing unverifiable recovery output. [OCR review 2, item 78](https://github.com/devjvao/bearforge/pull/36#discussion_r4897709214)
+- [x] Ignore untracked files during tracked checkout verification. [OCR review 2, item 79](https://github.com/devjvao/bearforge/pull/36#discussion_r4897709459)
+- [x] Check Windows flush capability before creating a checkout. [OCR review 2, item 80](https://github.com/devjvao/bearforge/pull/36#discussion_r4897709647)
+
+### Journal identity and durability
+
+- [x] Only offer Resume for the original application directory. [OCR review 2, item 41](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700598)
+- [x] Allow unrelated worktree HEADs to advance during verification. [OCR review 2, item 42](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700601)
+- [x] Retire a no-effect recovery when the checkout folder is restored. [OCR review 2, item 44](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700605)
+- [x] Journal the staging name before creating the reservation. [OCR review 2, item 45](https://github.com/devjvao/bearforge/pull/36#discussion_r4897700606)
+- [x] Verify missing pending-directory observations before returning. [OCR review 2, item 86](https://github.com/devjvao/bearforge/pull/36#discussion_r4897710590)
+- [x] Compare the previous checkpoint at publication and removal. [OCR review 2, item 87](https://github.com/devjvao/bearforge/pull/36#discussion_r4897710741)
+- [x] Publish Windows checkpoints with a write-through rename. [OCR review 2, item 88](https://github.com/devjvao/bearforge/pull/36#discussion_r4897710878)
+
+### Git process supervision and clone verification
+
+- [x] Bound Git output capture after the lead process exits. [OCR review 2, item 54](https://github.com/devjvao/bearforge/pull/36#discussion_r4897704506)
+- [x] Require exact moved origin spelling or verified physical identity. [OCR review 2, item 66](https://github.com/devjvao/bearforge/pull/36#discussion_r4897706591)
+- [x] Bound local origin path handling and allocation. [OCR review 2, item 67](https://github.com/devjvao/bearforge/pull/36#discussion_r4897706787)
+- [x] Wait for all supervised Git writes to stop before returning success. [OCR review 2, item 68](https://github.com/devjvao/bearforge/pull/36#discussion_r4897707075)
+- [x] Keep the Windows job available to confirm a timed-out write stopped. [OCR review 2, item 69](https://github.com/devjvao/bearforge/pull/36#discussion_r4897707217)
+- [x] Document the safety assumptions of the job accounting call. [OCR review 2, item 70](https://github.com/devjvao/bearforge/pull/36#discussion_r4897707484)
+- [x] Order Pause against the final launch decision. [OCR review 2, item 71](https://github.com/devjvao/bearforge/pull/36#discussion_r4897707655)
+
+### Backup evidence and restore guidance
+
+- [x] Bound private index snapshot work. [OCR review 2, item 60](https://github.com/devjvao/bearforge/pull/36#discussion_r4897705549)
+- [x] Retain the verified storage handle through backup review. [OCR review 2, item 90](https://github.com/devjvao/bearforge/pull/36#discussion_r4897711171)
+- [x] Read the registry backup through its verified parent handle. [OCR review 2, item 91](https://github.com/devjvao/bearforge/pull/36#discussion_r4897711338)
+- [x] Account for unexamined directories before moving storage. [OCR review 2, item 92](https://github.com/devjvao/bearforge/pull/36#discussion_r4897711465)
+- [x] Cache successful object checks for repeated member tips. [OCR review 2, item 93](https://github.com/devjvao/bearforge/pull/36#discussion_r4897711615)
+- [x] Find surviving registrations for workspaces missing from the registry backup. [OCR review 2, item 94](https://github.com/devjvao/bearforge/pull/36#discussion_r4897711750)
+- [x] Require a fresh manual check before moving reviewed folders. [OCR review 2, item 95](https://github.com/devjvao/bearforge/pull/36#discussion_r4897711901)
+- [x] Make the scope of backup ref and object checks explicit. [OCR review 2, item 96](https://github.com/devjvao/bearforge/pull/36#discussion_r4897712080)
+- [x] Check linked worktree config for external dependencies. [OCR review 2, item 97](https://github.com/devjvao/bearforge/pull/36#discussion_r4897712248)
+- [x] Check staged index objects independently of branch connectivity. [OCR review 2, item 98](https://github.com/devjvao/bearforge/pull/36#discussion_r4897712452)
+- [x] Inspect optional main and worktree reflogs for links. [OCR review 2, item 99](https://github.com/devjvao/bearforge/pull/36#discussion_r4897712601)
+
 ## Validation
 
 Use throwaway roots and local Git fixtures. The automated paths are the Rust integration suites, the controller tests in `desktop/tauri/tests/*.mjs`, and a native Windows smoke run with a dedicated Tauri app data directory. Before each prospective fix, add a case that reproduces the current gap. Keep native checks for list, open, refresh, occupancy, recovery entry points and restore behavior. Re-run the native test/build matrix before shipping filesystem changes to Linux or macOS.

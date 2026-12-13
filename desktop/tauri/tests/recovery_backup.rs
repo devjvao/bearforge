@@ -371,6 +371,139 @@ fn registry_backup_flags_an_existing_registration_without_membership() {
 }
 
 #[test]
+fn registry_backup_flags_registration_from_omitted_workspace() {
+    let f = Fixture::new();
+    let active = f.store.data_dir().join("state.json");
+    let mut backup: Value = serde_json::from_slice(&fs::read(&active).unwrap()).unwrap();
+    assert!(
+        backup["workspaces"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&f.workspace)
+            .is_some()
+    );
+    let path = f.root.join("old-registry.json");
+    fs::write(&path, serde_json::to_vec(&backup).unwrap()).unwrap();
+    fs::write(&active, b"{unreadable registry").unwrap();
+
+    let review = serde_json::to_value(f.store.review_registry_backup(&path).unwrap()).unwrap();
+    assert_eq!(review["members"], json!([]));
+    let blockers = review["repositories"][0]["blockers"].as_array().unwrap();
+    assert!(
+        blockers.iter().any(|message| message
+            .as_str()
+            .unwrap()
+            .contains("no saved workspace membership")),
+        "{review:?}"
+    );
+    assert_eq!(fs::read(&active).unwrap(), b"{unreadable registry");
+}
+
+#[test]
+fn moved_storage_requires_separate_review_for_nested_directories() {
+    let f = Fixture::new();
+    let archive = f.storage.join("archive");
+    fs::create_dir(&archive).unwrap();
+    git(
+        &f.root,
+        &[
+            "clone",
+            "--bare",
+            "offline-source",
+            "original-parent/storage/archive/team.git",
+        ],
+    );
+    git(
+        &archive.join("team.git"),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "../../../../archive-checkout",
+            "main",
+        ],
+    );
+    let moved = f.root.join("moved-storage");
+    fs::rename(&f.storage, &moved).unwrap();
+
+    let review = serde_json::to_value(f.store.review_storage_backup(&moved).unwrap()).unwrap();
+    let blockers = review["blockers"].as_array().unwrap();
+    assert!(
+        blockers
+            .iter()
+            .any(|message| message.as_str().unwrap().contains("archive")),
+        "{review:?}"
+    );
+}
+
+#[test]
+fn backup_review_checks_an_active_linked_worktree_config() {
+    let f = Fixture::new();
+    let bare = f.storage.join("api.git");
+    git(&bare, &["config", "extensions.worktreeConfig", "true"]);
+    let admin = bare.join("worktrees/api");
+    let before = b"[include]\npath = outside-config\n";
+    fs::write(admin.join("config.worktree"), before).unwrap();
+    let review =
+        serde_json::to_value(f.store.review_repository_backup("api", &bare).unwrap()).unwrap();
+    assert!(
+        review["members"][0]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message.as_str().unwrap().contains("config includes")),
+        "{review:?}"
+    );
+    assert_eq!(fs::read(admin.join("config.worktree")).unwrap(), before);
+}
+
+#[test]
+fn backup_review_checks_staged_only_objects() {
+    let f = Fixture::new();
+    let bare = f.storage.join("api.git");
+    fs::write(f.checkout.join("staged.txt"), b"staged-only contents").unwrap();
+    git(&f.checkout, &["add", "staged.txt"]);
+    let oid = git(&f.checkout, &["rev-parse", ":staged.txt"]);
+    let object = bare.join("objects").join(&oid[..2]).join(&oid[2..]);
+    fs::rename(object, f.root.join("preserved-object")).unwrap();
+    let index = bare.join("worktrees/api/index");
+    let previous_index = fs::read(&index).unwrap();
+
+    let review =
+        serde_json::to_value(f.store.review_repository_backup("api", &bare).unwrap()).unwrap();
+    assert!(
+        review["members"][0]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message
+                .as_str()
+                .unwrap()
+                .contains("objects referenced by the index")),
+        "{review:?}"
+    );
+    assert_eq!(fs::read(index).unwrap(), previous_index);
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_review_does_not_recommend_moving_linked_reflogs() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    let bare = f.storage.join("api.git");
+    let logs = bare.join("logs");
+    let retained = bare.join("retained-logs");
+    if logs.exists() {
+        fs::rename(&logs, &retained).unwrap();
+    } else {
+        fs::create_dir(&retained).unwrap();
+    }
+    symlink(&retained, &logs).unwrap();
+    assert_repository_blocked(&f, &bare, "reflog");
+}
+
+#[test]
 fn moved_backup_reports_a_different_origin_without_showing_the_url() {
     let f = Fixture::new();
     let moved = f.root.join("moved-bare");
@@ -398,6 +531,63 @@ fn moved_backup_reports_a_different_origin_without_showing_the_url() {
         "{review:?}"
     );
     assert!(!review.to_string().contains("private-external-origin"));
+}
+
+#[test]
+fn catalog_checks_invalid_bare_config_and_mode() {
+    let f = Fixture::new();
+    let bare = f.storage.join("api.git");
+    let path = bare.join("config");
+    let before = fs::read(&path).unwrap();
+    for config in [
+        b"unparseable config [".as_slice(),
+        b"[core]\nbare = false\n",
+    ] {
+        fs::write(&path, config).unwrap();
+        let rows = serde_json::to_value(f.store.list_repositories().unwrap()).unwrap();
+        assert_eq!(rows[0]["issue"]["kind"], "invalid_git", "{rows:?}");
+        assert_eq!(fs::read(&path).unwrap(), config);
+    }
+    fs::write(&path, before).unwrap();
+    let rows = serde_json::to_value(f.store.list_repositories().unwrap()).unwrap();
+    assert!(rows[0]["issue"].is_null(), "{rows:?}");
+}
+
+#[test]
+fn managed_bare_advisory_infers_mode_and_checks_active_worktree_origins() {
+    use bearforge_tauri::{AdvisoryKind, AdvisoryScope};
+
+    let f = Fixture::new();
+    let bare = f.storage.join("api.git");
+    git(&bare, &["config", "--unset", "core.bare"]);
+    let scan = || {
+        f.store
+            .scan_path_advisories(AdvisoryScope::Storage, &AtomicBool::new(false))
+            .unwrap()
+    };
+    let matching = scan();
+    assert!(!matching.inaccessible, "{matching:?}");
+    assert!(matching.advisories.is_empty(), "{matching:?}");
+
+    git(&bare, &["config", "extensions.worktreeConfig", "true"]);
+    fs::write(
+        bare.join("config.worktree"),
+        b"[remote \"origin\"]\nurl = https://example.invalid/alternate\n",
+    )
+    .unwrap();
+    let changed = scan();
+    assert!(!changed.inaccessible, "{changed:?}");
+    assert_eq!(changed.advisories.len(), 1, "{changed:?}");
+    assert_eq!(changed.advisories[0].kind, AdvisoryKind::OriginChanged);
+
+    fs::write(
+        bare.join("config.worktree"),
+        b"[include]\npath = unknown-origin.gitconfig\n",
+    )
+    .unwrap();
+    let uncertain = scan();
+    assert!(uncertain.inaccessible, "{uncertain:?}");
+    assert!(uncertain.advisories.is_empty(), "{uncertain:?}");
 }
 
 #[test]

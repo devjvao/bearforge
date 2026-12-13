@@ -6,7 +6,7 @@ mod windows;
 pub(crate) use windows::{entry_identity, publish_directory, remove_empty_directory};
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
     io,
     path::{Component, Path, PathBuf},
@@ -43,6 +43,29 @@ impl OpenDirectory {
         open_directory(&self.path).is_ok_and(|current| {
             current.identity == self.identity && paths_equal(&current.path, &self.path)
         })
+    }
+
+    pub(crate) fn entry_names(
+        &self,
+    ) -> io::Result<impl Iterator<Item = io::Result<OsString>> + use<>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            Ok(
+                rustix::fs::Dir::read_from(self.handle())?.filter_map(|entry| match entry {
+                    Ok(entry) => {
+                        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+                        (name != "." && name != "..").then(|| Ok(name.to_owned()))
+                    }
+                    Err(error) => Some(Err(error.into())),
+                }),
+            )
+        }
+        #[cfg(windows)]
+        {
+            Ok(fs::read_dir(&self.path)?.map(|entry| entry.map(|entry| entry.file_name())))
+        }
     }
 
     pub(crate) fn open_child(&self, name: &OsStr) -> io::Result<Self> {

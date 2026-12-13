@@ -211,6 +211,228 @@ fn recreation_review_respects_loose_ref_case_aliases_on_the_repository_filesyste
         "{:?}",
         summary.blockers
     );
+
+    fs::write(
+        f.bare.join("worktrees/external/HEAD"),
+        format!("{}\n", f.head),
+    )
+    .unwrap();
+    let rebase = f.bare.join("worktrees/external/rebase-merge");
+    fs::create_dir(&rebase).unwrap();
+    fs::write(rebase.join("head-name"), b"refs/heads/MAIN\n").unwrap();
+    let review = f
+        .store
+        .review_checkout_recovery(&f.workspace_id, "api")
+        .unwrap();
+    assert!(
+        review
+            .summary()
+            .registrations
+            .iter()
+            .any(|row| row.detached)
+    );
+    assert_eq!(
+        review
+            .summary()
+            .blockers
+            .iter()
+            .any(|reason| reason.contains("in-progress Git operation")),
+        aliases
+    );
+
+    let other = f.root.join("other-workspace");
+    fs::create_dir(&other).unwrap();
+    let FolderInspection::Empty(folder) = f.store.inspect_folder(&other).unwrap() else {
+        panic!("expected an empty workspace candidate");
+    };
+    let other = f.store.create_workspace(folder).unwrap();
+    let registry = f.store.data_dir().join("state.json");
+    let mut contents: serde_json::Value =
+        serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    contents["workspaces"][&other.id]["members"]["api"] = serde_json::json!({"branch":"MAIN"});
+    fs::write(registry, serde_json::to_vec(&contents).unwrap()).unwrap();
+    let review = f
+        .store
+        .review_checkout_recovery(&f.workspace_id, "api")
+        .unwrap();
+    assert_eq!(
+        review
+            .summary()
+            .blockers
+            .iter()
+            .any(|reason| reason.contains("also reserves this branch")),
+        aliases
+    );
+}
+
+#[test]
+fn recreation_rejects_a_mismatched_direct_and_enumerated_branch_tip() {
+    let f = Fixture::new();
+    git(&f.bare, &["worktree", "remove", "../../workspace/api"]);
+    git(&f.bare, &["pack-refs", "--all"]);
+    let previous = git(&f.bare, &["rev-parse", "main^"]);
+    let refs = f.bare.join("refs/heads");
+    fs::create_dir_all(&refs).unwrap();
+    fs::write(refs.join("MAIN"), format!("{previous}\n")).unwrap();
+
+    let direct = git(&f.bare, &["rev-parse", "--verify", "refs/heads/main"]);
+    let review = f
+        .store
+        .review_checkout_recovery(&f.workspace_id, "api")
+        .unwrap();
+    if direct == f.head {
+        assert_eq!(review.summary().expected_head.as_ref(), Some(&f.head));
+    } else {
+        assert!(review.summary().expected_head.is_none());
+        assert!(
+            review
+                .summary()
+                .blockers
+                .iter()
+                .any(|reason| reason.contains("different commit"))
+        );
+    }
+    assert!(!f.checkout.exists());
+    assert!(f.store.list_checkout_recoveries().unwrap().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn recreation_retires_only_the_record_when_its_early_destination_or_stage_is_occupied() {
+    for (phase, existing_stage) in [
+        ("Reserving checkout directory", false),
+        ("Creating the checkout reservation", true),
+    ] {
+        let f = Fixture::new();
+        git(&f.bare, &["worktree", "remove", "../../workspace/api"]);
+        let review = f
+            .store
+            .review_checkout_recovery(&f.workspace_id, "api")
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let error = f
+            .store
+            .confirm_checkout_recovery(review, &cancel, |progress| {
+                if phase == progress {
+                    cancel.store(true, Ordering::Release);
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), "checkout_recovery_cancelled", "{error}");
+        let operation = f.store.list_checkout_recoveries().unwrap().remove(0);
+        let occupied = if existing_stage {
+            f.checkout
+                .parent()
+                .unwrap()
+                .join(format!(".bearforge-recreate-{}-stage", operation.id))
+        } else {
+            f.checkout.clone()
+        };
+        fs::create_dir(&occupied).unwrap();
+        fs::write(occupied.join("keep"), b"preserve").unwrap();
+        let error = f
+            .store
+            .resume_checkout_recovery(&operation.id, &AtomicBool::new(false), |_| {})
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Recovery was released"),
+            "{error}"
+        );
+        assert!(f.store.list_checkout_recoveries().unwrap().is_empty());
+        assert_eq!(fs::read(occupied.join("keep")).unwrap(), b"preserve");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn recreation_pins_configuration_and_registrations_and_checks_out_the_full_tree() {
+    let f = Fixture::new();
+    git(&f.bare, &["worktree", "remove", "../../workspace/api"]);
+    git(&f.bare, &["config", "core.sparseCheckout", "true"]);
+    fs::create_dir_all(f.bare.join("info")).unwrap();
+    fs::write(
+        f.bare.join("info/sparse-checkout"),
+        b"/not-the-tracked-file\n",
+    )
+    .unwrap();
+    let config_path = f.bare.join("config");
+    let original = fs::read(&config_path).unwrap();
+    let review = f
+        .store
+        .review_checkout_recovery(&f.workspace_id, "api")
+        .unwrap();
+    let reached = std::cell::Cell::new(false);
+    f.store
+        .confirm_checkout_recovery(review, &AtomicBool::new(false), |progress| {
+            if progress == "Protecting checkout configuration" {
+                reached.set(true);
+                assert!(
+                    fs::OpenOptions::new()
+                        .append(true)
+                        .open(&config_path)
+                        .is_err()
+                );
+                assert!(
+                    fs::rename(f.bare.join("worktrees"), f.bare.join("replaced-worktrees"))
+                        .is_err()
+                );
+            }
+        })
+        .unwrap();
+    assert!(reached.get());
+    assert_eq!(fs::read(&config_path).unwrap(), original);
+    assert_eq!(fs::read(f.checkout.join("tracked")).unwrap(), b"seed");
+    assert_eq!(
+        git(&f.checkout, &["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn recreation_keeps_a_file_created_during_checkout_and_does_not_attach_a_moved_branch() {
+    for add_collision in [true, false] {
+        let f = Fixture::new();
+        git(&f.bare, &["worktree", "remove", "../../workspace/api"]);
+        let previous = git(&f.bare, &["rev-parse", "main^"]);
+        let review = f
+            .store
+            .review_checkout_recovery(&f.workspace_id, "api")
+            .unwrap();
+        let reached = std::cell::Cell::new(false);
+        let error = f
+            .store
+            .confirm_checkout_recovery(review, &AtomicBool::new(false), |progress| {
+                if progress == "Materializing the reviewed commit" {
+                    reached.set(true);
+                    if add_collision {
+                        fs::write(f.checkout.join("tracked"), b"user work").unwrap();
+                    } else {
+                        git(&f.bare, &["update-ref", "refs/heads/main", &previous]);
+                    }
+                }
+            })
+            .unwrap_err();
+        assert!(reached.get(), "{error}");
+        assert_eq!(
+            git(&f.checkout, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "HEAD"
+        );
+        assert_eq!(git(&f.checkout, &["rev-parse", "HEAD"]), f.head);
+        assert_eq!(
+            fs::read(f.checkout.join("tracked")).unwrap(),
+            if add_collision {
+                b"user work".as_slice()
+            } else {
+                b"seed"
+            }
+        );
+        assert_eq!(
+            git(&f.bare, &["rev-parse", "main"]),
+            if add_collision { f.head } else { previous }
+        );
+        assert_eq!(f.store.list_checkout_recoveries().unwrap().len(), 1);
+    }
 }
 
 #[test]
@@ -558,7 +780,7 @@ fn unix_keeps_early_checkout_recovery_records_inspectable_without_resuming_write
         assert_eq!(operations.len(), 1);
         let operation = &operations[0];
         assert!(!operation.can_resume);
-        assert!(operation.detail.contains("original checkout"));
+        assert!(operation.detail.contains("original app-data"));
         assert_eq!(operation.destination.as_deref(), Some(checkout.as_path()));
         let error = store
             .resume_checkout_recovery(id, &cancel, |_| panic!("blocked record advanced"))
@@ -738,6 +960,22 @@ fn recreation_keeps_its_reservation_and_resumes_without_replacing_user_files() {
             .unwrap_err();
         assert_eq!(err.code(), "checkout_recovery_cancelled", "{label}: {err}");
         assert_eq!(git(&f.checkout, &["rev-parse", "HEAD"]), f.head);
+        if label == "Verifying the recreated checkout" {
+            git(
+                &independent,
+                &[
+                    "-c",
+                    "user.name=Recovery fixture",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "independent work during verification",
+                ],
+            );
+            fs::write(f.checkout.join("new-work"), "preserve").unwrap();
+        }
     }
     for worktree in [&f.checkout, &independent] {
         git(
@@ -868,4 +1106,59 @@ fn recreation_resolves_case_collisions_before_publishing_its_reservation() {
     assert!(reservation.is_dir());
     assert!(fs::read_dir(&reservation).unwrap().next().is_none());
     assert!(!journal.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn recreation_rejects_reserved_windows_device_paths_before_reserving() {
+    let f = Fixture::new();
+    git(&f.bare, &["worktree", "remove", "../../workspace/api"]);
+    let blob = git(&f.bare, &["rev-parse", "main:tracked"]);
+    let mut raw_tree = b"100644 aux.txt\0".to_vec();
+    for offset in (0..blob.len()).step_by(2) {
+        raw_tree.push(u8::from_str_radix(&blob[offset..offset + 2], 16).unwrap());
+    }
+    let source = tempfile::NamedTempFile::new_in(&f.bare).unwrap();
+    fs::write(source.path(), raw_tree).unwrap();
+    let tree = git(
+        &f.bare,
+        &[
+            "hash-object",
+            "--literally",
+            "-w",
+            "-t",
+            "tree",
+            source.path().file_name().unwrap().to_str().unwrap(),
+        ],
+    );
+    let head = git(
+        &f.bare,
+        &[
+            "-c",
+            "user.name=Recovery fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit-tree",
+            &tree,
+            "-p",
+            &f.head,
+            "-m",
+            "contains a Windows device name",
+        ],
+    );
+    git(&f.bare, &["update-ref", "refs/heads/main", &head]);
+    let review = f
+        .store
+        .review_checkout_recovery(&f.workspace_id, "api")
+        .unwrap();
+    assert!(
+        review
+            .summary()
+            .blockers
+            .iter()
+            .any(|reason| reason.contains("aux.txt") && reason.contains("Windows"))
+    );
+    assert!(!review.can_confirm());
+    assert!(!f.checkout.exists());
+    assert!(f.store.list_checkout_recoveries().unwrap().is_empty());
 }

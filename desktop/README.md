@@ -89,6 +89,8 @@ Run these commands in PowerShell from the repository root.
 
 Install stable Rust and the [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/), including WebView2. Cloning, adding worktrees and inspecting member status require Git 2.40 or later on `PATH`.
 
+Automatic recreation of a missing checkout on Windows requires Git 2.46 or later. Bearforge uses one Git ref transaction to verify the reviewed branch tip and attach the recreated checkout.
+
 ```powershell
 cargo build --locked --release --manifest-path desktop/tauri/Cargo.toml --target-dir bin/tauri
 .\bin\tauri\release\bearforge-tauri.exe

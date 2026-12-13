@@ -8,6 +8,7 @@ use crate::storage::OpenDirectory;
 
 const OBJECT_STORE: &str = "The selected Git object store contains linked or unreadable paths. Verify a self-contained backup before restoring it.";
 const REF_STORE: &str = "The selected Git ref store contains linked or unreadable paths. Verify a self-contained backup before restoring it.";
+const REFLOG_STORE: &str = "The selected Git reflog store contains linked or unreadable paths. Verify a self-contained backup before restoring it.";
 
 pub(super) fn verify_stores(
     bare: &OpenDirectory,
@@ -23,12 +24,34 @@ pub(super) fn verify_stores(
                 return Err(REF_STORE.into());
             }
             verify_child_tree(bare, "refs", cancel).map_err(|_| REF_STORE)?;
+            verify_reflogs(bare, cancel).map_err(|_| REFLOG_STORE)?;
         }
         Some("reftable") => verify_reftable(bare, cancel).map_err(|_| REF_STORE)?,
         Some(_) => return Err("The selected repository uses an unverified Git ref store.".into()),
     }
     bare.verify_location()
         .map_err(|_| "The selected bare repository changed during review.".into())
+}
+
+fn verify_reflogs(bare: &OpenDirectory, cancel: &AtomicBool) -> io::Result<()> {
+    let optional_logs = |directory: &OpenDirectory| match directory.open_child(OsStr::new("logs")) {
+        Ok(logs) => verify_tree(logs, cancel),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    };
+    optional_logs(bare)?;
+    let worktrees = match bare.open_child(OsStr::new("worktrees")) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for name in worktrees.entry_names()? {
+        check_cancel(cancel)?;
+        let admin = worktrees.open_child(&name?)?;
+        optional_logs(&admin)?;
+        admin.verify_location()?;
+    }
+    worktrees.verify_location()
 }
 
 fn verify_object_store(bare: &OpenDirectory, cancel: &AtomicBool) -> Result<(), String> {

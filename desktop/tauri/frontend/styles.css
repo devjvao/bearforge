@@ -493,7 +493,7 @@ wa-button.primary:not([disabled]):hover::part(button), .button.button-primary:no
 .storage-details .notice { margin-top: 10px; }
 .advisory-panel { margin-top: var(--section-gap); }
 .advisory-content { min-height: 0; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
-.advisory-content:not(:has(> :not([hidden]))) { display: none; }
+.advisory-content:not(:has(> :not([hidden], :empty))) { padding-block: 0; }
 .advisory-content > p, .advisory-rows p { margin: 0; }
 .advisory-rows { list-style: none; padding: 0; margin: 0; }
 .advisory-rows > li { display: grid; gap: 4px; padding: 10px 0; border-top: 1px solid var(--border); }
@@ -526,9 +526,13 @@ wa-button.primary:not([disabled]):hover::part(button), .button.button-primary:no
 
 @media (max-height: 560px) {
   #repositories-view > #storage-advisories { flex: none; }
-  .content.catalog-page:has(#storage-advisory-rows:not([hidden])) { overflow-y: auto; }
-  #repositories-view:has(#storage-advisory-rows:not([hidden])) { flex: none; }
-  #repositories-view:has(#storage-advisory-rows:not([hidden])) #catalog-rows {
+  .content.catalog-page:has(#storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)) {
+    overflow-y: auto;
+  }
+  #repositories-view:has(#storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)) {
+    flex: none;
+  }
+  #repositories-view:has(#storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)) #catalog-rows {
     max-height: min(34vh, 170px);
   }
 }

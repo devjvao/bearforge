@@ -145,6 +145,7 @@ impl WorkspaceStore {
     pub fn list_repositories(&self) -> Result<Vec<RepositoryListEntry>, WorkspaceError> {
         let registry = Registry::read(&self.data_dir)?;
         let storage = registry.bare_storage.as_ref().map(|saved| saved.observe());
+        let git = crate::git::Git::find();
         let mut memberships = BTreeMap::<&str, Vec<WorkspaceSummary>>::new();
         for (id, workspace) in &registry.workspaces {
             let workspace_summary = summary(id, workspace);
@@ -168,10 +169,13 @@ impl WorkspaceStore {
                     workspaces,
                     connection_id: registry.repository_connection_id(id).map(str::to_owned),
                     issue: match &storage {
-                        Some(Ok(root)) => {
-                            crate::bare_storage::verify_catalog_repository(&registry, root, id)
-                                .err()
-                        }
+                        Some(Ok(root)) => crate::bare_storage::verify_catalog_repository(
+                            &registry,
+                            root,
+                            id,
+                            git.as_ref(),
+                        )
+                        .err(),
                         Some(Err(issue)) => Some(issue.clone()),
                         None => None,
                     },
@@ -213,26 +217,32 @@ impl WorkspaceStore {
     }
 
     pub fn inspect_folder(&self, folder: &Path) -> Result<FolderInspection, WorkspaceError> {
-        let directory = storage::open_directory(folder).map_err(folder_error)?;
-        let registry = Registry::read(&self.data_dir)?;
-        crate::bare_storage::check_workspace_location(&registry, &directory)?;
-        for (id, known) in &registry.workspaces {
-            let same_path = storage::paths_equal(&known.folder, &directory.path);
-            let same_identity = known.identity == directory.identity;
-            if same_path && same_identity {
-                return Ok(FolderInspection::Managed(summary(id, known)));
+        self.observe_workspace_folders(|sequence| {
+            let directory = storage::open_directory(folder).map_err(folder_error)?;
+            let registry = Registry::read(&self.data_dir)?;
+            crate::bare_storage::check_workspace_location(&registry, &directory)?;
+            for (id, known) in &registry.workspaces {
+                let same_path = storage::paths_equal(&known.folder, &directory.path);
+                let same_identity = known.identity == directory.identity;
+                if same_path && same_identity {
+                    let (record, _verified) = verify_registered_workspace(&registry, id)
+                        .map_err(|error| error.with_folder_observation(sequence))?;
+                    return Ok(FolderInspection::Managed(
+                        summary(id, record).with_folder_observation(sequence),
+                    ));
+                }
+                if same_path || same_identity {
+                    return Err(workspace_changed());
+                }
             }
-            if same_path || same_identity {
-                return Err(workspace_changed());
+            if !is_empty(&directory.path)? {
+                return Ok(FolderInspection::UnmanagedNonempty);
             }
-        }
-        if !is_empty(&directory.path)? {
-            return Ok(FolderInspection::UnmanagedNonempty);
-        }
-        Ok(FolderInspection::Empty(FolderReview {
-            folder: directory.path,
-            identity: directory.identity,
-        }))
+            Ok(FolderInspection::Empty(FolderReview {
+                folder: directory.path,
+                identity: directory.identity,
+            }))
+        })
     }
 
     pub fn create_workspace(

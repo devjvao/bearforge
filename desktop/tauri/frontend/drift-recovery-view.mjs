@@ -9,7 +9,7 @@ const reviewText = {
 };
 
 export function canReviewRegistryBackup(code) {
-  return code === 'registry_missing' || code === 'invalid_registry';
+  return code === 'registry_missing' || code === 'invalid_registry' || code === 'registry_io';
 }
 
 export function canLocateOriginal(issue) {
@@ -77,7 +77,9 @@ function appendRegistrations(body, registrations) {
   const list = element('ul', '', 'drift-recovery-registrations');
   for (const registration of registrations) {
     const item = element('li');
-    const description = [registration.branch || (registration.head ? 'Detached HEAD' : undefined), registration.head];
+    let branch = registration.branch || 'Branch unverified';
+    if (registration.detached === true) branch = 'Detached HEAD';
+    const description = [branch, registration.head];
     if (registration.locked) description.push('Locked');
     if (registration.stale) description.push('Stale');
     if (registration.incomplete) description.push('Incomplete');
@@ -225,10 +227,10 @@ export function bindDriftRecoveryView(elements, session, operation = {}) {
     facts.hidden = !review;
     by('close').disabled = !!applying;
     by('confirm').hidden = backup || !review?.canConfirm || !review.token;
-    by('confirm').disabled = !!applying;
+    by('confirm').disabled = !!applying || session.canApply?.() === false;
     by('confirm').textContent = locating ? 'Use original folder' : 'Recreate checkout';
     by('pause').hidden = !applying || !operation.pause || !operation.active?.();
-    by('pause').disabled = by('pause').hidden || !!operation.pausing?.();
+    by('pause').disabled = by('pause').hidden || operation.canPause?.() === false || !!operation.pausing?.();
     if (shownReview !== review) {
       facts.replaceChildren();
       if (review) {

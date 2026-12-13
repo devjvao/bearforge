@@ -2,9 +2,12 @@ pub use advisories::{Advisory, AdvisoryKind, AdvisoryScan, AdvisoryScope};
 mod advisories;
 mod bare_storage;
 mod checkout_recovery;
-pub use checkout_recovery::{CheckoutRecoveryReview, CheckoutRecoverySummary};
+pub use checkout_recovery::{
+    CheckoutRecoveryRegistration, CheckoutRecoveryReview, CheckoutRecoverySummary,
+};
 pub mod connections;
 mod git;
+pub use git::RecoveryRegistration;
 mod operation_file;
 mod path_issue;
 mod recovery_backup;

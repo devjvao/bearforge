@@ -46,7 +46,7 @@ impl Destinations {
                 return Ok(destinations);
             }
         };
-        let Ok(entries) = pending.entries() else {
+        let Ok(entries) = pending.entry_names() else {
             destinations.inaccessible = true;
             return Ok(destinations);
         };
@@ -63,12 +63,12 @@ impl Destinations {
                 destinations.capped = true;
                 break;
             }
-            let Ok(entry) = entry else {
+            let Ok(name) = entry else {
                 destinations.inaccessible = true;
                 continue;
             };
-            let name = entry.file_name();
             let Some(name) = name.to_str() else {
+                destinations.inaccessible = true;
                 continue;
             };
             let checked = match scope {
@@ -88,9 +88,22 @@ impl Destinations {
         Ok(destinations)
     }
 
-    pub(super) fn contains(&self, candidate: &OpenDirectory) -> bool {
-        self.claims.iter().any(|(path, identity)| {
-            *identity == candidate.identity && storage::paths_equal(path, &candidate.path)
+    pub(super) fn permits_unmanaged(&self, candidate: &OpenDirectory) -> bool {
+        !self.capped
+            && !self.inaccessible
+            && !self.claims.iter().any(|(path, identity)| {
+                *identity == candidate.identity && storage::paths_equal(path, &candidate.path)
+            })
+    }
+
+    pub(super) fn permits_unmanaged_path(&self, candidate: &Path) -> bool {
+        if self.capped || self.inaccessible {
+            return false;
+        }
+        storage::open_directory(candidate).is_ok_and(|observed| {
+            !self.claims.iter().any(|(path, identity)| {
+                storage::paths_equal(path, candidate) && observed.identity == *identity
+            })
         })
     }
 }

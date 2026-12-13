@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDriftRecoverySession } from '../frontend/drift-recovery-session.mjs';
-import { backupGuidance, bindDriftRecoveryView, canLocateOriginal, canReviewMissingCheckout } from '../frontend/drift-recovery-view.mjs';
+import { backupGuidance, bindDriftRecoveryView, canLocateOriginal, canReviewMissingCheckout, canReviewRegistryBackup } from '../frontend/drift-recovery-view.mjs';
 import { createStorageSession } from '../frontend/storage-session.mjs';
 import { createWorkspaceSession } from '../frontend/workspace-session.mjs';
 
@@ -15,16 +15,21 @@ test('only relevant path issues expose a recovery review', () => {
   assert.equal(canReviewMissingCheckout({ issue: { asset: 'bare', kind: 'missing' } }), false);
   assert.match(backupGuidance({ asset: 'bare', kind: 'missing' }), /verified backup.*operation journals/i);
   assert.equal(backupGuidance({ asset: 'checkout', kind: 'missing' }), '');
+  assert.equal(canReviewRegistryBackup('registry_io'), true);
 });
 
 test('Locate original requests a read-only folder review and closes on picker cancellation', async () => {
   const calls = [];
   const session = createDriftRecoverySession(async (command, args) => {
     calls.push([command, args]);
+    if (command === 'begin_recovery_review') return 'review-request';
     return null;
   });
   await session.locate('saved');
-  assert.deepEqual(calls, [['choose_workspace_relocation', { workspaceId: 'saved' }]]);
+  assert.deepEqual(calls, [
+    ['begin_recovery_review', undefined],
+    ['choose_workspace_relocation', { workspaceId: 'saved', requestId: 'review-request' }],
+  ]);
   assert.equal(session.state.target, null);
   assert.equal(session.state.error, '');
 });
@@ -32,12 +37,21 @@ test('Locate original requests a read-only folder review and closes on picker ca
 test('closing a review suppresses stale errors and later results from another workspace', async () => {
   const old = Promise.withResolvers();
   const current = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let nextId = 0;
   const calls = [];
   const session = createDriftRecoverySession((command, args) => {
     calls.push([command, args]);
-    return args.workspaceId === 'old' ? old.promise : current.promise;
+    if (command === 'begin_recovery_review') return String(++nextId);
+    if (command === 'cancel_recovery_review_request') return;
+    if (args.workspaceId === 'old') {
+      started.resolve();
+      return old.promise;
+    }
+    return current.promise;
   });
   const first = session.locate('old');
+  await started.promise;
   session.close();
   const next = session.recreate('new', 'frontend');
   old.reject({ message: 'Late failure.' });
@@ -50,15 +64,18 @@ test('closing a review suppresses stale errors and later results from another wo
   assert.equal(session.state.review, facts);
   assert.equal(session.state.loading, false);
   assert.deepEqual(calls, [
-    ['choose_workspace_relocation', { workspaceId: 'old' }],
-    ['review_missing_checkout', { workspaceId: 'new', repositoryId: 'frontend' }],
+    ['begin_recovery_review', undefined],
+    ['choose_workspace_relocation', { workspaceId: 'old', requestId: '1' }],
+    ['cancel_recovery_review_request', { requestId: '1' }],
+    ['begin_recovery_review', undefined],
+    ['review_missing_checkout', { workspaceId: 'new', repositoryId: 'frontend', requestId: '2' }],
   ]);
 });
 
 test('a ready recovery review submits its token only once', async () => {
   const pending = Promise.withResolvers();
   const applied = [];
-  const session = createDriftRecoverySession(async () => ({
+  const session = createDriftRecoverySession(async command => command === 'begin_recovery_review' ? 'review-request' : ({
     workspaceId: 'saved', repositoryId: 'api', token: 'native-review', canConfirm: true,
   }), () => {}, async (review, kind) => {
     applied.push([review.token, kind]);
@@ -80,6 +97,7 @@ test('a failed repair revokes the review before discarding its token and keeps t
   const failure = 'A repository operation is already running.';
   const revoked = [];
   const session = createDriftRecoverySession(async (command, args) => {
+    if (command === 'begin_recovery_review') return 'review-request';
     if (command === 'review_missing_checkout') return review;
     revoked.push([command, args?.token, session.state.review?.token]);
     throw Error('The review is no longer available.');
@@ -95,17 +113,43 @@ test('a failed repair revokes the review before discarding its token and keeps t
 });
 
 test('closing a review revokes its token even when the response arrives late', async () => {
+  const started = Promise.withResolvers();
   const pending = Promise.withResolvers();
   const cancelled = [];
   const session = createDriftRecoverySession((command, args) => {
+    if (command === 'begin_recovery_review') return 'review-request';
+    if (command === 'cancel_recovery_review_request') return;
     if (command === 'cancel_recovery_review') cancelled.push(args.token);
-    else return pending.promise;
+    else {
+      started.resolve();
+      return pending.promise;
+    }
   });
   const opening = session.locate('saved');
+  await started.promise;
   session.close();
   pending.resolve({ workspaceId: 'saved', canConfirm: true, token: 'late-token' });
   await opening;
   assert.deepEqual(cancelled, ['late-token']);
+  assert.equal(session.state.target, null);
+});
+
+test('a repair review remains actionable after a competing operation finishes', async () => {
+  const review = { workspaceId: 'saved', repositoryId: 'api', token: 'review', canConfirm: true };
+  const calls = [];
+  let busy = true;
+  const session = createDriftRecoverySession(async command => {
+    calls.push(command);
+    return command === 'begin_recovery_review' ? 'id' : review;
+  }, undefined, async choice => { calls.push(choice.token); }, () => !busy);
+  await session.recreate('saved', 'api');
+  await session.confirm();
+  assert.equal(session.state.review, review);
+  assert.equal(session.state.applying, false);
+  assert.deepEqual(calls, ['begin_recovery_review', 'review_missing_checkout']);
+  busy = false;
+  await session.confirm();
+  assert.deepEqual(calls, ['begin_recovery_review', 'review_missing_checkout', 'review']);
   assert.equal(session.state.target, null);
 });
 
@@ -276,7 +320,11 @@ test('both review dialogs show preservation facts and blockers without confirmat
       workspaceId: 'saved', repositoryId: 'frontend', savedPath: 'D:\\Old\\frontend',
       barePath: 'D:\\Storage\\frontend.git', expectedBranch: 'release', expectedHead: 'tip-oid',
       workspaceIdentityVerified: true, bareIdentityVerified: false,
-      registrations: [{ path: 'D:\\Other\\frontend', branch: 'release', head: 'other-oid', locked: true, stale: true }],
+      registrations: [
+        { path: 'D:\\Other\\frontend', branch: 'release', head: 'other-oid', locked: true, stale: true },
+        { path: 'D:\\Incomplete', head: 'partial-oid', incomplete: true },
+        { path: 'D:\\Detached', head: 'detached-oid', detached: true },
+      ],
       blockers: ['A surviving registration needs separate recovery.'], preserves: ['Bare refs and objects.'],
       cannotRecover: ['Uncommitted files from the missing checkout.'],
     };
@@ -284,6 +332,8 @@ test('both review dialogs show preservation facts and blockers without confirmat
     assert.match(facts.text, /Saved checkout.*D:\\Old\\frontend.*D:\\Storage\\frontend.git/);
     assert.match(facts.text, /Workspace identity.*Verified.*Bare repository identity.*Unverified/);
     assert.match(facts.text, /release.*tip-oid.*D:\\Other\\frontend.*release.*other-oid.*Locked.*Stale/);
+    assert.match(facts.text, /D:\\Incomplete.*Branch unverified.*partial-oid.*Incomplete/);
+    assert.match(facts.text, /D:\\Detached.*Detached HEAD.*detached-oid/);
     assert.match(facts.text, /surviving registration.*Bare refs.*Uncommitted files/i);
     assert.equal(elements['drift-recovery-confirm'].hidden, true);
     assert.equal(facts.children.some(element => element.tagName === 'BUTTON'), false);

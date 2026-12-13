@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, ffi::OsStr, fs::File, io, sync::atomic::AtomicBool};
+use std::{collections::BTreeSet, ffi::OsStr, fs::File, io, path::Path, sync::atomic::AtomicBool};
 
 use crate::storage::{self, OpenDirectory};
 
@@ -8,6 +8,38 @@ const UNVERIFIED: &str =
     "Could not verify the files backing the saved branch and its registrations.";
 
 impl Git {
+    pub(crate) fn same_recovery_path(
+        registered: &Path,
+        parent: &OpenDirectory,
+        leaf: &OsStr,
+    ) -> Result<bool, String> {
+        const UNVERIFIED_PATH: &str = "Could not verify the existing Git registration path.";
+        let registered = super::super::advisory::normalized_worktree_path(registered)?;
+        let (Some(registered_parent), Some(registered_leaf)) =
+            (registered.parent(), registered.file_name())
+        else {
+            return Ok(false);
+        };
+        let other = match storage::open_directory(registered_parent) {
+            Ok(other) => other,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(UNVERIFIED_PATH.into()),
+        };
+        if !parent.is_current() || !other.is_current() {
+            return Err(UNVERIFIED_PATH.into());
+        }
+        if other.identity != parent.identity {
+            return Ok(false);
+        }
+        if registered_leaf == leaf {
+            return Ok(true);
+        }
+        if super::ref_case::case_sensitive(&parent.path) == Some(true) {
+            return Ok(false);
+        }
+        Ok(leaf_case_equal(registered_leaf, leaf))
+    }
+
     pub(crate) fn recovery_branch_reservations<'a>(
         &self,
         bare: &OpenDirectory,
@@ -66,6 +98,31 @@ impl Git {
     }
 }
 
+#[cfg(windows)]
+fn leaf_case_equal(first: &OsStr, second: &OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+    let first: Vec<_> = first.encode_wide().collect();
+    let second: Vec<_> = second.encode_wide().collect();
+    // Both buffers are live UTF-16 arrays of the provided lengths.
+    let result = unsafe {
+        CompareStringOrdinal(
+            first.as_ptr(),
+            first.len() as i32,
+            second.as_ptr(),
+            second.len() as i32,
+            1,
+        )
+    };
+    result == CSTR_EQUAL
+}
+
+#[cfg(not(windows))]
+fn leaf_case_equal(first: &OsStr, second: &OsStr) -> bool {
+    first.to_string_lossy().to_lowercase() == second.to_string_lossy().to_lowercase()
+}
+
 fn open_optional<T>(open: impl FnOnce() -> io::Result<T>) -> Result<Option<T>, String> {
     match open() {
         Ok(value) => Ok(Some(value)),
@@ -117,4 +174,25 @@ fn contains_exact_name(directory: &OpenDirectory, name: &OsStr) -> io::Result<bo
         }
     }
     Ok(false)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_checkout_matches_an_alias_of_its_verified_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let selected = root.join("Ä-workspace");
+        std::fs::create_dir(&selected).unwrap();
+        let parent = storage::open_directory(&selected).unwrap();
+        let alias = root.join("ä-workspace");
+        let branches_share_parent = storage::open_directory(&alias).is_ok();
+        assert_eq!(
+            Git::same_recovery_path(&alias.join("API"), &parent, OsStr::new("api")).unwrap(),
+            branches_share_parent,
+        );
+        assert!(!selected.join("api").exists());
+    }
 }

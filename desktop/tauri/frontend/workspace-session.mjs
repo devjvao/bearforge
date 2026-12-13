@@ -84,6 +84,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
   let openRequest = 0;
   let statusRequest = 0;
   let activeStatus = null;
+  let statusFolder;
   let statusStart = Promise.resolve();
   let observationRequest = 0;
   const latestFolders = new Map();
@@ -118,6 +119,10 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
   }
 
   function recordWorkspaceIssue(workspaceId, issue, workspace, verifiedOrder, requestOrder) {
+    const previous = latestFolders.get(workspaceId)?.workspace;
+    if (!workspace && issue?.asset === 'workspace' && issue.path && previous) {
+      workspace = { ...previous, folder: issue.path };
+    }
     if (!rememberWorkspace(workspaceId, issue, workspace, verifiedOrder, requestOrder)) return false;
     const saved = latestFolders.get(workspaceId);
     state.workspaces = state.workspaces.map(card => card.id === workspaceId ? workspaceCard(card, saved) : card);
@@ -129,26 +134,47 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
   }
 
   function observeListedWorkspace(card, requestOrder) {
-    rememberWorkspace(card.id, card.issue ?? null, workspaceSummary(card), card.workspaceObservation, requestOrder);
+    const prior = latestFolders.get(card.id);
+    const accepted = rememberWorkspace(card.id, card.issue ?? null, workspaceSummary(card), card.workspaceObservation, requestOrder);
     const saved = latestFolders.get(card.id);
-    if (state.workspace?.id === card.id) {
-      if (saved.workspace && saved.workspace.folder !== state.workspace.folder) {
+    const updated = workspaceCard(listedCard(card), saved);
+    if (accepted && state.lastOpenedId === card.id && (saved.issue ||
+      (prior?.workspace && prior.workspace.folder !== saved.workspace.folder))) {
+      state.recentAttention = [];
+    }
+    if (accepted && state.workspace?.id === card.id) {
+      const folderChanged = saved.workspace.folder !== state.workspace.folder;
+      const previousIssue = state.workspaceIssue;
+      const newerStatus = statusStillNewer(saved);
+      if (!newerStatus || !folderChanged) state.workspace = saved.workspace;
+      if (!newerStatus) state.workspaceIssue = saved.issue;
+      if (!newerStatus && (folderChanged || saved.issue)) {
         invalidateStatus();
         state.loading = false;
-        state.statusError = '';
+        if (folderChanged) state.statusError = '';
         state.storageIssue = null;
         state.rows = [];
         state.warnings = [];
-        state.recentAttention = [];
       }
-      if (saved.workspace) state.workspace = saved.workspace;
-      state.workspaceIssue = saved.issue;
+      return { card: updated, refresh: !newerStatus && !saved.issue &&
+        (folderChanged || (!!previousIssue && !state.loading && !state.statusError)) };
     }
-    if (Object.hasOwn(card, 'workspaceObservation')) {
-      const { workspaceObservation, ...workspace } = card;
-      return workspaceCard(workspace, saved);
+    return { card: updated, refresh: false };
+  }
+
+  function listedCard(card) {
+    if (!Object.hasOwn(card, 'workspaceObservation')) return card;
+    const { workspaceObservation, ...workspace } = card;
+    return workspace;
+  }
+
+  function statusStillNewer(latest) {
+    if (!statusFolder) return false;
+    const { verifiedOrder, requestOrder } = statusFolder;
+    if (Number.isSafeInteger(verifiedOrder) && Number.isSafeInteger(latest.verifiedOrder)) {
+      return verifiedOrder > latest.verifiedOrder;
     }
-    return workspaceCard(card, saved);
+    return requestOrder > latest.requestOrder;
   }
 
   async function loadWorkspaces() {
@@ -161,7 +187,9 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     try {
       const workspaces = await invoke('list_workspaces');
       if (request === listRequest) {
-        state.workspaces = workspaces.map(workspace => observeListedWorkspace(workspace, requestOrder));
+        const observations = workspaces.map(workspace => observeListedWorkspace(workspace, requestOrder));
+        state.workspaces = observations.map(({ card }) => card);
+        if (observations.some(result => result.refresh)) void refresh();
       }
     } catch (error) {
       if (request === listRequest) {
@@ -184,6 +212,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     ++statusRequest;
     if (activeStatus !== null) cancelStatus(activeStatus);
     activeStatus = null;
+    statusFolder = undefined;
   }
 
   async function refresh() {
@@ -192,6 +221,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     const request = statusRequest;
     const requestOrder = ++observationRequest;
     const workspaceId = state.workspace.id;
+    const previousFolder = latestFolders.get(workspaceId);
     state.loading = true;
     state.statusError = '';
     state.rows = [];
@@ -208,10 +238,17 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
         return;
       }
       activeStatus = requestId;
-      const onRow = createRowChannel(row => {
+      const onRow = createRowChannel(event => {
         if (request !== statusRequest || activeStatus !== requestId) return;
+        if (event.kind === 'workspace') {
+          statusFolder = { workspace: workspaceSummary(event.workspace), verifiedOrder: event.workspaceObservation, requestOrder };
+          return;
+        }
+        if (event.kind !== 'row' || !statusFolder) return;
         const latest = latestFolders.get(workspaceId);
-        if (latest?.issue && latest.requestOrder > requestOrder) return;
+        if (latest?.issue && !statusStillNewer(latest)) return;
+        if (statusFolder.workspace.folder !== state.workspace.folder) return;
+        const { row } = event;
         state.rows = [...state.rows.filter(previous => previous.id !== row.id), row];
         onChange();
       });
@@ -225,20 +262,23 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
         state.recentAttention = [];
         return;
       }
+      statusFolder = { workspace: workspace ?? state.workspace, verifiedOrder: result.workspaceObservation, requestOrder };
       state.rows = result.rows;
       state.warnings = result.warnings;
       state.storageIssue = result.storageIssue ?? null;
       state.recentAttention = result.rows.filter(needsAttention);
     } catch (error) {
       if (request !== statusRequest) return;
-      if (error?.issue) {
-        if (!recordWorkspaceIssue(workspaceId, error.issue, null, error.workspaceObservation, requestOrder)) return;
-      } else if (!(latestFolders.get(workspaceId)?.requestOrder > requestOrder)) {
-        state.workspaceIssue = null;
-      }
-      state.statusError = messageFor(error, 'Refresh to try again.');
+      state.rows = [];
+      state.warnings = [];
       state.storageIssue = null;
       state.recentAttention = [];
+      if (error?.issue) {
+        recordWorkspaceIssue(workspaceId, error.issue, null, error.workspaceObservation, requestOrder);
+      } else {
+        if (latestFolders.get(workspaceId) === previousFolder) state.workspaceIssue = null;
+        state.statusError = messageFor(error, 'Refresh to try again.');
+      }
     } finally {
       if (request === statusRequest) {
         activeStatus = null;
@@ -252,6 +292,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     const summary = workspaceSummary(workspace);
     recordWorkspaceIssue(workspace.id, null, summary, workspace.workspaceObservation, requestOrder);
     const latest = latestFolders.get(workspace.id);
+    if (latest.issue) return;
     state.workspace = latest.workspace ?? summary;
     state.lastOpenedId = workspace.id;
     state.recentAttention = [];
@@ -279,8 +320,8 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
       if (request === openRequest) open(workspace, requestOrder);
     } catch (error) {
       if (request === openRequest) {
+        if (error?.issue && !recordWorkspaceIssue(workspaceId, error.issue, null, error.workspaceObservation, requestOrder)) return;
         state.notice = messageFor(error, 'Could not open this workspace.');
-        if (error?.issue) recordWorkspaceIssue(workspaceId, error.issue, null, error.workspaceObservation, requestOrder);
         if (workspaceId === state.lastOpenedId) state.recentAttention = [];
       }
     } finally {

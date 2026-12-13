@@ -60,14 +60,13 @@ pub(super) fn open_directory(path: &Path, for_bare_storage: bool) -> io::Result<
     // Hold the selected folder against rename and deletion while its contents
     // are checked and the workspace registration is published.
     let mut options = OpenOptions::new();
-    options.read(true);
+    let mut access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
     if for_bare_storage {
         // Request the directory permissions used by cloning without writing a probe.
-        options.access_mode(
-            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
-        );
+        access |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
     }
     let handle = options
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;

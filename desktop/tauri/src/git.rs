@@ -1,6 +1,7 @@
 mod advisory;
 mod https_probe;
 mod local_clone;
+mod pipe;
 mod remote_clone;
 #[cfg(all(test, windows))]
 pub(crate) mod test_https_transport;
@@ -9,17 +10,20 @@ use crate::connections::GitGrantBinding;
 pub(crate) use https_probe::{probe_anonymous_https, probe_authenticated_https};
 pub(crate) use remote_clone::{RemoteUrl, verify_https_access};
 pub use worktree::RecoveryRegistration;
+pub(crate) use worktree::RecoveryWrite;
 pub(crate) use worktree::ReviewedOriginBranch;
 
 use std::{
     ffi::OsStr,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
+use pipe::GitPipe;
 use wait_timeout::ChildExt;
 
 const OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
@@ -142,6 +146,7 @@ impl Git {
             .ok_or_else(|| "HEAD does not point to a local branch.".into())
     }
 
+    #[cfg(test)]
     pub fn status(&self, checkout: &Path, cancel: &AtomicBool) -> Result<Observation, String> {
         self.status_using_index(checkout, None, cancel)
     }
@@ -151,6 +156,28 @@ impl Git {
         checkout: &Path,
         alternate_index: Option<&Path>,
         cancel: &AtomicBool,
+    ) -> Result<Observation, String> {
+        self.inspect_status(checkout, alternate_index, cancel, || {})
+    }
+
+    pub(crate) fn status_with_observation(
+        &self,
+        checkout: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(Observation, u64), String> {
+        let mut started = 0;
+        let observation = self.inspect_status(checkout, None, cancel, || {
+            started = crate::state::next_observation_sequence();
+        })?;
+        Ok((observation, started))
+    }
+
+    fn inspect_status(
+        &self,
+        checkout: &Path,
+        alternate_index: Option<&Path>,
+        cancel: &AtomicBool,
+        start_observation: impl FnOnce(),
     ) -> Result<Observation, String> {
         let command_at_checkout = || match alternate_index {
             Some(index) => self.checkout_verification_command(checkout, index),
@@ -215,7 +242,11 @@ impl Git {
                 "-z",
                 "--branch",
                 "--no-renames",
-                "--untracked-files=normal",
+                if alternate_index.is_some() {
+                    "--untracked-files=no"
+                } else {
+                    "--untracked-files=normal"
+                },
                 if alternate_index.is_some() {
                     // Recovery has already compared gitlinks in the real index.
                     "--ignore-submodules=all"
@@ -226,6 +257,7 @@ impl Git {
             ])
             .stderr(Stdio::piped());
         Self::check_read_cancel(cancel)?;
+        start_observation();
         let output = Self::read_command_output_cancellable(command, "status", cancel)?;
         if !output.status.success() {
             if output
@@ -402,7 +434,7 @@ impl Git {
         command: Command,
         operation: &str,
         cancel: &AtomicBool,
-        read_stdout: impl FnOnce(std::process::ChildStdout) -> io::Result<T> + Send + 'static,
+        read_stdout: impl FnOnce(GitPipe<std::process::ChildStdout>) -> io::Result<T> + Send + 'static,
     ) -> Result<(std::process::ExitStatus, T, Vec<u8>), String> {
         Self::read_command_with_control(
             command,
@@ -418,67 +450,96 @@ impl Git {
         operation: &str,
         input: Option<&[u8]>,
         read: Option<GitRead<'_>>,
-        read_stdout: impl FnOnce(std::process::ChildStdout) -> io::Result<T> + Send + 'static,
+        read_stdout: impl FnOnce(GitPipe<std::process::ChildStdout>) -> io::Result<T> + Send + 'static,
     ) -> Result<(std::process::ExitStatus, T, Vec<u8>), String> {
-        if input.is_some() {
-            command.stdin(Stdio::piped());
-        }
         if let Some(read) = read {
             read.check(operation)?;
         }
-        let (mut child, group) = local_clone::spawn_group(&mut command)
-            .map_err(|error| format!("Could not start Git: {error}"))?;
+        let deadline = read.map_or_else(
+            || Instant::now() + GIT_TIMEOUT,
+            |read| {
+                let per_command = Instant::now() + read.timeout;
+                read.deadline
+                    .map_or(per_command, |deadline| deadline.min(per_command))
+            },
+        );
         if let Some(bytes) = input {
-            // Callers supply a bounded ref transaction before Git writes any output.
-            if child
-                .stdin
-                .take()
-                .expect("stdin pipe was requested")
-                .write_all(bytes)
-                .is_err()
+            // A prepared file prevents Git's input reader from keeping a
+            // pipe writer blocked after the operation reaches its deadline.
+            let stage = || -> io::Result<_> {
+                let mut file = tempfile::tempfile()?;
+                file.write_all(bytes)?;
+                file.rewind()?;
+                Ok(file)
+            };
+            command
+                .stdin(stage().map_err(|error| {
+                    format!("Could not prepare Git {operation} input: {error}")
+                })?);
+            if deadline <= Instant::now()
+                || read.is_some_and(|read| read.cancel.load(Ordering::Acquire))
             {
-                drop(group);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Could not send Git {operation} input."));
+                return Err(read_stopped(read, operation));
             }
         }
-        let reader = child.stdout.take().expect("stdout pipe was requested");
-        let output = std::thread::spawn(move || read_stdout(reader));
-        let diagnostic = child
-            .stderr
-            .take()
-            .map(|reader| std::thread::spawn(move || read_output(reader, 1024)));
-        let status = match wait_for_read(&mut child, read) {
-            Ok(Some(status)) => status,
-            response => {
-                drop(group);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(match response {
-                    Ok(None) => format!("Git {operation} timed out."),
-                    Err(error) if read.is_some() && error.kind() == io::ErrorKind::Interrupted => {
-                        format!("Git {operation} was canceled.")
-                    }
-                    Err(error) => format!("Could not wait for Git {operation}: {error}"),
-                    Ok(Some(_)) => unreachable!(),
-                });
-            }
+        let (mut child, group) = local_clone::spawn_group(&mut command)
+            .map_err(|error| format!("Could not start Git: {error}"))?;
+        let stop_pipes = Arc::new(AtomicBool::new(false));
+        let stdout = child.stdout.take().expect("stdout pipe was requested");
+        let output = {
+            let stop = Arc::clone(&stop_pipes);
+            std::thread::spawn(move || read_stdout(GitPipe::new(stdout, stop)?))
         };
+        let diagnostic = child.stderr.take().map(|reader| {
+            let stop = Arc::clone(&stop_pipes);
+            std::thread::spawn(move || read_output(GitPipe::new(reader, stop)?, 1024))
+        });
+        let status = wait_for_read(&mut child, read, deadline)
+            .map_err(|error| format!("Could not wait for Git {operation}: {error}"));
         // A helper can inherit stdout/stderr from an exited Git launcher.
         // Close the group before joining the pipe readers.
         drop(group);
+        if !matches!(status, Ok(Some(_))) {
+            let _ = child.kill();
+        }
+        let ready = || {
+            output.is_finished()
+                && diagnostic
+                    .as_ref()
+                    .is_none_or(|reader| reader.is_finished())
+        };
+        let completion = status.and_then(|status| {
+            let Some(status) = status else {
+                return Err(read_stopped(read, operation));
+            };
+            while !ready() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero()
+                    || read.is_some_and(|read| read.cancel.load(Ordering::Acquire))
+                {
+                    return Err(read_stopped(read, operation));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Ok(status)
+        });
+        stop_pipes.store(true, Ordering::Release);
+        if completion.is_err() {
+            let _ = child.wait_timeout(Duration::from_millis(200));
+        }
         let bytes = output
             .join()
-            .map_err(|_| "Git output reader stopped.".to_owned())?
-            .map_err(|error| format!("Could not read Git {operation} output: {error}"))?;
+            .map_err(|_| "Git output reader stopped.".to_owned());
         let stderr = match diagnostic {
             Some(reader) => reader
                 .join()
-                .map_err(|_| "Git error reader stopped.".to_owned())?
-                .map_err(|_| "Could not read Git diagnostics.".to_owned())?,
-            None => Vec::new(),
+                .map_err(|_| "Git error reader stopped.".to_owned()),
+            None => Ok(Ok(Vec::new())),
         };
+        let status = completion?;
+        let bytes =
+            bytes?.map_err(|error| format!("Could not read Git {operation} output: {error}"))?;
+        let stderr = stderr?.map_err(|_| "Could not read Git diagnostics.".to_owned())?;
         if let Some(read) = read {
             read.check(operation)?;
         }
@@ -499,17 +560,14 @@ struct GitOutput {
     stderr: Vec<u8>,
 }
 
-fn wait_for_read(child: &mut Child, read: Option<GitRead<'_>>) -> io::Result<Option<ExitStatus>> {
-    let Some(read) = read else {
-        return child.wait_timeout(GIT_TIMEOUT);
-    };
-    let command_deadline = Instant::now() + read.timeout;
-    let deadline = read
-        .deadline
-        .map_or(command_deadline, |deadline| deadline.min(command_deadline));
+fn wait_for_read(
+    child: &mut Child,
+    read: Option<GitRead<'_>>,
+    deadline: Instant,
+) -> io::Result<Option<ExitStatus>> {
     loop {
-        if read.cancel.load(Ordering::Acquire) {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        if read.is_some_and(|read| read.cancel.load(Ordering::Acquire)) {
+            return Ok(None);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -519,6 +577,13 @@ fn wait_for_read(child: &mut Child, read: Option<GitRead<'_>>) -> io::Result<Opt
             return Ok(Some(status));
         }
     }
+}
+
+fn read_stopped(read: Option<GitRead<'_>>, operation: &str) -> String {
+    if read.is_some_and(|read| read.cancel.load(Ordering::Acquire)) {
+        return format!("Git {operation} was canceled.");
+    }
+    format!("Git {operation} timed out.")
 }
 
 fn read_output(mut reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {

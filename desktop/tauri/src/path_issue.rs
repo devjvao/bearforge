@@ -31,6 +31,10 @@ pub enum PathIssueKind {
 
 impl PathIssueKind {
     pub(crate) fn from_directory_error(error: &io::Error) -> Self {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return Self::Replaced;
+        }
         match error.kind() {
             io::ErrorKind::NotFound => Self::Missing,
             io::ErrorKind::InvalidInput | io::ErrorKind::NotADirectory => Self::Replaced,
@@ -60,5 +64,19 @@ impl PathIssue {
             path: path.to_path_buf(),
             message: message.into(),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_follow_symlink_error_is_a_replaced_directory() {
+        let error = io::Error::from_raw_os_error(libc::ELOOP);
+        assert_eq!(
+            PathIssueKind::from_directory_error(&error),
+            PathIssueKind::Replaced
+        );
     }
 }

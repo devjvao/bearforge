@@ -1,4 +1,7 @@
-use std::sync::{MutexGuard, atomic::Ordering};
+use std::sync::{
+    Arc, MutexGuard,
+    atomic::{AtomicBool, Ordering},
+};
 
 use bearforge_tauri::{
     CheckoutRecoveryReview, RecoveryBackupReview, RecoveryOperation, RecoveryOperationKind,
@@ -8,15 +11,58 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State, ipc::InvokeError};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::{
-    DesktopState, desktop_requests::RequestSlot, select_folder, selection, workspace_read_error,
-};
+use crate::{DesktopState, desktop_requests::RequestSlot, select_folder, workspace_read_error};
 
 const BACKUP_CANCELED: &str = "The backup review was canceled.";
+const REPAIR_CANCELED: &str = "The recovery review was canceled or replaced.";
 
-pub(crate) enum RepairReview {
+enum RepairReview {
     Relocate(WorkspaceRelocationReview),
     Recreate(CheckoutRecoveryReview),
+}
+
+#[derive(Default)]
+pub(crate) struct RepairRequests {
+    requests: RequestSlot,
+    review: Option<(String, RepairReview)>,
+}
+
+fn repair_requests(state: &DesktopState) -> Result<MutexGuard<'_, RepairRequests>, String> {
+    state
+        .repair_requests
+        .lock()
+        .map_err(|_| "Could not access the current recovery review.".into())
+}
+
+#[tauri::command]
+pub(crate) fn begin_recovery_review(state: State<'_, DesktopState>) -> Result<String, String> {
+    let mut repair = repair_requests(&state)?;
+    repair.review = None;
+    Ok(repair.requests.begin())
+}
+
+#[tauri::command]
+pub(crate) fn cancel_recovery_review_request(
+    state: State<'_, DesktopState>,
+    request_id: String,
+) -> Result<(), String> {
+    let mut repair = repair_requests(&state)?;
+    repair.requests.finish(&request_id);
+    if repair
+        .review
+        .as_ref()
+        .is_some_and(|(id, _)| id == &request_id)
+    {
+        repair.review = None;
+    }
+    Ok(())
+}
+
+fn claim_repair(state: &DesktopState, id: &str) -> Result<Arc<AtomicBool>, InvokeError> {
+    repair_requests(state)?
+        .requests
+        .claim(id)
+        .ok_or_else(|| REPAIR_CANCELED.into())
 }
 
 #[derive(Serialize)]
@@ -29,9 +75,17 @@ pub(crate) struct RepairChoice {
 
 fn resolve_review(
     state: &DesktopState,
-    generation: u64,
-    review: RepairReview,
-) -> Result<RepairChoice, InvokeError> {
+    request_id: String,
+    result: Result<Option<RepairReview>, InvokeError>,
+) -> Result<Option<RepairChoice>, InvokeError> {
+    let mut slot = repair_requests(state)?;
+    if !slot.requests.is_current(&request_id) {
+        return Err(REPAIR_CANCELED.into());
+    }
+    slot.requests.finish(&request_id);
+    let Some(review) = result? else {
+        return Ok(None);
+    };
     let (summary, can_confirm) = match &review {
         RepairReview::Relocate(review) => (serde_json::to_value(review), review.can_confirm()),
         RepairReview::Recreate(review) => {
@@ -40,17 +94,14 @@ fn resolve_review(
     };
     let mut summary = summary.map_err(|_| "Could not display the recovery review.")?;
     summary["canConfirm"] = can_confirm.into();
-    let mut slot = selection(&state.repair_selection)?;
-    if slot.generation != generation {
-        return Err("The recovery review was replaced. Review the repair again.".into());
-    }
+    let token = can_confirm.then(|| request_id.clone());
     if can_confirm {
-        slot.review = Some(review);
+        slot.review = Some((request_id, review));
     }
-    Ok(RepairChoice {
+    Ok(Some(RepairChoice {
         review: summary,
-        token: can_confirm.then(|| generation.to_string()),
-    })
+        token,
+    }))
 }
 
 #[tauri::command]
@@ -58,23 +109,27 @@ pub(crate) async fn choose_workspace_relocation(
     app: AppHandle,
     state: State<'_, DesktopState>,
     workspace_id: String,
+    request_id: String,
 ) -> Result<Option<RepairChoice>, InvokeError> {
-    let generation = selection(&state.repair_selection)?.begin();
+    let cancel = claim_repair(&state, &request_id)?;
     let store = state.store.clone();
-    let review = tauri::async_runtime::spawn_blocking(move || {
-        select_folder(&app, "Locate the original workspace folder")?
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        check_review_cancel(&cancel, REPAIR_CANCELED)?;
+        let selected = select_folder(&app, "Locate the original workspace folder")?;
+        check_review_cancel(&cancel, REPAIR_CANCELED)?;
+        selected
             .map(|folder| {
                 store
-                    .review_workspace_relocation(&workspace_id, &folder)
+                    .review_workspace_relocation_cancellable(&workspace_id, &folder, &cancel)
+                    .map(RepairReview::Relocate)
                     .map_err(workspace_read_error)
             })
             .transpose()
     })
     .await
-    .map_err(|error| error.to_string())??;
-    review
-        .map(|review| resolve_review(&state, generation, RepairReview::Relocate(review)))
-        .transpose()
+    .map_err(|error| error.to_string().into())
+    .and_then(|result| result);
+    resolve_review(&state, request_id, result)
 }
 
 #[tauri::command]
@@ -82,17 +137,20 @@ pub(crate) async fn review_missing_checkout(
     state: State<'_, DesktopState>,
     workspace_id: String,
     repository_id: String,
+    request_id: String,
 ) -> Result<RepairChoice, InvokeError> {
-    let generation = selection(&state.repair_selection)?.begin();
+    let cancel = claim_repair(&state, &request_id)?;
     let store = state.store.clone();
-    let review = tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         store
-            .review_checkout_recovery(&workspace_id, &repository_id)
+            .review_checkout_recovery_cancellable(&workspace_id, &repository_id, &cancel)
+            .map(|review| Some(RepairReview::Recreate(review)))
             .map_err(workspace_read_error)
     })
     .await
-    .map_err(|error| error.to_string())??;
-    resolve_review(&state, generation, RepairReview::Recreate(review))
+    .map_err(|error| error.to_string().into())
+    .and_then(|result| result);
+    resolve_review(&state, request_id, result)?.ok_or_else(|| REPAIR_CANCELED.into())
 }
 
 #[tauri::command]
@@ -100,7 +158,10 @@ pub(crate) fn cancel_recovery_review(
     state: State<'_, DesktopState>,
     token: String,
 ) -> Result<(), String> {
-    selection(&state.repair_selection)?.cancel(&token);
+    let mut repair = repair_requests(&state)?;
+    if repair.review.as_ref().is_some_and(|(id, _)| id == &token) {
+        repair.review = None;
+    }
     Ok(())
 }
 
@@ -111,9 +172,13 @@ pub(crate) async fn confirm_recovery_repair(
     request_id: String,
 ) -> Result<(), InvokeError> {
     let run = state.operations.start(request_id)?;
-    let review = selection(&state.repair_selection)?
-        .take_review(&token)
-        .ok_or("Review the recovery repair again before confirming.")?;
+    let review = {
+        let mut repair = repair_requests(&state)?;
+        if !repair.review.as_ref().is_some_and(|(id, _)| id == &token) {
+            return Err("Review the recovery repair again before confirming.".into());
+        }
+        repair.review.take().expect("matching review").1
+    };
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let progress = |phase: &str| run.report(phase);
@@ -191,6 +256,13 @@ fn backup_requests(state: &DesktopState) -> Result<MutexGuard<'_, RequestSlot>, 
         .map_err(|_| "Could not access the current backup review.".into())
 }
 
+fn check_review_cancel(cancel: &AtomicBool, message: &str) -> Result<(), InvokeError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(message.into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) fn begin_recovery_backup_review(
     state: State<'_, DesktopState>,
@@ -216,13 +288,11 @@ pub(crate) async fn choose_recovery_backup(
     request_id: String,
 ) -> Result<Option<RecoveryBackupReview>, InvokeError> {
     let cancel = backup_requests(&state)?
-        .token(&request_id)
+        .claim(&request_id)
         .ok_or(BACKUP_CANCELED)?;
     let store = state.store.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        if cancel.load(Ordering::Acquire) {
-            return Err(BACKUP_CANCELED.into());
-        }
+        check_review_cancel(&cancel, BACKUP_CANCELED)?;
         let path = match scope {
             BackupScope::Repository => select_folder(&app, "Choose a bare repository backup")?,
             BackupScope::Storage => select_folder(&app, "Choose a bare storage backup")?,
@@ -237,12 +307,16 @@ pub(crate) async fn choose_recovery_backup(
                 })
                 .transpose()?,
         };
-        if cancel.load(Ordering::Acquire) {
-            return Err(BACKUP_CANCELED.into());
-        }
+        check_review_cancel(&cancel, BACKUP_CANCELED)?;
         let Some(path) = path else {
             return Ok(None);
         };
+        if path.to_str().is_none() {
+            return Err(
+                "Choose the backup from a path with a UTF-8 name so its location can be displayed."
+                    .into(),
+            );
+        }
         match scope {
             BackupScope::Repository => store.review_repository_backup_with_cancel(
                 repository_id
@@ -260,7 +334,7 @@ pub(crate) async fn choose_recovery_backup(
     .await
     .map_err(|error| error.to_string());
     let mut requests = backup_requests(&state)?;
-    if requests.token(&request_id).is_none() {
+    if !requests.is_current(&request_id) {
         return Err(BACKUP_CANCELED.into());
     }
     requests.finish(&request_id);

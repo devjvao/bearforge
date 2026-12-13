@@ -7,7 +7,8 @@ use super::{
 use crate::{
     RecoveryOperation, RecoveryOperationKind,
     bare_storage::check_pending_operations,
-    operation_file::{self, BoundPending},
+    git::RecoveryWrite,
+    operation_file::BoundPending,
     recovery_operation::{fingerprint, pending_ids},
     state::valid_uuid,
     storage::DirectoryIdentity,
@@ -15,6 +16,7 @@ use crate::{
     workspace_add::Reservation,
 };
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +42,7 @@ struct Record {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Phase {
     Planned,
+    Reserving,
     Reserved { reservation: Reservation },
     Attaching { identity: DirectoryIdentity },
     CheckingOut { identity: DirectoryIdentity },
@@ -53,7 +56,7 @@ impl Phase {
         // phases only verify existing checkout effects.
         matches!(
             self,
-            Self::Planned | Self::Reserved { .. } | Self::Attaching { .. }
+            Self::Planned | Self::Reserving | Self::Reserved { .. } | Self::Attaching { .. }
         )
     }
 }
@@ -90,6 +93,7 @@ impl WorkspaceStore {
         let git = find_git()?;
         let mut record = Record::new(review)?;
         let locations = record.locations(&data)?;
+        Git::preflight_recovery_flush(&locations.workspace, &locations.bare).map_err(git_error)?;
         #[cfg(windows)]
         let _parent_guards = hold_recovery_parents(&locations)?;
         record.check_unattached_git(&git, &locations, cancel)?;
@@ -132,6 +136,10 @@ impl WorkspaceStore {
         record.check_checkpoint(&pending)?;
         let git = find_git()?;
         let locations = record.locations(&data)?;
+        if record.phase.requires_checkout_writes() {
+            Git::preflight_recovery_flush(&locations.workspace, &locations.bare)
+                .map_err(git_error)?;
+        }
         #[cfg(windows)]
         let _parent_guards = if record.phase.requires_checkout_writes() {
             hold_recovery_parents(&locations)?
@@ -143,13 +151,15 @@ impl WorkspaceStore {
 
     pub fn list_checkout_recoveries(&self) -> Result<Vec<RecoveryOperation>, WorkspaceError> {
         let mut operations = Vec::new();
-        for id in pending_ids(self.data_dir(), RecoveryOperationKind::Recreate)? {
-            let path = self
-                .data_dir()
-                .join("operations/pending")
-                .join(filename(&id));
-            operations.push(match Record::read(&path, &id) {
-                Ok(record) => record.summary(),
+        let ids = pending_ids(self.data_dir(), RecoveryOperationKind::Recreate)?;
+        if ids.is_empty() {
+            return Ok(operations);
+        }
+        let data = storage::open_directory(self.data_dir()).map_err(io_error)?;
+        let pending = BoundPending::open(&data)?;
+        for id in ids {
+            operations.push(match Record::read_bound(&pending, &id) {
+                Ok(record) => record.summary(&data.identity),
                 Err(error) => RecoveryOperation {
                     id,
                     kind: RecoveryOperationKind::Recreate,
@@ -189,10 +199,6 @@ impl Record {
                 .collect(),
             phase: Phase::Planned,
         })
-    }
-
-    fn read(path: &Path, id: &str) -> Result<Self, WorkspaceError> {
-        Self::validate(operation_file::read(path)?, id)
     }
 
     fn read_bound(pending: &BoundPending<'_>, id: &str) -> Result<Self, WorkspaceError> {
@@ -244,6 +250,15 @@ impl Record {
 
     fn reservation_prefix(&self) -> String {
         format!(".bearforge-recreate-{}-", self.id)
+    }
+
+    fn reservation_name(&self) -> String {
+        format!("{}stage", self.reservation_prefix())
+    }
+
+    fn link_staging_path(&self) -> PathBuf {
+        self.workspace_path
+            .join(format!("{}link", self.reservation_prefix()))
     }
 
     fn check_checkpoint(&self, pending: &BoundPending<'_>) -> Result<(), WorkspaceError> {
@@ -338,7 +353,6 @@ impl Record {
         cancel: &AtomicBool,
     ) -> Result<(), WorkspaceError> {
         let bare = &locations.bare;
-        let destination = self.destination();
         self.check_tip(git, bare, cancel)?;
         let current = git_probe(git.recovery_registrations(&bare.path, cancel), cancel)?;
         let reserved = git_probe(
@@ -354,7 +368,12 @@ impl Record {
         )?;
         for registration in &current {
             check_cancel(cancel)?;
-            if Git::same_advisory_path(&registration.path, &destination).map_err(git_error)?
+            if Git::same_recovery_path(
+                &registration.path,
+                &locations.workspace,
+                OsStr::new(&self.repository_id),
+            )
+            .map_err(git_error)?
                 || registration
                     .branch
                     .as_deref()
@@ -370,7 +389,7 @@ impl Record {
                 .iter()
                 .any(|registration| registration.branch.is_none())
                 && git_probe(
-                    Git::recovery_branch_reserved_by_operation(&bare.path, &self.branch, cancel),
+                    git.recovery_branch_reserved_by_operation(bare, &self.branch, cancel),
                     cancel,
                 )?)
         {
@@ -393,7 +412,13 @@ impl Record {
         let mut found = false;
         for record in git_probe(git.recovery_registrations(&bare.path, cancel), cancel)? {
             check_cancel(cancel)?;
-            if Git::same_advisory_path(&record.path, &checkout.path).map_err(git_error)? {
+            if Git::same_recovery_path(
+                &record.path,
+                &locations.workspace,
+                OsStr::new(&self.repository_id),
+            )
+            .map_err(git_error)?
+            {
                 if found
                     || record.incomplete
                     || record.locked
@@ -409,7 +434,6 @@ impl Record {
             }
         }
         if !found
-            || existing != self.registrations
             || !git_probe(
                 git.recovery_branch_reservations(
                     bare,
@@ -422,6 +446,11 @@ impl Record {
                 cancel,
             )?
             .is_empty()
+            || (existing.iter().any(|record| record.branch.is_none())
+                && git_probe(
+                    git.recovery_branch_reserved_by_operation(bare, &self.branch, cancel),
+                    cancel,
+                )?)
             || git_probe(
                 git.verified_recovery_branch_at(&checkout, bare, cancel),
                 cancel,
@@ -450,11 +479,10 @@ impl Record {
     ) -> Result<(), WorkspaceError> {
         require_empty_reservation(checkout)?;
         let Some(reason) = git_probe(
-            git.checkout_path_conflict_cancellable(
+            git.recovery_checkout_path_conflict(
                 &locations.bare.path,
                 &checkout.path,
                 &self.head,
-                true,
                 cancel,
             ),
             cancel,
@@ -526,15 +554,34 @@ impl Record {
         if matches!(self.phase, Phase::Planned) {
             progress("Reserving checkout directory");
             check_cancel(cancel)?;
-            self.check_unattached_git(git, locations, cancel)?;
             self.check_effect_boundary(data, pending, locations)?;
             if recovery_path_exists(&destination)? {
-                return Err(stale_review());
+                pending.remove(&filename(&self.id))?;
+                return Err(blocked(format!(
+                    "The saved checkout path at {} is occupied. Recovery was released and the existing files were preserved.",
+                    destination.display()
+                )));
             }
-            let reservation = Reservation::create_persistent(
-                &locations.workspace.path,
-                &self.reservation_prefix(),
-            )?;
+            self.check_unattached_git(git, locations, cancel)?;
+            self.advance(pending, Phase::Reserving)?;
+        }
+        if matches!(self.phase, Phase::Reserving) {
+            progress("Creating the checkout reservation");
+            check_cancel(cancel)?;
+            self.check_effect_boundary(data, pending, locations)?;
+            let stage_name = self.reservation_name();
+            let stage = locations.workspace.path.join(&stage_name);
+            if recovery_path_exists(&stage)? || recovery_path_exists(&destination)? {
+                pending.remove(&filename(&self.id))?;
+                return Err(blocked(format!(
+                    "The interrupted reservation at {} or the saved path at {} is occupied. Recovery was released and the existing files were preserved.",
+                    stage.display(),
+                    destination.display()
+                )));
+            }
+            self.check_unattached_git(git, locations, cancel)?;
+            let reservation =
+                Reservation::create_persistent(&locations.workspace.path, &stage_name)?;
             self.check_effect_boundary(data, pending, locations)?;
             storage::sync_directory(&locations.workspace.path).map_err(io_error)?;
             self.advance(pending, Phase::Reserved { reservation })?;
@@ -564,12 +611,13 @@ impl Record {
             progress("Checking out the saved branch");
             check_cancel(cancel)?;
             let checkout = matching_directory(&destination, identity)?;
-            let bare = &locations.bare.path;
+            let bare = &locations.bare;
             self.check_effect_boundary(data, pending, locations)?;
-            git_probe(git.validate_recovery_checkout_config(bare, cancel), cancel)?;
+            git_probe(git.validate_recovery_write_config_at(bare, cancel), cancel)?;
+            git_probe(git.check_recovery_attachment_support(cancel), cancel)?;
             self.check_reserved_paths(data, pending, locations, &checkout, git, cancel)?;
             git_probe(
-                checkout_pointer_constraints(git, bare, &self.head, cancel),
+                checkout_pointer_constraints(git, &bare.path, &self.head, cancel),
                 cancel,
             )?;
             self.check_unattached_git(git, locations, cancel)?;
@@ -583,12 +631,20 @@ impl Record {
                 },
             )?;
             progress("Preparing the reviewed checkout");
+            let stage = self.link_staging_path();
             let no_checkout_effect = |record: &Self, cancel: &AtomicBool| {
                 check_cancel(cancel)?;
                 record.check_unattached_git(git, locations, cancel)?;
                 record.check_effect_boundary(data, pending, locations)?;
                 let current = matching_directory(&checkout.path, &checkout.identity)?;
-                require_empty_reservation(&current)
+                require_empty_reservation(&current)?;
+                if recovery_path_exists(&stage)? {
+                    return Err(blocked(format!(
+                        "The registration staging path at {} is occupied. Preserve its files and inspect the interrupted operation separately.",
+                        stage.display()
+                    )));
+                }
+                Ok(())
             };
             if let Err(error) = no_checkout_effect(self, cancel) {
                 // This caller knows Git has not started. Restore the resumable
@@ -599,11 +655,20 @@ impl Record {
             }
             // Git checks Pause again before it starts. Once it starts, preserve
             // the existing bounded write and verify its effects before retrying.
-            if let Err(error) =
-                git.add_recovered_worktree(bare, &checkout.path, &self.branch, cancel)
-            {
+            let write = RecoveryWrite {
+                bare,
+                checkout: &checkout,
+                stage: &stage,
+                branch: &self.branch,
+                expected: &self.head,
+            };
+            if let Err(error) = git.add_recovered_worktree(write, cancel, progress, || {
+                no_checkout_effect(self, cancel).map_err(|error| error.to_string())
+            }) {
                 if !error.started {
-                    self.restore_before_checkout(data, pending, &checkout.identity)?;
+                    if !recovery_path_exists(&stage)? {
+                        self.restore_before_checkout(data, pending, &checkout.identity)?;
+                    }
                     check_cancel(cancel)?;
                     return Err(git_error(error.message));
                 }
@@ -659,11 +724,17 @@ impl Record {
         pending.remove(&filename(&self.id))
     }
 
-    fn summary(&self) -> RecoveryOperation {
-        let unavailable =
-            CONFIRMATION_UNAVAILABLE.filter(|_| self.phase.requires_checkout_writes());
+    fn summary(&self, data_identity: &DirectoryIdentity) -> RecoveryOperation {
+        let unavailable = if &self.data_identity != data_identity {
+            Some(
+                "Resume requires the original app-data directory. Preserve the current record for inspection.",
+            )
+        } else {
+            CONFIRMATION_UNAVAILABLE.filter(|_| self.phase.requires_checkout_writes())
+        };
         let detail = match self.phase {
             Phase::Planned => "Resume to reserve the missing checkout path.",
+            Phase::Reserving => "Resume to check the interrupted checkout reservation.",
             Phase::Reserved { .. } => "Resume to publish the verified checkout reservation.",
             Phase::Attaching { .. } => {
                 "Resume to recreate the checkout from its saved local branch."

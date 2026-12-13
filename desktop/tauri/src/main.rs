@@ -40,7 +40,7 @@ struct DesktopState {
     status_requests: Mutex<desktop_requests::RequestSlot>,
     advisory_requests: Mutex<desktop_requests::RequestSlot>,
     backup_requests: Mutex<desktop_requests::RequestSlot>,
-    repair_selection: Mutex<FolderSelection<desktop_recovery::RepairReview>>,
+    repair_requests: Mutex<desktop_recovery::RepairRequests>,
 }
 
 fn selection<T>(
@@ -77,7 +77,7 @@ enum FolderChoice {
         folder: PathBuf,
     },
     Managed {
-        workspace: WorkspaceSummary,
+        workspace: ObservedWorkspace<WorkspaceSummary>,
     },
     UnmanagedNonempty,
 }
@@ -118,7 +118,13 @@ impl FolderSelection<FolderReview> {
                     folder,
                 }
             }
-            FolderInspection::Managed(workspace) => FolderChoice::Managed { workspace },
+            FolderInspection::Managed(workspace) => FolderChoice::Managed {
+                workspace: ObservedWorkspace {
+                    workspace_observation: workspace.folder_observation(),
+                    workspace: None,
+                    value: workspace,
+                },
+            },
             FolderInspection::UnmanagedNonempty => FolderChoice::UnmanagedNonempty,
         }
     }
@@ -350,7 +356,11 @@ fn workspace_read_error(error: WorkspaceError) -> InvokeError {
             }
             response.into()
         }
-        None if matches!(error.code(), "invalid_registry" | "registry_missing") => {
+        None if matches!(
+            error.code(),
+            "invalid_registry" | "registry_missing" | "registry_io"
+        ) =>
+        {
             serde_json::json!({ "code": error.code(), "message": message }).into()
         }
         None => message.into(),
@@ -385,25 +395,43 @@ async fn workspace_status(
     state: State<'_, DesktopState>,
     workspace_id: String,
     request_id: String,
-    on_row: Channel<bearforge_tauri::Row>,
+    on_row: Channel<WorkspaceStatusEvent>,
 ) -> Result<ObservedWorkspace<WorkspaceStatus>, InvokeError> {
     let flag = status_requests(&state)?
-        .token(&request_id)
+        .claim(&request_id)
         .ok_or("Workspace status inspection was canceled.")?;
     let store = Arc::clone(&state.store);
     let result = tauri::async_runtime::spawn_blocking(move || {
         store
-            .workspace_status_with_cancel(&workspace_id, &flag, |row| {
-                if on_row.send(row.clone()).is_err() {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
-                }
-            })
+            .workspace_status_stream(
+                &workspace_id,
+                &flag,
+                |workspace| {
+                    if on_row
+                        .send(WorkspaceStatusEvent::Workspace {
+                            workspace: workspace.clone(),
+                            workspace_observation: workspace.folder_observation(),
+                        })
+                        .is_err()
+                    {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                },
+                |row| {
+                    if on_row
+                        .send(WorkspaceStatusEvent::Row { row: row.clone() })
+                        .is_err()
+                    {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                },
+            )
             .map_err(workspace_read_error)
     })
     .await
     .map_err(|error| error.to_string());
     let mut requests = status_requests(&state)?;
-    if requests.token(&request_id).is_none() {
+    if !requests.is_current(&request_id) {
         return Err("Workspace status inspection was canceled.".into());
     }
     requests.finish(&request_id);
@@ -417,6 +445,22 @@ async fn workspace_status(
             value: status,
         }
     })
+}
+
+#[derive(Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum WorkspaceStatusEvent {
+    Workspace {
+        workspace: WorkspaceSummary,
+        workspace_observation: Option<u64>,
+    },
+    Row {
+        row: bearforge_tauri::Row,
+    },
 }
 
 #[derive(serde::Deserialize)]
@@ -455,7 +499,7 @@ async fn scan_path_advisories(
     request_id: String,
 ) -> Result<AdvisoryScan, InvokeError> {
     let flag = advisory_requests(&state)?
-        .token(&request_id)
+        .claim(&request_id)
         .ok_or("External Git inspection was canceled.")?;
     let store = Arc::clone(&state.store);
     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -474,7 +518,7 @@ async fn scan_path_advisories(
     .await
     .map_err(|error| error.to_string());
     let mut requests = advisory_requests(&state)?;
-    if requests.token(&request_id).is_none() {
+    if !requests.is_current(&request_id) {
         return Err("External Git inspection was canceled.".into());
     }
     requests.finish(&request_id);
@@ -499,7 +543,7 @@ fn main() {
                 status_requests: Mutex::default(),
                 advisory_requests: Mutex::default(),
                 backup_requests: Mutex::default(),
-                repair_selection: Mutex::default(),
+                repair_requests: Mutex::default(),
             });
             Ok(())
         })
@@ -559,6 +603,8 @@ fn main() {
             desktop_recovery::choose_recovery_backup,
             desktop_recovery::cancel_recovery_backup_review,
             desktop_recovery::cancel_recovery_review,
+            desktop_recovery::begin_recovery_review,
+            desktop_recovery::cancel_recovery_review_request,
             desktop_recovery::confirm_recovery_repair,
             desktop_recovery::list_recovery_operations,
             desktop_recovery::resume_recovery_repair,
@@ -580,6 +626,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_io_keeps_its_code_for_read_only_backup_review() {
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::create_dir(fixture.path().join("state.json")).unwrap();
+        let store = WorkspaceStore::new(fixture.path().to_owned());
+        let error = store.list_workspaces().unwrap_err();
+        assert_eq!(workspace_read_error(error).0["code"], "registry_io");
+    }
 
     fn empty_choice() -> (tempfile::TempDir, FolderInspection) {
         let fixture = tempfile::tempdir().unwrap();

@@ -16,10 +16,11 @@ pub(super) struct RepositoryConfig {
     pub(super) common: Vec<u8>,
     worktree: Option<Vec<u8>>,
     pub(super) bare: Option<bool>,
+    pub(super) worktree_enabled: bool,
 }
 
 impl RepositoryConfig {
-    fn snapshots(&self) -> impl Iterator<Item = &[u8]> {
+    pub(super) fn snapshots(&self) -> impl Iterator<Item = &[u8]> {
         std::iter::once(self.common.as_slice()).chain(self.worktree.as_deref())
     }
 }
@@ -36,8 +37,46 @@ impl Git {
         let Some(config) = self.repository_config_at(git_dir, read)? else {
             return Ok(false);
         };
+        self.advisory_repository_mode(git_dir, checkout, &config, read)
+    }
+
+    pub(super) fn advisory_repository_mode(
+        &self,
+        git_dir: &OpenDirectory,
+        checkout: Option<&OpenDirectory>,
+        config: &RepositoryConfig,
+        read: GitRead<'_>,
+    ) -> Result<bool, String> {
+        let worktree = self.advisory_configured_worktree(config.snapshots(), read)?;
+        let expected_bare = checkout.is_none();
+        if config.bare.is_some_and(|bare| bare != expected_bare) {
+            return Ok(false);
+        }
+        if let Some(worktree) = worktree {
+            let Some(checkout) = checkout else {
+                return Err("The candidate has a Git worktree setting. Its bare repository mode could not be verified.".into());
+            };
+            // Match the verified path lexically without opening the
+            // target named by the config.
+            let configured = resolve_git_pointer(&git_dir.path, &worktree)?;
+            if Path::new(&git_path(&configured)?) != Path::new(&git_path(&checkout.path)?) {
+                return Ok(false);
+            }
+        }
+        read.check("config")?;
+        if !git_dir.is_current() || checkout.is_some_and(|checkout| !checkout.is_current()) {
+            return Err("The Git directory or checkout changed during inspection.".into());
+        }
+        Ok(true)
+    }
+
+    pub(super) fn advisory_configured_worktree<'a>(
+        &self,
+        snapshots: impl IntoIterator<Item = &'a [u8]>,
+        read: GitRead<'_>,
+    ) -> Result<Option<String>, String> {
         let mut worktree = None;
-        for snapshot in config.snapshots() {
+        for snapshot in snapshots {
             let Some(entries) = self.advisory_config(
                 snapshot,
                 &["--null", "--get-regexp", ADVISORY_ROOT_KEYS],
@@ -60,27 +99,7 @@ impl Git {
                 );
             }
         }
-        let expected_bare = checkout.is_none();
-        if config.bare.is_some_and(|bare| bare != expected_bare) {
-            return Ok(false);
-        }
-        if let Some(worktree) = worktree {
-            if let Some(checkout) = checkout {
-                // Match the verified path lexically without opening the
-                // target named by the config.
-                let configured = resolve_git_pointer(&git_dir.path, &worktree)?;
-                if Path::new(&git_path(&configured)?) != Path::new(&git_path(&checkout.path)?) {
-                    return Ok(false);
-                }
-            } else if config.bare.is_none() {
-                return Err("The candidate has a Git worktree setting. Its bare repository mode could not be verified.".into());
-            }
-        }
-        read.check("config")?;
-        if !git_dir.is_current() || checkout.is_some_and(|checkout| !checkout.is_current()) {
-            return Err("The Git directory or checkout changed during inspection.".into());
-        }
-        Ok(true)
+        Ok(worktree)
     }
 
     pub(super) fn repository_config_at(
@@ -92,6 +111,7 @@ impl Git {
         let Some(common) = standalone_config(git_dir)? else {
             return Ok(None);
         };
+        self.validate_repository_format(&common, read)?;
         let mut bare = None;
         let mut worktree_enabled = false;
         if let Some(values) = self.advisory_config(
@@ -143,7 +163,49 @@ impl Git {
             common,
             worktree,
             bare,
+            worktree_enabled,
         }))
+    }
+
+    fn validate_repository_format(&self, common: &[u8], read: GitRead<'_>) -> Result<(), String> {
+        let version = self.advisory_config(
+            common,
+            &["--type=int", "--get", "core.repositoryformatversion"],
+            read,
+        )?;
+        let version = match version.as_deref().map(<[u8]>::trim_ascii_end) {
+            None | Some(b"0") => 0,
+            Some(b"1") => 1,
+            _ => return Err("The Git repository format version could not be verified.".into()),
+        };
+        let Some(extensions) =
+            self.advisory_config(common, &["--null", "--get-regexp", r"^extensions\."], read)?
+        else {
+            return Ok(());
+        };
+        for entry in config_entries(&extensions) {
+            let mut fields = entry.splitn(2, |byte| *byte == b'\n');
+            let key = fields.next().unwrap_or_default();
+            let value = fields.next().unwrap_or_default();
+            let supported = match key {
+                b"extensions.objectformat" => {
+                    value == b"sha1" || (version == 1 && value == b"sha256")
+                }
+                b"extensions.refstorage" => {
+                    value == b"files" || (version == 1 && value == b"reftable")
+                }
+                b"extensions.noop"
+                | b"extensions.preciousobjects"
+                | b"extensions.partialclone"
+                | b"extensions.worktreeconfig"
+                | b"extensions.relativeworktrees" => true,
+                _ => false,
+            };
+            if !supported {
+                return Err("The Git repository declares an unsupported storage extension.".into());
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn verified_format_extension_at(
@@ -239,7 +301,32 @@ impl Git {
         Ok(())
     }
 
-    fn snapshot_config_value(
+    pub(crate) fn validate_recovery_write_config_at(
+        &self,
+        git_dir: &OpenDirectory,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.validate_checkout_config_at(git_dir, cancel)?;
+        let read = GitRead::advisory(cancel, None);
+        let config = self
+            .repository_config_at(git_dir, read)?
+            .ok_or(UNREADABLE_METADATA)?;
+        if self
+            .advisory_config(
+                &config.common,
+                &["--type=bool", "--get", "extensions.worktreeConfig"],
+                read,
+            )?
+            .is_some_and(|value| value.trim_ascii_end() == b"true")
+        {
+            // A newly created worktree's optional config can appear after the
+            // preflight. There is no existing file to protect against a write.
+            return Err("Automatic recovery cannot protect an active per-worktree Git config. Review the original checkout or a backup separately.".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn snapshot_config_value(
         &self,
         snapshot: &[u8],
         key: &str,
@@ -258,7 +345,7 @@ impl Git {
     }
 }
 
-fn config_entries(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn config_entries(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes
         .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())

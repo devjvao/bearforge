@@ -35,6 +35,13 @@ impl StorageBinding {
     }
 
     pub(crate) fn observe(&self) -> Result<OpenDirectory, PathIssue> {
+        self.observe_with_writable_probe(storage::open_writable_local_directory)
+    }
+
+    fn observe_with_writable_probe(
+        &self,
+        probe: impl FnOnce(&Path) -> io::Result<OpenDirectory>,
+    ) -> Result<OpenDirectory, PathIssue> {
         let replaced =
             || directory_issue(PathAsset::Storage, PathIssueKind::Replaced, &self.folder);
         let original = storage::open_directory(&self.folder)
@@ -42,7 +49,7 @@ impl StorageBinding {
         if !self.matches(&original) {
             return Err(replaced());
         }
-        let directory = match storage::open_writable_local_directory(&self.folder) {
+        let directory = match probe(&self.folder) {
             Ok(directory) => directory,
             Err(error) => {
                 verify_observed_storage_root(&original)?;
@@ -52,6 +59,7 @@ impl StorageBinding {
         if !self.matches(&directory) {
             return Err(replaced());
         }
+        verify_observed_storage_root(&directory)?;
         Ok(directory)
     }
 
@@ -97,6 +105,12 @@ fn observe_repository_with_lookup(
             format!("Git needs search access to the managed bare folder ({error})."),
         )
     })?;
+    let current = root.open_child(std::ffi::OsStr::new(&name));
+    verify_observed_storage_root(root)?;
+    let current = current.map_err(|error| issue(PathIssueKind::from_directory_error(&error)))?;
+    if current.identity != directory.identity {
+        return Err(issue(PathIssueKind::Replaced));
+    }
     Ok(directory)
 }
 
@@ -148,6 +162,7 @@ pub(crate) fn verify_catalog_repository(
     registry: &Registry,
     root: &OpenDirectory,
     repository_id: &str,
+    git: Option<&Git>,
 ) -> Result<(), PathIssue> {
     let bare = observe_repository(registry, root, repository_id)?;
     if registry.repository_identity(repository_id).is_none() {
@@ -158,7 +173,32 @@ pub(crate) fn verify_catalog_repository(
             "The catalog has no saved identity for this bare repository. Verify the original folder before relying on it.",
         ));
     }
-    verify_repository_metadata(&bare)
+    verify_repository_metadata(&bare)?;
+    let message = match git {
+        Some(git) => match git.advisory_repository_at(
+            &bare,
+            None,
+            crate::git::GitRead::advisory(&std::sync::atomic::AtomicBool::new(false), None),
+        ) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                "The managed folder is not configured as a standalone bare repository.".to_owned()
+            }
+            Err(reason) => format!(
+                "Could not verify the managed bare repository's Git configuration ({reason})."
+            ),
+        },
+        None => {
+            "Git is unavailable. Install Git to verify the managed bare repository's configuration."
+                .to_owned()
+        }
+    };
+    let kind = if git.is_some() {
+        PathIssueKind::InvalidGit
+    } else {
+        PathIssueKind::Inaccessible
+    };
+    Err(PathIssue::new(PathAsset::Bare, kind, &bare.path, message))
 }
 
 fn directory_issue(asset: PathAsset, kind: PathIssueKind, path: &Path) -> PathIssue {
@@ -361,6 +401,62 @@ fn storage_error(error: io::Error) -> WorkspaceError {
 #[cfg(all(test, unix))]
 mod observation_tests {
     use super::*;
+
+    #[test]
+    fn storage_observation_rechecks_a_successful_writable_probe() {
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().canonicalize().unwrap();
+        let folder = parent.join("storage");
+        fs::create_dir(&folder).unwrap();
+        let verified = storage::open_directory(&folder).unwrap();
+        let saved = StorageBinding {
+            folder: folder.clone(),
+            identity: verified.identity,
+        };
+
+        let issue = saved
+            .observe_with_writable_probe(|path| {
+                let directory = storage::open_writable_local_directory(path).unwrap();
+                fs::rename(&folder, parent.join("retained")).unwrap();
+                fs::create_dir(&folder).unwrap();
+                Ok(directory)
+            })
+            .err()
+            .expect("replacement root should fail verification");
+
+        assert_eq!(issue.asset, PathAsset::Storage);
+        assert_eq!(issue.kind, PathIssueKind::Replaced);
+    }
+
+    #[test]
+    fn repository_lookup_rechecks_replaced_child_with_unchanged_root() {
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().canonicalize().unwrap();
+        let folder = parent.join("storage");
+        let bare = folder.join("api.git");
+        fs::create_dir_all(&bare).unwrap();
+        let root = storage::open_directory(&folder).unwrap();
+        let original = storage::open_directory(&bare).unwrap();
+        let mut registry = Registry::default();
+        registry.register_repository(
+            "api".into(),
+            "https://example.invalid/api".into(),
+            original.identity,
+            None,
+        );
+
+        let issue = observe_repository_with_lookup(&registry, &root, "api", |name| {
+            let opened = root.open_child(name).unwrap();
+            fs::rename(&bare, parent.join("retained.git")).unwrap();
+            fs::create_dir(&bare).unwrap();
+            Ok(opened)
+        })
+        .err()
+        .expect("replacement bare child should fail verification");
+
+        assert_eq!(issue.asset, PathAsset::Bare);
+        assert_eq!(issue.kind, PathIssueKind::Replaced);
+    }
 
     #[test]
     fn repository_lookup_reports_storage_replacement_after_either_child_result() {

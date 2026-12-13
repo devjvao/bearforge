@@ -250,15 +250,25 @@ impl Registry {
         Ok((Self::decode(&bytes)?, bytes))
     }
 
-    pub(crate) fn read_recovery_backup(path: &Path) -> Result<(Self, Vec<u8>), WorkspaceError> {
-        let bytes = read_registry_file(path)
-            .map_err(storage_error)?
-            .ok_or_else(|| {
+    pub(crate) fn read_recovery_backup(
+        parent: &storage::OpenDirectory,
+        filename: &OsStr,
+    ) -> Result<(Self, Vec<u8>), WorkspaceError> {
+        let file = parent.open_regular_file(filename).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
                 registry_recovery_error(
                     "invalid_registry",
                     "The selected registry backup is missing.",
                 )
-            })?;
+            } else {
+                storage_error(error)
+            }
+        })?;
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE + 1)
+            .read_to_end(&mut bytes)
+            .map_err(storage_error)?;
+        parent.verify_location().map_err(storage_error)?;
         Ok((Self::decode(&bytes)?, bytes))
     }
 

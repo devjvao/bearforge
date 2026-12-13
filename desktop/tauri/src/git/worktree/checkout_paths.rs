@@ -32,9 +32,36 @@ impl Git {
         allow_probe: bool,
         cancel: &AtomicBool,
     ) -> Result<Option<String>, String> {
+        let policy = if allow_probe {
+            CasePolicy::Probe
+        } else {
+            CasePolicy::Preview
+        };
+        self.inspect_checkout_paths(bare, workspace, commit, policy, cancel)
+    }
+
+    pub(crate) fn recovery_checkout_path_conflict(
+        &self,
+        bare: &Path,
+        workspace: &Path,
+        commit: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>, String> {
+        self.inspect_checkout_paths(bare, workspace, commit, CasePolicy::Recovery, cancel)
+    }
+
+    fn inspect_checkout_paths(
+        &self,
+        bare: &Path,
+        workspace: &Path,
+        commit: &str,
+        policy: CasePolicy,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>, String> {
         Self::check_read_cancel(cancel)?;
         let sensitive = ref_case::case_sensitive(workspace);
-        if sensitive == Some(true) {
+        let check_spelling = cfg!(windows) && policy == CasePolicy::Recovery;
+        if sensitive == Some(true) && !check_spelling {
             return Ok(None);
         }
         // -t includes intermediate directories, so Lib/file vs lib/other
@@ -50,22 +77,47 @@ impl Git {
             commit,
             "--",
         ]);
-        let (status, collision, _) =
-            Self::read_command_with_mutation_cancel(command, "ls-tree", cancel, |reader| {
-                scan_paths(BufReader::new(reader), crate::git::OUTPUT_LIMIT as usize)
+        let (status, conflict, _) =
+            Self::read_command_with_mutation_cancel(command, "ls-tree", cancel, move |reader| {
+                scan_paths(
+                    BufReader::new(reader),
+                    crate::git::OUTPUT_LIMIT as usize,
+                    sensitive != Some(true),
+                    check_spelling,
+                )
             })?;
         if !status.success() {
             return Err(format!("Git ls-tree failed ({status})."));
         }
-        let Some(Collision(a, b)) = collision else {
-            return Ok(None);
+        let (a, b) = match conflict {
+            None => return Ok(None),
+            Some(Conflict::Collision(a, b)) => (a, b),
+            Some(Conflict::WindowsPath(path)) => {
+                return Ok(Some(format!(
+                    "Tracked path {:?} cannot be checked out on Windows. Review this branch separately.",
+                    String::from_utf8_lossy(&path)
+                )));
+            }
         };
         Self::check_read_cancel(cancel)?;
         if sensitive.is_none() {
             // Some filesystems cannot be classified read-only for an empty
             // workspace. Only journaled execution may create a temporary probe.
-            if !allow_probe || probe_case_sensitive(workspace).map_err(|e| e.to_string())? {
-                return Ok(None);
+            match policy {
+                CasePolicy::Preview => return Ok(None),
+                CasePolicy::Probe
+                    if probe_case_sensitive(workspace).map_err(|e| e.to_string())? =>
+                {
+                    return Ok(None);
+                }
+                CasePolicy::Recovery => {
+                    return Ok(Some(format!(
+                        "Could not verify whether tracked paths {:?} and {:?} can coexist in this folder. Review this branch on a verified case-sensitive filesystem.",
+                        String::from_utf8_lossy(&a),
+                        String::from_utf8_lossy(&b)
+                    )));
+                }
+                CasePolicy::Probe => (),
             }
         }
         Ok(Some(format!(
@@ -76,10 +128,28 @@ impl Git {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CasePolicy {
+    Preview,
+    Probe,
+    Recovery,
+}
+
+#[derive(Debug)]
+enum Conflict {
+    Collision(Vec<u8>, Vec<u8>),
+    WindowsPath(Vec<u8>),
+}
+
 // ls-tree emits a depth-first traversal. Only the immediate names of open
 // directories need to be retained. A monorepo can exceed the usual Git stdout
 // limit even though each individual directory fits comfortably in memory.
-fn scan_paths(mut reader: impl BufRead, limit: usize) -> io::Result<Option<Collision>> {
+fn scan_paths(
+    mut reader: impl BufRead,
+    limit: usize,
+    check_collisions: bool,
+    check_spelling: bool,
+) -> io::Result<Option<Conflict>> {
     let mut open: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut retained = 0;
     let mut path = Vec::new();
@@ -97,15 +167,21 @@ fn scan_paths(mut reader: impl BufRead, limit: usize) -> io::Result<Option<Colli
         }
         let cut = path.iter().rposition(|b| *b == b'/').map_or(0, |at| at + 1);
         let (parent, name) = path.split_at(cut);
+        if check_spelling && !eof && invalid_windows_component(name) {
+            io::copy(&mut reader, &mut io::sink())?;
+            return Ok(Some(Conflict::WindowsPath(path)));
+        }
         while open
             .last()
             .is_some_and(|(dir, _)| eof || !parent.starts_with(dir))
         {
             let (dir, names) = open.pop().unwrap();
             retained -= dir.len() + names.len();
-            if let Some(collision) = case_collision(&dir, &names)? {
+            if check_collisions
+                && let Some(Collision(first, second)) = case_collision(&dir, &names)?
+            {
                 io::copy(&mut reader, &mut io::sink())?;
-                return Ok(Some(collision));
+                return Ok(Some(Conflict::Collision(first, second)));
             }
         }
         if eof {
@@ -125,6 +201,41 @@ fn scan_paths(mut reader: impl BufRead, limit: usize) -> io::Result<Option<Colli
         names.extend_from_slice(name);
         names.push(0);
     }
+}
+
+fn invalid_windows_component(name: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(name) else {
+        return true;
+    };
+    if name.is_empty()
+        || name.encode_utf16().count() > 255
+        || name.ends_with([' ', '.'])
+        || name
+            .chars()
+            .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*'))
+        || name.eq_ignore_ascii_case(".git")
+        || name.eq_ignore_ascii_case("git~1")
+    {
+        return true;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "AUX" | "CON" | "NUL" | "PRN" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
 }
 
 fn probe_case_sensitive(workspace: &Path) -> io::Result<bool> {
@@ -194,13 +305,21 @@ mod tests {
     fn streams_a_tree_larger_than_the_active_directory_limit() {
         let paths = b"a\0a/first\0a/next\0b\0b/first\0b/next\0c\0c/first\0c/next\0";
         assert!(paths.len() > 22);
-        assert!(scan_paths(paths.as_slice(), 22).unwrap().is_none());
+        assert!(
+            scan_paths(paths.as_slice(), 22, true, false)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn detects_case_aliases_of_directories_and_files_at_depth() {
         let paths = b"x\0x/Src\0x/Src/file\0x/src\0x/src/other\0";
-        let Collision(a, b) = scan_paths(paths.as_slice(), 100).unwrap().unwrap();
+        let Some(Conflict::Collision(a, b)) =
+            scan_paths(paths.as_slice(), 100, true, false).unwrap()
+        else {
+            panic!("expected a directory collision");
+        };
         assert_eq!(
             [a, b]
                 .into_iter()
@@ -208,6 +327,18 @@ mod tests {
             [b"x/Src".to_vec(), b"x/src".to_vec()].into_iter().collect()
         );
         let paths = b"readme\0README\0README/note\0";
-        assert!(scan_paths(paths.as_slice(), 100).unwrap().is_some());
+        assert!(
+            scan_paths(paths.as_slice(), 100, true, false)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn validates_windows_path_spelling_on_case_sensitive_directories() {
+        assert!(matches!(
+            scan_paths(b"folder\0folder/aux.txt\0".as_slice(), 100, false, true).unwrap(),
+            Some(Conflict::WindowsPath(path)) if path == b"folder/aux.txt"
+        ));
     }
 }

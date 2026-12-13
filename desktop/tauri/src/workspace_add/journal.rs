@@ -42,13 +42,11 @@ impl Reservation {
         Ok((directory, reservation))
     }
 
-    pub(crate) fn create_persistent(
-        workspace: &Path,
-        prefix: &str,
-    ) -> Result<Self, WorkspaceError> {
-        // Recovery never deletes an uncheckpointed directory. An external
-        // writer may have placed files in the reservation before a failure.
-        let path = Self::stage(workspace, prefix)?.keep();
+    pub(crate) fn create_persistent(workspace: &Path, name: &str) -> Result<Self, WorkspaceError> {
+        let path = workspace.join(name);
+        fs::create_dir(&path).map_err(io_error)?;
+        // A crash here leaves the journal with the name but no identity.
+        // Recovery never adopts or deletes that unverified directory.
         Self::capture(&path)
     }
 

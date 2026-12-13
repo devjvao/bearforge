@@ -45,21 +45,23 @@ export function bindAdvisoryView(elements, scope, session) {
   const error = elements[`${scope}-advisory-error`];
   const rows = elements[`${scope}-advisory-rows`];
   let shownResult;
+  let suspended = false;
 
   check.addEventListener('click', () => {
-    if (!check.disabled && !session.state.checking) void session.check();
+    if (!check.disabled && !suspended && !session.state.checking) void session.check();
   });
   cancel.addEventListener('click', () => {
     if (!cancel.hidden) session.cancel();
   });
 
-  return available => {
+  return (available, loading = false) => {
+    suspended = loading;
     const { checking, canceled, result, error: message } = session.state;
     panel.hidden = !available;
     check.disabled = !available;
-    if (available && checking) check.setAttribute('aria-disabled', 'true');
+    if (available && (checking || suspended)) check.setAttribute('aria-disabled', 'true');
     else check.removeAttribute('aria-disabled');
-    if (available && !checking && (canceled || result || message) && document.activeElement === cancel) {
+    if (available && !checking && document.activeElement === cancel) {
       check.focus();
     }
     cancel.hidden = !available || !checking;
@@ -79,8 +81,9 @@ export function bindAdvisoryView(elements, scope, session) {
       if (count) notices.push(count === 1 ? '1 advisory found.' : `${count} advisories found.`);
       else notices.push(scope === 'workspace' ? 'No unmanaged Git directories found.' : 'No bare repository advisories found.');
     }
-    status.textContent = notices.join(' ');
-    status.hidden = notices.length === 0;
+    const notice = notices.join(' ');
+    status.hidden = !available;
+    if (status.textContent !== notice) status.textContent = notice;
     error.textContent = available ? message || '' : '';
     error.hidden = !error.textContent;
   };

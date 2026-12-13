@@ -130,6 +130,13 @@ fn relocation_checkout_rejects_a_different_effective_worktree_root() {
     f.git
         .verify_relocated_worktree(&checkout, &bare, &cancel)
         .unwrap();
+    assert_eq!(
+        f.git
+            .verified_recovery_branch_at(&checkout, &bare, &cancel)
+            .unwrap()
+            .as_deref(),
+        Some("main"),
+    );
 
     let redirected = f.root.join("redirected");
     fs::create_dir(&redirected).unwrap();
@@ -154,18 +161,16 @@ fn relocation_checkout_rejects_a_different_effective_worktree_root() {
         )
         .unwrap()
     );
-    assert_eq!(
+    assert!(
         f.git
             .verified_recovery_branch_at(&checkout, &bare, &cancel)
-            .unwrap()
-            .as_deref(),
-        Some("main"),
+            .is_err()
     );
     let error = f
         .git
         .verify_relocated_worktree(&checkout, &bare, &cancel)
         .unwrap_err();
-    assert!(error.contains("root"), "{error}");
+    assert!(error.contains("another working tree"), "{error}");
 }
 
 #[test]
@@ -182,6 +187,8 @@ fn recovery_checkout_verifies_index_and_flagged_working_files_without_rewriting(
     let index = f.bare.join("worktrees/recreated/index");
     let checkout = storage::open_directory(&checkout).unwrap();
     let bare = storage::open_directory(&f.bare).unwrap();
+    let untracked = checkout.path.join("new-work.txt");
+    fs::write(&untracked, b"keep this").unwrap();
 
     for flag in ["assume-unchanged", "skip-worktree"] {
         fixture(
@@ -195,14 +202,14 @@ fn recovery_checkout_verifies_index_and_flagged_working_files_without_rewriting(
         assert_eq!(fs::read(&index).unwrap(), known_index);
 
         fs::write(&tracked, b"unproven contents").unwrap();
-        assert_eq!(f.git.status(&checkout.path, &cancel).unwrap().changes, 0);
+        assert_eq!(f.git.status(&checkout.path, &cancel).unwrap().changes, 1);
         assert!(
             f.git
                 .verify_and_sync_recovery_checkout(&checkout, &bare, &expected, &cancel)
                 .is_err()
         );
         fs::remove_file(&tracked).unwrap();
-        assert_eq!(f.git.status(&checkout.path, &cancel).unwrap().changes, 0);
+        assert_eq!(f.git.status(&checkout.path, &cancel).unwrap().changes, 1);
         assert!(
             f.git
                 .verify_and_sync_recovery_checkout(&checkout, &bare, &expected, &cancel)
@@ -229,6 +236,79 @@ fn recovery_checkout_verifies_index_and_flagged_working_files_without_rewriting(
     assert!(error.contains("index"), "{error}");
     assert_eq!(fs::read(&index).unwrap(), staged);
     assert_eq!(fs::read(&tracked).unwrap(), before);
+    assert_eq!(fs::read(&untracked).unwrap(), b"keep this");
+}
+
+#[test]
+fn backup_verifies_inflated_contents_of_reachable_objects() {
+    let f = Repos::new();
+    let cancel = AtomicBool::new(false);
+    let checkout = f.root.join("checkout");
+    f.git
+        .add_linked_worktree(&f.bare, &checkout, "main", &cancel)
+        .unwrap();
+    fs::write(
+        checkout.join("newly-written.txt"),
+        b"A new loose object for integrity verification.",
+    )
+    .unwrap();
+    fixture(&checkout, &["add", "newly-written.txt"]);
+    Repos::commit(&checkout);
+    let bare = storage::open_directory(&f.bare).unwrap();
+    let head = fixture(&f.bare, &["rev-parse", "main"]);
+    let blob = fixture(&f.bare, &["rev-parse", "main:newly-written.txt"]);
+    let object = f.bare.join("objects").join(&blob[..2]).join(&blob[2..]);
+    f.git
+        .verify_backup_reachable_objects(&bare, &head, &cancel)
+        .unwrap();
+
+    let contents = fs::read(&object).unwrap();
+    fs::rename(&object, f.root.join("original-loose-object")).unwrap();
+    fs::write(&object, &contents[..contents.len() / 2]).unwrap();
+    assert!(
+        f.git
+            .verify_backup_reachable_objects(&bare, &head, &cancel)
+            .is_err()
+    );
+    fs::remove_file(object).unwrap();
+    assert!(
+        f.git
+            .verify_backup_reachable_objects(&bare, &head, &cancel)
+            .is_err()
+    );
+}
+
+#[test]
+fn relocation_does_not_freshen_the_shared_index() {
+    let f = Repos::new();
+    let cancel = AtomicBool::new(false);
+    let checkout = f.root.join("checkout");
+    f.git
+        .add_linked_worktree(&f.bare, &checkout, "main", &cancel)
+        .unwrap();
+    fixture(&checkout, &["update-index", "--split-index"]);
+    let admin = f.bare.join("worktrees/checkout");
+    let shared = fs::read_dir(&admin)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("sharedindex.")
+        })
+        .unwrap()
+        .path();
+    let file = fs::OpenOptions::new().write(true).open(&shared).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+    drop(file);
+    let before = fs::metadata(&shared).unwrap().modified().unwrap();
+    let bare = storage::open_directory(&f.bare).unwrap();
+    let checkout = storage::open_directory(&checkout).unwrap();
+    let result = f.git.verify_relocated_worktree(&checkout, &bare, &cancel);
+    assert!(result.is_err());
+    assert_eq!(fs::metadata(&shared).unwrap().modified().unwrap(), before);
 }
 
 #[test]

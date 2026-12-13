@@ -1,6 +1,7 @@
 use crate::{WorkspaceError, storage};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    cell::RefCell,
     ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -14,6 +15,14 @@ pub(crate) struct BoundPending<'a> {
     data: &'a storage::OpenDirectory,
     operations: storage::OpenDirectory,
     pending: storage::OpenDirectory,
+    checkpoint: RefCell<Option<Checkpoint>>,
+}
+
+#[derive(PartialEq)]
+struct Checkpoint {
+    filename: String,
+    identity: storage::DirectoryIdentity,
+    bytes: Vec<u8>,
 }
 
 impl<'a> BoundPending<'a> {
@@ -22,15 +31,16 @@ impl<'a> BoundPending<'a> {
         let operations = data
             .ensure_child(OsStr::new("operations"))
             .map_err(file_error)?;
-        data.sync_entries().map_err(file_error)?;
+        sync_journal_directory(data).map_err(file_error)?;
         let pending = operations
             .ensure_child(OsStr::new("pending"))
             .map_err(file_error)?;
-        operations.sync_entries().map_err(file_error)?;
+        sync_journal_directory(&operations).map_err(file_error)?;
         let bound = Self {
             data,
             operations,
             pending,
+            checkpoint: RefCell::default(),
         };
         bound.verify_location()?;
         Ok(bound)
@@ -44,12 +54,16 @@ impl<'a> BoundPending<'a> {
     pub(crate) fn open_if_exists(
         data: &'a storage::OpenDirectory,
     ) -> Result<Option<Self>, WorkspaceError> {
-        let open = || -> io::Result<_> {
-            let operations = data.open_child(OsStr::new("operations"))?;
-            let pending = operations.open_child(OsStr::new("pending"))?;
-            Ok((operations, pending))
+        let operations = data.open_child(OsStr::new("operations"));
+        data.verify_location().map_err(file_error)?;
+        let operations = match operations {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result.map_err(file_error)?,
         };
-        let (operations, pending) = match open() {
+        let pending = operations.open_child(OsStr::new("pending"));
+        data.verify_location().map_err(file_error)?;
+        operations.verify_location().map_err(file_error)?;
+        let pending = match pending {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             result => result.map_err(file_error)?,
         };
@@ -57,6 +71,7 @@ impl<'a> BoundPending<'a> {
             data,
             operations,
             pending,
+            checkpoint: RefCell::default(),
         };
         bound.verify_location()?;
         Ok(Some(bound))
@@ -69,9 +84,11 @@ impl<'a> BoundPending<'a> {
         Ok(())
     }
 
-    pub(crate) fn entries(&self) -> Result<fs::ReadDir, WorkspaceError> {
+    pub(crate) fn entry_names(
+        &self,
+    ) -> Result<impl Iterator<Item = io::Result<std::ffi::OsString>> + use<>, WorkspaceError> {
         self.verify_location()?;
-        fs::read_dir(&self.pending.path).map_err(file_error)
+        self.pending.entry_names().map_err(file_error)
     }
 
     pub(crate) fn inspect_only(&self, filename: &str) -> Result<(), WorkspaceError> {
@@ -90,22 +107,58 @@ impl<'a> BoundPending<'a> {
 
     pub(crate) fn sync_for_replay(&self, filename: &str) -> Result<(), WorkspaceError> {
         self.inspect_only(filename)?;
-        self.pending.sync_entries().map_err(file_error)?;
-        self.operations.sync_entries().map_err(file_error)
+        sync_journal_directory(&self.pending).map_err(file_error)?;
+        sync_journal_directory(&self.operations).map_err(file_error)?;
+        sync_journal_directory(self.data).map_err(file_error)
     }
 
     pub(crate) fn read_record<T: DeserializeOwned>(
         &self,
         filename: &str,
     ) -> Result<T, WorkspaceError> {
+        let current = self.observe_checkpoint(filename)?;
+        let record = decode_record(&current.bytes)?;
+        let mut checkpoint = self.checkpoint.borrow_mut();
+        if let Some(previous) = checkpoint
+            .as_ref()
+            .filter(|entry| entry.filename == filename)
+            && previous != &current
+        {
+            return Err(checkpoint_changed());
+        }
+        *checkpoint = Some(current);
+        Ok(record)
+    }
+
+    fn observe_checkpoint(&self, filename: &str) -> Result<Checkpoint, WorkspaceError> {
         self.verify_location()?;
         let file = self
             .pending
             .open_regular_file(OsStr::new(filename))
             .map_err(file_error)?;
-        let record = read_record(file)?;
+        let identity = storage::opened_file_identity(&file).map_err(file_error)?;
+        let bytes = record_bytes(&file)?;
+        let current = self
+            .pending
+            .open_regular_file(OsStr::new(filename))
+            .map_err(file_error)?;
+        if storage::opened_file_identity(&current).map_err(file_error)? != identity {
+            return Err(checkpoint_changed());
+        }
         self.verify_location()?;
-        Ok(record)
+        Ok(Checkpoint {
+            filename: filename.to_owned(),
+            identity,
+            bytes,
+        })
+    }
+
+    fn verify_checkpoint(&self, filename: &str) -> Result<(), WorkspaceError> {
+        let current = self.observe_checkpoint(filename)?;
+        if self.checkpoint.borrow().as_ref() != Some(&current) {
+            return Err(checkpoint_changed());
+        }
+        Ok(())
     }
 
     pub(crate) fn save(
@@ -119,29 +172,58 @@ impl<'a> BoundPending<'a> {
         // a repair record. Both directories stay bound until the sync completes.
         let mut stage =
             storage::bound_file::StagedFile::new(&self.operations).map_err(file_error)?;
-        write_record(stage.file_mut(), record)?;
-        let name = OsStr::new(filename);
-        if !initial {
-            self.pending.open_regular_file(name).map_err(file_error)?;
+        let bytes = serde_json::to_vec(record).map_err(file_error)?;
+        if bytes.len() as u64 > MAX_RECORD {
+            return Err(conflict("The operation record is too large."));
         }
-        self.verify_location()?;
-        stage
-            .publish(&self.pending, name, initial)
-            .map_err(file_error)?;
-        self.pending.sync_entries().map_err(sync_error)?;
-        self.operations.sync_entries().map_err(sync_error)
+        let file = stage.file_mut();
+        file.write_all(&bytes).map_err(file_error)?;
+        file.sync_all().map_err(file_error)?;
+        let identity = storage::opened_file_identity(file).map_err(file_error)?;
+        let name = OsStr::new(filename);
+        stage.publish_when(
+            &self.pending,
+            name,
+            initial,
+            || {
+                self.inspect_only(filename)?;
+                if !initial {
+                    self.verify_checkpoint(filename)?;
+                }
+                Ok(())
+            },
+            file_error,
+        )?;
+        self.checkpoint.replace(Some(Checkpoint {
+            filename: filename.to_owned(),
+            identity,
+            bytes,
+        }));
+        sync_journal_directory(&self.pending).map_err(sync_error)?;
+        sync_journal_directory(&self.operations).map_err(sync_error)
     }
 
     pub(crate) fn remove(&self, filename: &str) -> Result<(), WorkspaceError> {
-        self.inspect_only(filename)?;
         // The registry update may already have been renamed on a prior run.
-        self.data.sync_entries().map_err(file_error)?;
+        sync_journal_directory(self.data).map_err(file_error)?;
+        self.inspect_only(filename)?;
         let name = OsStr::new(filename);
-        self.pending.open_regular_file(name).map_err(file_error)?;
-        self.verify_location()?;
+        self.verify_checkpoint(filename)?;
         self.pending.unlink_entry(name).map_err(file_error)?;
-        self.pending.sync_entries().map_err(file_error)
+        self.checkpoint.replace(None);
+        sync_journal_directory(&self.pending).map_err(file_error)
     }
+}
+
+fn sync_journal_directory(directory: &storage::OpenDirectory) -> io::Result<()> {
+    #[cfg(unix)]
+    return directory.sync_entries();
+    #[cfg(windows)]
+    return directory.open_flush_handle()?.sync_all();
+}
+
+fn checkpoint_changed() -> WorkspaceError {
+    conflict("The pending operation checkpoint changed. Keep it for inspection.")
 }
 
 fn file_error(error: impl std::fmt::Display) -> WorkspaceError {
@@ -259,6 +341,10 @@ pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<T, WorkspaceError
 }
 
 fn read_record<T: DeserializeOwned>(file: File) -> Result<T, WorkspaceError> {
+    decode_record(&record_bytes(&file)?)
+}
+
+fn record_bytes(file: &File) -> Result<Vec<u8>, WorkspaceError> {
     let mut bytes = Vec::new();
     file.take(MAX_RECORD + 1)
         .read_to_end(&mut bytes)
@@ -266,7 +352,11 @@ fn read_record<T: DeserializeOwned>(file: File) -> Result<T, WorkspaceError> {
     if bytes.len() as u64 > MAX_RECORD {
         return Err(conflict("The operation record is too large."));
     }
-    serde_json::from_slice(&bytes)
+    Ok(bytes)
+}
+
+fn decode_record<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, WorkspaceError> {
+    serde_json::from_slice(bytes)
         .map_err(|_| conflict("The operation record cannot be read or uses an unsupported format."))
 }
 
@@ -311,6 +401,38 @@ mod tests {
         assert_eq!(journal.read_record::<u32>(name).unwrap(), 2);
         journal.remove(name).unwrap();
         assert!(journal.read_record::<u32>(name).is_err());
+    }
+
+    #[test]
+    fn bound_journal_preserves_a_replaced_checkpoint_even_with_identical_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let data = storage::open_directory(&root.path().canonicalize().unwrap()).unwrap();
+        let journal = BoundPending::create(&data).unwrap();
+        let name = "repair.json";
+        journal.save(name, &1, true).unwrap();
+        let path = data.path.join("operations/pending").join(name);
+        let original = path.with_extension("original");
+        let replacement = data.path.join("operations/replacement");
+        fs::write(&replacement, b"1").unwrap();
+        fs::rename(&path, &original).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        fs::remove_file(original).unwrap();
+
+        assert!(journal.save(name, &2, false).is_err());
+        assert!(journal.remove(name).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bound_journal_cannot_report_absence_in_detached_app_data() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("app-data");
+        fs::create_dir(&path).unwrap();
+        let data = storage::open_directory(&path).unwrap();
+        fs::rename(&path, path.with_extension("original")).unwrap();
+        fs::create_dir_all(path.join("operations/pending")).unwrap();
+        assert!(BoundPending::open_if_exists(&data).is_err());
     }
 
     #[cfg(unix)]

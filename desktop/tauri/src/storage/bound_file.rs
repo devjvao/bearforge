@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::{ffi::OsStr, fs::File, io};
 
 #[cfg(windows)]
@@ -7,8 +8,6 @@ use super::{OpenDirectory, require_leaf, require_regular_file};
 
 #[cfg(unix)]
 use rustix::fs::{self, AtFlags, Dir, Mode, OFlags};
-#[cfg(unix)]
-use std::{ffi::OsString, os::unix::fs::MetadataExt};
 
 impl OpenDirectory {
     pub(crate) fn verify_location(&self) -> io::Result<()> {
@@ -23,6 +22,30 @@ impl OpenDirectory {
         return self.handle().sync_all();
         #[cfg(windows)]
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn open_flush_handle(&self) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        self.verify_location()?;
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&self.path)?;
+        let metadata = handle.metadata()?;
+        if !metadata.is_dir()
+            || super::is_link(&metadata)
+            || super::opened_file_identity(&handle)? != self.identity
+        {
+            return Err(io::Error::other("the verified directory changed"));
+        }
+        Ok(handle)
     }
 
     pub(crate) fn ensure_child(&self, name: &OsStr) -> io::Result<OpenDirectory> {
@@ -93,43 +116,35 @@ impl OpenDirectory {
 
 pub(crate) struct StagedFile<'a> {
     directory: &'a OpenDirectory,
-    #[cfg(unix)]
     name: OsString,
-    #[cfg(unix)]
     file: File,
-    #[cfg(windows)]
-    file: tempfile::NamedTempFile,
 }
 
 impl<'a> StagedFile<'a> {
     pub(crate) fn new(directory: &'a OpenDirectory) -> io::Result<Self> {
+        let name = OsString::from(format!(".write-{}", uuid::Uuid::new_v4()));
         #[cfg(unix)]
-        {
-            let name = OsString::from(format!(".write-{}", uuid::Uuid::new_v4()));
-            let file = File::from(fs::openat(
-                directory.handle(),
-                &name,
-                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_bits_truncate(0o600),
-            )?);
-            Ok(Self {
-                directory,
-                name,
-                file,
-            })
-        }
+        let file = File::from(fs::openat(
+            directory.handle(),
+            &name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )?);
         #[cfg(windows)]
-        {
-            let file = tempfile::NamedTempFile::new_in(&directory.path)?;
-            Ok(Self { directory, file })
-        }
+        let file = fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(directory.path.join(&name))?;
+        Ok(Self {
+            directory,
+            name,
+            file,
+        })
     }
 
     pub(crate) fn file_mut(&mut self) -> &mut File {
-        #[cfg(unix)]
-        return &mut self.file;
-        #[cfg(windows)]
-        return self.file.as_file_mut();
+        &mut self.file
     }
 
     pub(crate) fn publish(
@@ -138,14 +153,36 @@ impl<'a> StagedFile<'a> {
         name: &OsStr,
         exclusive: bool,
     ) -> io::Result<()> {
-        require_leaf(name)?;
-        self.directory.verify_location()?;
-        destination.verify_location()?;
+        self.publish_when(destination, name, exclusive, || Ok(()), |error| error)
+    }
+
+    pub(crate) fn publish_when<E>(
+        self,
+        destination: &OpenDirectory,
+        name: &OsStr,
+        exclusive: bool,
+        verify: impl FnOnce() -> Result<(), E>,
+        io_error: impl Fn(io::Error) -> E,
+    ) -> Result<(), E> {
+        require_leaf(name).map_err(&io_error)?;
+        self.directory.verify_location().map_err(&io_error)?;
+        destination.verify_location().map_err(&io_error)?;
+        if !self.still_owns_name() {
+            return Err(io_error(io::Error::other("the staged file name changed")));
+        }
+        verify()?;
+        self.publish_verified(destination, name, exclusive)
+            .map_err(io_error)
+    }
+
+    fn publish_verified(
+        &self,
+        destination: &OpenDirectory,
+        name: &OsStr,
+        exclusive: bool,
+    ) -> io::Result<()> {
         #[cfg(unix)]
         {
-            if !self.still_owns_name() {
-                return Err(io::Error::other("the staged file name changed"));
-            }
             if exclusive {
                 self.publish_exclusive(destination, name)?;
             } else {
@@ -160,13 +197,26 @@ impl<'a> StagedFile<'a> {
         }
         #[cfg(windows)]
         {
-            let path = destination.path.join(name);
-            let result = if exclusive {
-                self.file.persist_noclobber(path)
-            } else {
-                self.file.persist(path)
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
             };
-            result.map(drop).map_err(|error| error.error)
+
+            let wide = |path: &OsStr| path.encode_wide().chain([0]).collect::<Vec<_>>();
+            let source = wide(self.directory.path.join(&self.name).as_os_str());
+            let path = wide(destination.path.join(name).as_os_str());
+            let flags = MOVEFILE_WRITE_THROUGH
+                | if exclusive {
+                    0
+                } else {
+                    MOVEFILE_REPLACE_EXISTING
+                };
+            // The two NUL-terminated UTF-16 buffers stay alive throughout the call.
+            // A same-volume write-through move publishes the already-synced file.
+            if unsafe { MoveFileExW(source.as_ptr(), path.as_ptr(), flags) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
         }
     }
 
@@ -199,21 +249,17 @@ impl<'a> StagedFile<'a> {
         Ok(())
     }
 
-    #[cfg(unix)]
     fn still_owns_name(&self) -> bool {
-        let Ok(metadata) = self.file.metadata() else {
+        let Ok(identity) = super::opened_file_identity(&self.file) else {
             return false;
         };
         self.directory
             .open_regular_file(&self.name)
-            .and_then(|observed| observed.metadata())
-            .is_ok_and(|observed| {
-                observed.dev() == metadata.dev() && observed.ino() == metadata.ino()
-            })
+            .and_then(|observed| super::opened_file_identity(&observed))
+            .is_ok_and(|observed| observed == identity)
     }
 }
 
-#[cfg(unix)]
 impl Drop for StagedFile<'_> {
     fn drop(&mut self) {
         if self.still_owns_name() {

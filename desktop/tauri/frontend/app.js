@@ -34,7 +34,7 @@ const storage = createStorageSession(invoke, render);
 const driftReview = createDriftRecoverySession(invoke, render, async review => {
   const result = await repairs.run('confirm_recovery_repair', { token: review.token }, review);
   if (result === undefined) throw new Error(repairs.state.feedback || 'Could not start the reviewed repair.');
-});
+}, () => !recovery.active());
 const renderDriftReview = bindDriftRecoveryView(elements, driftReview, {
   active: () => repairs.state.requestId !== null,
   pending: target => {
@@ -47,6 +47,7 @@ const renderDriftReview = bindDriftRecoveryView(elements, driftReview, {
   },
   progress: () => repairs.state.feedback,
   pause: () => repairs.pause(),
+  canPause: () => repairs.state.pauseReady,
   pausing: () => repairs.state.pausing,
   focusTargets: recoveryFocusTargets,
 });
@@ -59,14 +60,13 @@ const credentialStorageLimitation = async () => {
   catch (error) { return messageFor(error, 'Could not check whether saved connections are supported.'); }
 };
 const { renderConnections, openAdd } = bindConnectionsView(elements, connections, credentialStorageLimitation);
-const clones = createCloneSession(invoke, render, () => Promise.all([loadRepositoryLibrary(), connections.load()]));
+const clones = createCloneSession(invoke, render, reloadCatalogAfterMutation);
 const prs = createPullRequestSession(invoke, render);
 const renderPullRequests = bindPullRequestsView(elements, prs, connections, () => navigate('connections'));
-const imports = createImportSession(invoke, render, () =>
-  Promise.all([loadRepositoryLibrary(), connections.load()])
-);
+const imports = createImportSession(invoke, render, reloadCatalogAfterMutation);
 const renderImport = bindImportView(elements, imports, connections, () => navigate('connections'));
 const additions = createWorktreeAddSession(invoke, render, async (workspaceId, repositoryId, succeeded) => {
+  if (succeeded) advisoryScan.invalidateScope('workspace', workspaceId);
   await Promise.all([
     session.loadWorkspaces(),
     loadRepositoryLibrary(),
@@ -78,19 +78,16 @@ const additions = createWorktreeAddSession(invoke, render, async (workspaceId, r
     render();
   }
 });
-const repairs = createOperationSession('repair', invoke, render, async (workspaceId, repositoryId, succeeded) => {
-  await Promise.all([session.loadWorkspaces(), loadRepositoryLibrary(), storage.load()]);
-  if (session.state.workspace?.id !== workspaceId) return;
-  if (succeeded && !repositoryId) {
-    await session.openRegistered(workspaceId);
-    return;
+const repairs = createOperationSession('repair', invoke, render, async (workspaceId, repositoryId, succeeded, generation) => {
+  let checkingWorkspace;
+  if (session.state.workspace?.id === workspaceId) {
+    if (succeeded && repositoryId && generation === selectionGeneration) {
+      preferredWorktree = { workspaceId, repositoryId, generation };
+    }
+    checkingWorkspace = session.refresh();
   }
-  if (succeeded) {
-    attentionOnly = false;
-    preferredWorktree = { workspaceId, repositoryId };
-  }
-  await session.refresh();
-});
+  await Promise.all([checkingWorkspace, session.loadWorkspaces(), loadRepositoryLibrary(), storage.load()]);
+}, () => selectionGeneration);
 const recovery = bindRecoveryView(elements, clones, additions, imports, session, repairs);
 const renderAdd = bindWorktreeAddView(elements, additions, () => navigate('repositories'));
 const renderClone = bindCloneView(elements, clones, storage, openAdd);
@@ -125,6 +122,12 @@ let shownAttention;
 let attentionOnly = false;
 let selectedRepositoryId;
 let preferredWorktree;
+let selectionGeneration = 0;
+
+function reloadCatalogAfterMutation(_workspaceId, _repositoryId, succeeded) {
+  if (succeeded) advisoryScan.invalidateScope('storage');
+  return Promise.all([loadRepositoryLibrary(), connections.load(), storage.load()]);
+}
 
 function appendCell(row, value, header = false) {
   const element = document.createElement(header ? 'th' : 'td');
@@ -338,7 +341,7 @@ function renderRepositoryDetails(rows) {
   elements['detail-issue-path'].textContent = affectedPath;
   setBadge(elements['detail-status'], item);
   elements['review-missing-checkout'].hidden = !canReviewMissingCheckout(item);
-  elements['review-missing-checkout'].disabled = session.state.loading || !!session.state.openingId;
+  elements['review-missing-checkout'].disabled = !canStartCheckoutReview();
   for (const row of elements['repository-rows'].rows) {
     const selected = row.dataset.repository === selectedRepositoryId;
     row.classList.toggle('selected', selected);
@@ -347,6 +350,20 @@ function renderRepositoryDetails(rows) {
 }
 
 function renderRepositories(state) {
+  if (preferredWorktree?.workspaceId === state.workspace.id && !state.openingId) {
+    const { repositoryId, generation } = preferredWorktree;
+    if (generation !== undefined && generation !== selectionGeneration) {
+      preferredWorktree = undefined;
+    } else {
+      if ((generation === undefined || !state.loading) && !state.statusError && !state.workspaceIssue &&
+          state.rows.some(item => item.id === repositoryId)) {
+        selectedRepositoryId = repositoryId;
+        if (generation !== undefined) attentionOnly = false;
+        preferredWorktree = undefined;
+      }
+      if (!state.loading) preferredWorktree = undefined;
+    }
+  }
   const filtered = attentionOnly ? state.rows.filter(needsAttention) : state.rows;
   if (shownRows !== state.rows || shownAttention !== attentionOnly) {
     const previous = new Map((shownRows ?? []).map(item => [item.id, item]));
@@ -368,6 +385,7 @@ function renderRepositories(state) {
         row.setAttribute('role', 'row');
         row.dataset.repository = item.id;
         const button = textButton(item.id, () => {
+          ++selectionGeneration;
           selectedRepositoryId = item.id;
           render();
         });
@@ -383,14 +401,6 @@ function renderRepositories(state) {
     for (const row of existing.values()) row.remove();
     if (focused?.isConnected && document.activeElement !== focused) focused.focus({preventScroll:true});
   }
-  if (preferredWorktree?.workspaceId === state.workspace.id && !state.openingId) {
-    if (filtered.some(item => item.id === preferredWorktree.repositoryId)) {
-      selectedRepositoryId = preferredWorktree.repositoryId;
-      preferredWorktree = undefined;
-    } else if (!state.loading) {
-      preferredWorktree = undefined;
-    }
-  }
   if (!selectedRepositoryId || (!state.loading && !filtered.some(item => item.id === selectedRepositoryId))) {
     selectedRepositoryId = filtered[0]?.id;
   }
@@ -402,7 +412,7 @@ function renderRepositories(state) {
   elements['show-all'].setAttribute('aria-pressed', String(!attentionOnly));
   elements['show-attention'].setAttribute('aria-pressed', String(attentionOnly));
 
-  elements['empty-title'].hidden = filtered.length > 0 || !!state.statusError;
+  elements['empty-title'].hidden = filtered.length > 0 || !!state.statusError || !!state.detailIssue;
   elements['empty-title'].textContent = state.loading ? 'Reading workspace status…'
     : attentionOnly ? 'No worktrees need attention.' : 'This workspace has no worktrees.';
 }
@@ -477,10 +487,10 @@ function renderAdvisories() {
   const status = storage.state.status;
   const folder = visibleView === 'repositories' && !storage.state.loading && !storage.state.readFailed &&
     status?.kind === 'verified' ? status.folder : null;
-  if (workspace) advisoryScan.setTarget('workspace', workspace.folder, workspace.id);
+  if (workspace && !session.state.loading) advisoryScan.setTarget('workspace', workspace.folder, workspace.id);
   else if (folder) advisoryScan.setTarget('storage', folder);
   else advisoryScan.setTarget(null);
-  renderWorkspaceAdvisories(!!workspace);
+  renderWorkspaceAdvisories(!!workspace, session.state.loading);
   renderStorageAdvisories(!!folder);
 }
 
@@ -518,7 +528,7 @@ function render() {
   renderConnections();
   renderClone();
   renderImport();
-  renderPullRequests(workspace?.id, state.loading || state.statusError ? null : state.rows);
+  renderPullRequests(workspace?.id, state.loading || state.statusError || state.workspaceIssue ? null : state.rows);
   renderAdvisories();
   renderAdd();
   renderDriftReview();
@@ -533,7 +543,7 @@ function render() {
     renderWorkspaceLabel(elements['workspace-title'], workspace.name);
     renderWorkspaceLabel(elements['workspace-path'], displayFolder(workspace.folder));
     const savedCount = state.workspaces.find(item => item.id === workspace.id)?.worktreeCount;
-    const count = state.loading || state.statusError ? savedCount : state.rows.length;
+    const count = state.loading || state.statusError || state.workspaceIssue ? savedCount : state.rows.length;
     const issue = state.detailIssue;
     elements['workspace-detail-count'].textContent = count === null || count === undefined ? '' : worktreeLabel(count);
     elements['workspace-path-issue'].hidden = !issue;
@@ -541,10 +551,10 @@ function render() {
     elements.refresh.textContent = issue || state.statusError ? 'Check again' : 'Refresh status';
     elements['locate-open-workspace'].hidden = !canLocateOriginal(issue);
     elements['locate-open-workspace'].disabled = state.loading || !!state.openingId;
-    elements['add-worktree'].disabled = state.loading || !!state.statusError || !!state.storageIssue || recovery.busy();
+    elements['add-worktree'].disabled = state.loading || !!state.statusError || !!state.workspaceIssue || !!state.storageIssue || recovery.busy();
     elements['status-warning'].hidden = !state.statusError || !!state.workspaceIssue;
     elements['status-warning'].textContent = state.statusError;
-    const warnings = state.storageIssue ? [] : state.warnings;
+    const warnings = state.warnings.filter(message => message !== state.storageIssue?.message);
     elements.warnings.hidden = warnings.length === 0;
     elements.warnings.replaceChildren(...warnings.map(message => {
       const warning = document.createElement('li');
@@ -571,6 +581,7 @@ function render() {
 }
 
 function navigate(nextPage, keepSearch = false) {
+  ++selectionGeneration;
   driftReview.close();
   if (additions.state.form !== 'closed') void additions.close();
   page = nextPage;
@@ -585,6 +596,7 @@ function navigate(nextPage, keepSearch = false) {
 }
 
 async function openWorkspace(workspaceId, repositoryId) {
+  ++selectionGeneration;
   driftReview.close();
   const selection = repositoryId ? { workspaceId, repositoryId } : undefined;
   preferredWorktree = selection;
@@ -673,9 +685,14 @@ elements['locate-open-workspace'].addEventListener('click', () => {
   const { workspace, workspaceIssue } = session.state;
   if (workspace && canLocateOriginal(workspaceIssue)) void driftReview.locate(workspace.id);
 });
+function canStartCheckoutReview() {
+  const { workspace, loading, openingId, statusError, workspaceIssue } = session.state;
+  return !!workspace && !loading && !openingId && !statusError && !workspaceIssue;
+}
+
 elements['review-missing-checkout'].addEventListener('click', () => {
   const { workspace, rows } = session.state;
-  if (workspace && canReviewMissingCheckout(rows.find(row => row.id === selectedRepositoryId))) {
+  if (canStartCheckoutReview() && canReviewMissingCheckout(rows.find(row => row.id === selectedRepositoryId))) {
     void driftReview.recreate(workspace.id, selectedRepositoryId);
   }
 });
@@ -693,15 +710,21 @@ document.addEventListener('keydown', event => {
 });
 elements['choose-folder'].addEventListener('click', session.choose);
 elements['retry-workspaces'].addEventListener('click', session.loadWorkspaces);
-elements['worktrees-tab'].addEventListener('click', renderAdvisories);
-elements['pr-tab'].addEventListener('click', renderAdvisories);
+for (const tab of ['worktrees-tab', 'pr-tab']) {
+  elements[tab].addEventListener('click', () => {
+    ++selectionGeneration;
+    renderAdvisories();
+  });
+}
 elements['create-workspace'].addEventListener('click', session.confirmCreation);
 elements.refresh.addEventListener('click', session.refresh);
 elements['show-all'].addEventListener('click', () => {
+  ++selectionGeneration;
   attentionOnly = false;
   renderRepositories(session.state);
 });
 elements['show-attention'].addEventListener('click', () => {
+  ++selectionGeneration;
   attentionOnly = true;
   renderRepositories(session.state);
 });

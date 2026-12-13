@@ -206,7 +206,7 @@ test('advisory controls preserve keyboard focus through scan start and completio
   }
 });
 
-test('invalidating an advisory target does not move focus to Check', () => {
+test('in-place invalidation returns focus to Check and navigation leaves focus alone', () => {
   const previousDocument = globalThis.document;
   globalThis.document = { createElement: () => new Element() };
   try {
@@ -219,7 +219,7 @@ test('invalidating an advisory target does not move focus to Check', () => {
     cancel.focus();
     session.state.checking = false;
     render(true);
-    assert.notEqual(document.activeElement, check);
+    assert.equal(document.activeElement, check);
 
     const destination = new Element();
     destination.focus();
@@ -229,6 +229,46 @@ test('invalidating an advisory target does not move focus to Check', () => {
     if (previousDocument === undefined) delete globalThis.document;
     else globalThis.document = previousDocument;
   }
+});
+
+test('the idle advisory live region stays exposed and repeated renders preserve its text', () => {
+  const previousDocument = globalThis.document;
+  globalThis.document = { createElement: () => new Element() };
+  try {
+    const elements = advisoryElements();
+    const status = elements['workspace-advisory-status'];
+    let writes = 0, content = '';
+    Object.defineProperty(status, 'textContent', {
+      get: () => content,
+      set: value => { ++writes; content = value; },
+    });
+    const session = { state: { checking: false }, check() {}, cancel() {} };
+    const render = bindAdvisoryView(elements, 'workspace', session);
+    render(true);
+    assert.equal(status.hidden, false);
+    assert.equal(writes, 0);
+    session.state.checking = true;
+    render(true);
+    render(true);
+    assert.match(content, /Checking local folders/);
+    assert.equal(writes, 1);
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  }
+});
+
+test('a successful mutation can invalidate a same-target advisory without starting a scan', async () => {
+  const { calls, scans, session } = scanFixture();
+  session.setTarget('storage', 'D:/Bare');
+  const scan = session.check();
+  await tick();
+  session.invalidateScope('storage');
+  scans[0].resolve(complete([{ kind: 'unregistered_bare', path: 'D:/Bare/api.git' }]));
+  await scan;
+  assert.equal(session.state.result, null);
+  assert.equal(session.state.checking, false);
+  assert.deepEqual(calls.map(([command]) => command), ['begin_advisory_scan', 'scan_path_advisories', 'cancel_advisory_scan']);
 });
 
 test('advisory panels render Git types, paths, and managed relationships separately', () => {

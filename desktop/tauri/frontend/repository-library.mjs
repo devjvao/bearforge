@@ -101,8 +101,7 @@ function renderCatalog() {
 }
 
 function renderCatalogStorageIssue() {
-  const catalogIssue = catalog?.entries.find(entry => entry.issue?.asset === 'storage')?.issue;
-  const issue = catalogRegistryUnavailable ? null : (catalogIssue ?? storageStatusIssue);
+  const issue = catalogRegistryUnavailable ? null : storageStatusIssue;
   const guidance = backupGuidance(issue);
   storageIssue.hidden = !issue;
   storageBackup.hidden = !guidance;
@@ -155,6 +154,7 @@ export async function loadRepositoryLibrary() {
     if (current !== request) return;
     catalogRegistryUnavailable = false;
     catalog = {entries, savedIds};
+    if (reassignment && !canReassign(reassignment.id, reassignment.connectionId)) invalidateReassignment();
     renderCatalog();
   } catch (error) {
     if (current !== request) return;
@@ -165,10 +165,7 @@ export async function loadRepositoryLibrary() {
     count.hidden = true;
     state.hidden = true;
     renderCatalogStorageIssue();
-    if (reassignment) {
-      reassignment.stale = true;
-      closeReassignment();
-    }
+    invalidateReassignment();
     errorMessage.textContent = messageFor(error, 'Could not read the repository catalog.');
     registryBackup.hidden = !catalogRegistryUnavailable;
     errorPanel.hidden = false;
@@ -178,6 +175,17 @@ export async function loadRepositoryLibrary() {
       rows.setAttribute('aria-busy', 'false');
     }
   }
+}
+
+function canReassign(id, connectionId) {
+  return !!catalog?.savedIds && !catalog.savedIds.has(connectionId) &&
+    catalog.entries.some(entry => entry.id === id && entry.connectionId === connectionId);
+}
+
+function invalidateReassignment() {
+  if (!reassignment) return;
+  reassignment.stale = true;
+  closeReassignment();
 }
 
 function renderReassignment() {
@@ -194,7 +202,9 @@ function renderReassignment() {
 }
 
 async function openReassignment(id) {
-  const review = {id, options:null, busy:false, message:'Reading matching connections…'};
+  const connectionId = catalog?.entries.find(entry => entry.id === id)?.connectionId;
+  if (!connectionId || !canReassign(id, connectionId) || reassignment) return;
+  const review = {id, connectionId, options:null, busy:false, message:'Reading matching connections…'};
   reassignment = review;
   select.replaceChildren(new Option('Choose a connection', ''));
   by('reassign-repository').textContent = id;
@@ -203,6 +213,10 @@ async function openReassignment(id) {
   try {
     const options = await invoke('repository_reassignment_options', {repositoryId:id});
     if (reassignment !== review) return;
+    if (options.previousConnectionId !== review.connectionId) {
+      invalidateReassignment();
+      return;
+    }
     review.options = options;
     for (const account of options.accounts) select.add(new Option(account.name, account.id));
     review.message = options.accounts.length ? '' : 'Add a connection for this installation to continue.';

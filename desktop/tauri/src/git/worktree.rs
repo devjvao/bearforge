@@ -3,13 +3,12 @@ mod origin;
 mod pointers;
 mod recovery_checkout;
 mod recovery_refs;
+mod recovery_write;
+pub(crate) use recovery_write::RecoveryWrite;
 mod ref_case;
 use super::{
     Git, GitRead, RemoteUrl,
-    local_clone::{
-        CLONE_TIMEOUT, GitWriteFailure, git_path, run_clone_with_hint, run_git_write,
-        run_git_write_with_pause_before_spawn,
-    },
+    local_clone::{CLONE_TIMEOUT, git_path, run_clone_with_hint, run_git_write},
     strip_line_end,
 };
 use std::{
@@ -55,9 +54,12 @@ impl Git {
         // Validate the full ref to avoid Git interpreting checkout shorthand.
         let mut cmd = self.isolated_command();
         cmd.args(["check-ref-format", &format!("refs/heads/{branch}")]);
-        Self::read_command_cancellable(cmd, "check-ref-format", cancel)
-            .map_err(|_| invalid.to_owned())?;
-        Ok(())
+        let output = Self::read_command_output_cancellable(cmd, "check-ref-format", cancel)?;
+        match output.status.code() {
+            Some(0) => Ok(()),
+            Some(1) => Err(invalid.into()),
+            _ => Err(format!("Git check-ref-format failed ({}).", output.status)),
+        }
     }
 
     pub(crate) fn verify_managed_origin(&self, bare: &Path, origin: &str) -> Result<(), String> {
@@ -161,6 +163,7 @@ impl Git {
                 if token == b"bare" {
                     record.bare = true;
                 }
+                record.detached |= token == b"detached";
                 record.stale |= token == b"prunable" || token.starts_with(b"prunable ");
                 record.locked |= token == b"locked" || token.starts_with(b"locked ");
                 record.incomplete |= record.stale || token == b"locked initializing";
@@ -197,11 +200,26 @@ impl Git {
         bare: &Path,
         cancel: &AtomicBool,
     ) -> Result<Vec<RecoveryRegistration>, String> {
+        Ok(self
+            .recovery_registration_details(bare, cancel)?
+            .into_iter()
+            .map(|(record, _)| record)
+            .collect())
+    }
+
+    pub(crate) fn recovery_registration_details(
+        &self,
+        bare: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<(RecoveryRegistration, bool)>, String> {
         let mut records: Vec<_> = self
             .guarded_registrations(bare, cancel)?
             .into_iter()
             .filter(|record| !record.bare)
-            .map(RecoveryRegistration::try_from)
+            .map(|record| {
+                let detached = record.detached && record.branch.is_empty();
+                RecoveryRegistration::try_from(record).map(|record| (record, detached))
+            })
             .collect::<Result<_, _>>()?;
         records.sort();
         Ok(records)
@@ -274,11 +292,14 @@ impl Git {
     }
 
     pub(crate) fn recovery_branch_reserved_by_operation(
-        bare: &Path,
+        &self,
+        bare: &crate::storage::OpenDirectory,
         branch: &str,
         cancel: &AtomicBool,
     ) -> Result<bool, String> {
-        operation_reserves_branch(bare, branch, cancel)
+        let branches = operation_reserved_branches(bare, cancel)?;
+        self.recovery_branch_reservations(bare, branch, branches.iter().map(String::as_str), cancel)
+            .map(|matches| !matches.is_empty())
     }
 
     pub(crate) fn recovery_local_branch_tip(
@@ -311,7 +332,14 @@ impl Git {
                         "The saved branch is indirect or has no locally available commit.".into(),
                     );
                 }
-                return Ok(Some(parse_oid(oid)?));
+                let enumerated = parse_oid(oid)?;
+                let mut direct = self.recovery_read_command(bare)?;
+                direct.args(["rev-parse", "--verify", "--end-of-options", &reference]);
+                let resolved = Self::read_command_cancellable(direct, "rev-parse", cancel)?;
+                if parse_oid(resolved.trim_ascii_end())? != enumerated {
+                    return Err("Git resolves the saved branch to a different commit than its exact ref name. Review conflicting branch spellings separately.".into());
+                }
+                return Ok(Some(enumerated));
             }
         }
         // for-each-ref omits dangling symbolic refs. Keep them distinct from absent branches.
@@ -372,6 +400,30 @@ impl Git {
             })
             .map_err(|_| UNVERIFIED_OBJECTS)?;
         if !status.success() || missing || !bare.is_current() {
+            return Err(UNVERIFIED_OBJECTS.into());
+        }
+        // rev-list checks presence. fsck also inflates and validates objects;
+        // its output is streamed away because it can include arbitrary names.
+        let mut integrity = self.recovery_read_command(&bare.path)?;
+        integrity
+            .env(
+                "GIT_GRAFT_FILE",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .args([
+                "fsck",
+                "--full",
+                "--no-reflogs",
+                "--no-dangling",
+                "--no-progress",
+                head,
+            ]);
+        let (status, _, _) =
+            Self::read_command_with_mutation_cancel(integrity, "fsck", cancel, |mut output| {
+                io::copy(&mut output, &mut io::sink())
+            })
+            .map_err(|_| UNVERIFIED_OBJECTS)?;
+        if !status.success() || !bare.is_current() {
             return Err(UNVERIFIED_OBJECTS.into());
         }
         Ok(())
@@ -462,8 +514,18 @@ impl Git {
                 ));
             }
         }
-        if detached && operation_reserves_branch(bare, branch, &AtomicBool::new(false))? {
-            return Err("This branch is in use by a rebase or bisect in another worktree.".into());
+        if detached {
+            let directory = crate::storage::open_directory(bare)
+                .map_err(|_| "The managed bare repository could not be verified.")?;
+            if self.recovery_branch_reserved_by_operation(
+                &directory,
+                branch,
+                &AtomicBool::new(false),
+            )? {
+                return Err(
+                    "This branch is in use by a rebase or bisect in another worktree.".into(),
+                );
+            }
         }
         Ok(())
     }
@@ -780,26 +842,6 @@ impl Git {
             .map_err(|error| error.message)
     }
 
-    pub(crate) fn add_recovered_worktree(
-        &self,
-        bare: &Path,
-        destination: &Path,
-        branch: &str,
-        cancel: &AtomicBool,
-    ) -> Result<(), GitWriteFailure> {
-        let prepare = || {
-            self.validate_add_branch_cancellable(branch, cancel)?;
-            self.validate_recovery_checkout_config(bare, cancel)?;
-            Self::linked_worktree_add_command(
-                self.recovery_read_command(bare)?,
-                destination,
-                branch,
-            )
-        };
-        let cmd = prepare().map_err(GitWriteFailure::not_started)?;
-        run_git_write_with_pause_before_spawn(cmd, cancel, CLONE_TIMEOUT, WORKTREE_ADD_FAILURE)
-    }
-
     fn linked_worktree_add_command(
         mut cmd: std::process::Command,
         destination: &Path,
@@ -845,27 +887,16 @@ impl Git {
         bare: &crate::storage::OpenDirectory,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
-        self.verify_worktree_paths_cancellable(&checkout.path, &bare.path, cancel)?;
         Self::check_read_cancel(cancel)?;
-
-        // Ask Git to parse the index without comparing it to working files or
-        // expanding sparse directories. Neither path touches content filters.
-        let mut command = self.isolated_command();
-        command
-            .arg("-C")
-            .arg(&checkout.path)
-            .args(["ls-files", "--cached", "--sparse", "-z"]);
-        let (status, _, _) = Self::read_command_with_control(
-            command,
-            "ls-files",
-            None,
-            Some(GitRead::advisory(cancel, None)),
-            |mut output| std::io::copy(&mut output, &mut std::io::sink()),
-        )?;
-        if !status.success() {
-            return Err("Git could not read the checkout index. Preserve the checkout and review its Git metadata separately.".into());
-        }
-        Ok(())
+        let (_, admin) = super::advisory::linked_admin_directories(checkout, bare, &bare.path)?;
+        let read = GitRead::advisory(cancel, None);
+        self.verify_linked_configs_for_probe(bare, &admin, checkout, read)?;
+        let index = admin
+            .open_regular_file(std::ffi::OsStr::new("index"))
+            .map_err(|_| "Could not inspect the checkout's Git index.")?;
+        // Parse a private snapshot. Reading the live split index can update
+        // the mtime of its shared index even with optional locks disabled.
+        self.verify_backup_index(bare, index, read)
     }
 
     fn checkout_registration(
@@ -1066,36 +1097,32 @@ fn open_bare_registration_directory(
 
 // Detached HEAD during rebase or bisect still reserves the original
 // branch. Git's worktree list omits it, although worktree add enforces it.
-fn operation_reserves_branch(
-    bare: &Path,
-    branch: &str,
+fn operation_reserved_branches(
+    bare: &crate::storage::OpenDirectory,
     cancel: &AtomicBool,
-) -> Result<bool, String> {
-    use std::io::{ErrorKind, Read};
-    let name = format!("refs/heads/{branch}");
+) -> Result<BTreeSet<String>, String> {
+    use std::{
+        ffi::OsStr,
+        io::{ErrorKind, Read},
+    };
     let unreadable = "Could not verify branch reservations in another worktree.";
-    let directory =
-        crate::storage::open_directory(&bare.join("worktrees")).map_err(|_| unreadable)?;
-    for entry in fs::read_dir(&directory.path).map_err(|_| unreadable)? {
-        Git::check_read_cancel(cancel)?;
-        let path = entry.map_err(|_| unreadable)?.path();
-        let admin = crate::storage::open_directory(&path).map_err(|_| unreadable)?;
+    let mut reserved = BTreeSet::new();
+    open_bare_registration_directory(bare, cancel, |admin| {
         for file in [
             "rebase-merge/head-name",
             "rebase-apply/head-name",
             "rebase-merge/update-refs",
             "BISECT_START",
         ] {
-            let path = admin.path.join(file);
-            let parent = path.parent().expect("worktree state has a parent");
             let read = || -> std::io::Result<Vec<u8>> {
-                crate::storage::check_directory_chain(parent)?;
-                crate::storage::require_regular_file(&fs::symlink_metadata(&path)?)?;
-                let mut options = fs::OpenOptions::new();
-                options.read(true);
-                crate::storage::protect_against_reparse(&mut options);
-                let input = options.open(&path)?;
-                crate::storage::require_regular_file(&input.metadata()?)?;
+                let input = if let Some((parent, name)) = file.split_once('/') {
+                    let state = admin.open_child(OsStr::new(parent))?;
+                    let input = state.open_regular_file(OsStr::new(name))?;
+                    state.verify_location()?;
+                    input
+                } else {
+                    admin.open_regular_file(OsStr::new(file))?
+                };
                 let mut bytes = Vec::new();
                 input
                     .take(super::OUTPUT_LIMIT + 1)
@@ -1107,15 +1134,36 @@ fn operation_reserves_branch(
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 _ => return Err(unreadable.into()),
             };
-            if bytes.split(|b| *b == b'\n').any(|line| {
+            for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
-                line == name.as_bytes() || (file == "BISECT_START" && line == branch.as_bytes())
-            }) {
-                return Ok(true);
+                if let Some(branch) = line.strip_prefix(b"refs/heads/").or_else(|| {
+                    (file == "BISECT_START" && valid_operation_branch(line)).then_some(line)
+                }) {
+                    let branch = std::str::from_utf8(branch).map_err(|_| unreadable)?;
+                    if !valid_operation_branch(branch.as_bytes()) {
+                        return Err(unreadable.into());
+                    }
+                    reserved.insert(branch.to_owned());
+                }
             }
         }
-    }
-    Ok(false)
+        admin.verify_location().map_err(|_| unreadable.to_owned())
+    })?;
+    Ok(reserved)
+}
+
+fn valid_operation_branch(value: &[u8]) -> bool {
+    !value.is_empty()
+        && !value.iter().any(|c| {
+            c.is_ascii_control()
+                || matches!(c, b' ' | b'\\' | b':' | b'~' | b'^' | b'?' | b'*' | b'[')
+        })
+        && value.split(|b| *b == b'/').all(|component| {
+            !component.is_empty()
+                && !component.starts_with(b".")
+                && !component.ends_with(b".lock")
+                && !component.windows(2).any(|pair| pair == b"..")
+        })
 }
 
 #[derive(Default)]
@@ -1124,6 +1172,7 @@ struct Registration {
     branch: Vec<u8>,
     head: String,
     bare: bool,
+    detached: bool,
     incomplete: bool,
     stale: bool,
     locked: bool,

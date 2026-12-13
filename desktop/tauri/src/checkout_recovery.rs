@@ -4,6 +4,7 @@ use journal::check_cancel;
 
 use serde::Serialize;
 use std::{
+    ffi::OsStr,
     fmt, fs, io,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
@@ -32,6 +33,7 @@ pub struct CheckoutRecoveryRegistration {
     #[serde(flatten)]
     pub registration: RecoveryRegistration,
     pub at_saved_path: bool,
+    pub detached: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -109,7 +111,7 @@ impl WorkspaceStore {
         )
     }
 
-    fn review_checkout_recovery_cancellable(
+    pub fn review_checkout_recovery_cancellable(
         &self,
         workspace_id: &str,
         repository_id: &str,
@@ -184,7 +186,10 @@ impl WorkspaceStore {
                 Err(error) => (None, Some(error)),
             };
         check_cancel(cancel)?;
-        let registrations = git_probe(git.recovery_registrations(&bare.path, cancel), cancel)?;
+        let registrations = git_probe(
+            git.recovery_registration_details(&bare.path, cancel),
+            cancel,
+        )?;
         let mut summary = CheckoutRecoverySummary {
             workspace_id: workspace_id.to_owned(),
             repository_id: repository_id.to_owned(),
@@ -211,14 +216,16 @@ impl WorkspaceStore {
                 "It cannot recreate lost per-worktree refs, reflogs, or an unpublished detached commit that no longer survives in Git.",
             ],
         };
-        for mut registration in registrations {
+        for (mut registration, detached) in registrations {
             check_cancel(cancel)?;
-            let at_saved_path = Git::same_advisory_path(&registration.path, &summary.saved_path)
-                .map_err(git_error)?;
+            let at_saved_path =
+                Git::same_recovery_path(&registration.path, &workspace, OsStr::new(repository_id))
+                    .map_err(git_error)?;
             registration.stale |= at_saved_path && !occupied;
             summary.registrations.push(CheckoutRecoveryRegistration {
                 registration,
                 at_saved_path,
+                detached,
             });
         }
         let pending_issue = check_pending_operations(&data.path).err();
@@ -234,6 +241,24 @@ impl WorkspaceStore {
             summary.blockers.push("The bare repository contains nested Git metadata. Review that metadata separately before recovering the checkout.".into());
         }
         let mut other_workspace_at_path = false;
+        let other_branches = registry.workspaces.iter().filter_map(|(id, record)| {
+            if id == workspace_id {
+                return None;
+            }
+            record
+                .members
+                .get(repository_id)
+                .map(|member| member.branch.as_str())
+        });
+        let reservations = git_probe(
+            git.recovery_branch_reservations(
+                &bare,
+                &summary.expected_branch,
+                other_branches,
+                cancel,
+            ),
+            cancel,
+        )?;
         for (id, record) in &registry.workspaces {
             check_cancel(cancel)?;
             if id == workspace_id {
@@ -254,7 +279,7 @@ impl WorkspaceStore {
             if record
                 .members
                 .get(repository_id)
-                .is_some_and(|member| member.branch == summary.expected_branch)
+                .is_some_and(|member| reservations.contains(member.branch.as_str()))
             {
                 summary.blockers.push(format!(
                     "The saved workspace at {} also reserves this branch.",
@@ -274,6 +299,11 @@ impl WorkspaceStore {
             && let Some(head) = &summary.expected_head
             && let Err(error) =
                 checkout_constraints(&git, &bare.path, &workspace.path, head, cancel)
+        {
+            summary.blockers.push(error);
+        }
+        if summary.blockers.is_empty()
+            && let Err(error) = Git::preflight_recovery_flush(&workspace, &bare)
         {
             summary.blockers.push(error);
         }
@@ -426,11 +456,7 @@ fn inspect_registrations(
             .iter()
             .any(|row| row.registration.branch.is_none())
     {
-        match Git::recovery_branch_reserved_by_operation(
-            &bare.path,
-            &summary.expected_branch,
-            cancel,
-        ) {
+        match git.recovery_branch_reserved_by_operation(bare, &summary.expected_branch, cancel) {
             Ok(false) => (),
             Ok(true) => summary.blockers.push(
                 "An in-progress Git operation in another worktree reserves the saved branch."
@@ -456,10 +482,11 @@ fn checkout_constraints(
     head: &str,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    git.validate_recovery_checkout_config(bare, cancel)?;
-    if let Some(reason) =
-        git.checkout_path_conflict_cancellable(bare, workspace, head, false, cancel)?
-    {
+    let directory =
+        storage::open_directory(bare).map_err(|_| "Could not verify the bare repository.")?;
+    git.validate_recovery_write_config_at(&directory, cancel)?;
+    git.check_recovery_attachment_support(cancel)?;
+    if let Some(reason) = git.recovery_checkout_path_conflict(bare, workspace, head, cancel)? {
         return Err(reason);
     }
     checkout_pointer_constraints(git, bare, head, cancel)

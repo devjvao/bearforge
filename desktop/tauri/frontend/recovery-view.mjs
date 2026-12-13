@@ -96,7 +96,8 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
   const all = Object.values(sessions);
   let displayedRecords = [], displayedWorkspaces;
   const load = () => Promise.all(all.map(session => session.loadOperations()));
-  const active = () => all.find(session => session.state.requestId);
+  const activeEntry = () => Object.entries(sessions).find(([, session]) => session.state.requestId);
+  const active = () => activeEntry()?.[1];
   const mostRecent = () => active() || all.reduce((latest, session) =>
     session.state.started > latest.state.started ? session : latest);
   const busy = () => !!active() || all.some(({state}) =>
@@ -152,7 +153,8 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
 
   function render() {
     const states = all.map(session => session.state);
-    const running = active()?.state;
+    const [pauseKind, activeSession] = activeEntry() ?? [];
+    const running = activeSession?.state;
     const pending = states.some(state => state.operations.length);
     const issue = states.find(state => state.operationsError)?.operationsError;
     const loading = states.some(state => state.operationsLoading);
@@ -188,8 +190,7 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
     elements['recovery-feedback'].hidden = !recent.feedback;
     elements['recovery-feedback'].toggleAttribute('data-error', recent.failed);
     elements['stop-recovery'].hidden = !running;
-    elements['stop-recovery'].disabled = !!running?.pausing;
-    const pauseKind = Object.keys(pauseLabels).find(kind => sessions[kind].state.requestId);
+    elements['stop-recovery'].disabled = !running?.pauseReady || !!running.pausing;
     elements['stop-recovery'].textContent = pauseLabels[pauseKind ?? 'clone'];
     const status = elements['operations-status'];
     status.textContent = issue || (loading ? 'Checking for unfinished operations…'
@@ -228,5 +229,5 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
       (feedback.hidden ? elements['settings-operations'] : feedback).focus({ preventScroll: true });
     }
   }
-  return { load, busy, render };
+  return { load, busy, active, render };
 }

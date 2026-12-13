@@ -16,7 +16,9 @@ pub(crate) struct PullRequestInspections {
 
 impl PullRequestInspections {
     fn finish(&mut self, id: &str, snapshot: Option<&WorkspacePullRequests>) -> Result<(), String> {
-        self.requests.token(id).ok_or(CANCELED)?;
+        if !self.requests.is_current(id) {
+            return Err(CANCELED.into());
+        }
         self.requests.finish(id);
         if let Some(snapshot) = snapshot {
             self.workspace_id.clone_from(&snapshot.workspace_id);
@@ -79,7 +81,7 @@ pub(crate) async fn inspect_workspace_pull_requests(
     let (id, flag) = {
         let mut active = inspections(&state)?;
         let id = request_id.unwrap_or_else(|| active.requests.begin());
-        let flag = active.requests.token(&id).ok_or(CANCELED)?;
+        let flag = active.requests.claim(&id).ok_or(CANCELED)?;
         (id, flag)
     };
     let store = state.store.clone();

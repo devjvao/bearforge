@@ -9,6 +9,28 @@ use super::{Git, GitRead};
 use crate::storage::{self, OpenDirectory};
 
 impl Git {
+    pub(crate) fn preflight_recovery_flush(
+        workspace: &OpenDirectory,
+        bare: &OpenDirectory,
+    ) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            for directory in [workspace, bare] {
+                directory.open_flush_handle().map_err(sync_error)?;
+            }
+            match bare.open_child(OsStr::new("worktrees")) {
+                Ok(worktrees) => {
+                    worktrees.open_flush_handle().map_err(sync_error)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(sync_error(error)),
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (workspace, bare);
+        Ok(())
+    }
+
     pub(crate) fn verify_and_sync_recovery_checkout(
         &self,
         checkout: &OpenDirectory,
@@ -36,8 +58,17 @@ impl Git {
             "--",
         ]);
         Self::check_read_cancel(cancel)?;
-        Self::read_command_cancellable(cached, "diff-index", cancel)
-            .map_err(|_| "The checkout index does not match the reviewed commit.".to_owned())?;
+        let diff = Self::read_command_output_cancellable(cached, "diff-index", cancel)?;
+        match diff.status.code() {
+            Some(0) => (),
+            Some(1) => return Err("The checkout index does not match the reviewed commit.".into()),
+            _ => {
+                return Err(format!(
+                    "Git could not compare the checkout index ({}).",
+                    diff.status
+                ));
+            }
+        }
 
         // A new index has no stat cache or skip-worktree/assume-unchanged
         // bits. Git can compare the working files with its usual built-in
@@ -280,22 +311,12 @@ fn sync_tracked_link(parent: &OpenDirectory, name: &OsStr) -> io::Result<()> {
     }
 }
 
-fn sync_directory(directory: &OpenDirectory) -> io::Result<()> {
+pub(super) fn sync_directory(directory: &OpenDirectory) -> io::Result<()> {
     directory.verify_location()?;
     #[cfg(unix)]
     return directory.sync_entries();
     #[cfg(windows)]
-    {
-        let handle = windows_flush_handle(&directory.path)?;
-        let metadata = handle.metadata()?;
-        if !metadata.is_dir()
-            || storage::is_link(&metadata)
-            || storage::opened_file_identity(&handle)? != directory.identity
-        {
-            return Err(io::Error::other("the verified directory changed"));
-        }
-        handle.sync_all()
-    }
+    directory.open_flush_handle()?.sync_all()
 }
 
 #[cfg(windows)]

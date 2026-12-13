@@ -121,7 +121,20 @@ impl WorkspaceStore {
         workspace_id: &str,
         candidate: &Path,
     ) -> Result<WorkspaceRelocationReview, WorkspaceError> {
-        self.inspect_workspace_relocation(workspace_id, candidate, None, &AtomicBool::new(false))
+        self.review_workspace_relocation_cancellable(
+            workspace_id,
+            candidate,
+            &AtomicBool::new(false),
+        )
+    }
+
+    pub fn review_workspace_relocation_cancellable(
+        &self,
+        workspace_id: &str,
+        candidate: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<WorkspaceRelocationReview, WorkspaceError> {
+        self.inspect_workspace_relocation(workspace_id, candidate, None, cancel)
             .map(|inspection| inspection.review)
     }
 

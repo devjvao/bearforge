@@ -17,7 +17,7 @@ use crate::{
     WorkspaceError, WorkspaceMember, WorkspaceStore, WorkspaceSummary, bare_storage,
     git::{Git, Observation},
     path_issue::{PathAsset, PathIssue, PathIssueKind},
-    state::{Registry, next_observation_sequence},
+    state::Registry,
     storage::{self, OpenDirectory},
 };
 
@@ -112,6 +112,16 @@ impl WorkspaceStore {
         &self,
         id: &str,
         cancel: &AtomicBool,
+        observe: impl FnMut(&Row),
+    ) -> Result<WorkspaceStatus, WorkspaceError> {
+        self.workspace_status_stream(id, cancel, |_| {}, observe)
+    }
+
+    pub fn workspace_status_stream(
+        &self,
+        id: &str,
+        cancel: &AtomicBool,
+        observe_workspace: impl FnOnce(&WorkspaceSummary),
         mut observe: impl FnMut(&Row),
     ) -> Result<WorkspaceStatus, WorkspaceError> {
         check_cancel(cancel)?;
@@ -129,6 +139,8 @@ impl WorkspaceStore {
                     directory,
                 ))
             })?;
+        check_cancel(cancel)?;
+        observe_workspace(&workspace);
         check_cancel(cancel)?;
         if members.is_empty() {
             return Ok(WorkspaceStatus {
@@ -175,7 +187,6 @@ impl WorkspaceStore {
             |member| {
                 let mut row = Row::for_member(&workspace.folder, member);
                 let checkout = workspace.folder.join(&member.repository);
-                let started = next_observation_sequence();
                 match inspect(
                     &registry,
                     &member.repository,
@@ -184,7 +195,7 @@ impl WorkspaceStore {
                     git.as_ref(),
                     cancel,
                 ) {
-                    Ok(observation) => {
+                    Ok((observation, started)) => {
                         row.checkout_observation_started = Some(started);
                         row.observe(observation, &checkout);
                     }
@@ -317,7 +328,7 @@ fn inspect(
     checkout: &Path,
     git: Option<&Git>,
     cancel: &AtomicBool,
-) -> Result<Observation, (RowStatus, Option<PathIssue>)> {
+) -> Result<(Observation, u64), (RowStatus, Option<PathIssue>)> {
     let bare = bare_storage::observe_repository(registry, repos, repository).map_err(|issue| {
         let status = if issue.asset == PathAsset::Storage {
             RowStatus::Unavailable
@@ -397,7 +408,7 @@ fn inspect(
     let git = git.ok_or((RowStatus::Unavailable, None))?;
     git.verify_worktree(checkout, &bare.path, cancel)
         .map_err(|message| failure(PathIssueKind::InvalidGit, message))?;
-    git.status(checkout, cancel)
+    git.status_with_observation(checkout, cancel)
         .map_err(|message| failure(PathIssueKind::StatusUnavailable, message))
 }
 

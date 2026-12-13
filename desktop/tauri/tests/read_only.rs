@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -188,12 +189,22 @@ fn status_observes_registered_rows_and_does_not_return_a_partial_snapshot_after_
     let (store, workspace) = create_workspace(fixture.path());
     set_members(fixture.path(), &workspace);
     let cancel = AtomicBool::new(false);
+    let preflight = Cell::new(None);
     let mut observed = Vec::new();
     let result = store
-        .workspace_status_with_cancel(&workspace.id, &cancel, |row| {
-            observed.push(row.id.clone());
-            cancel.store(true, Ordering::Release);
-        })
+        .workspace_status_stream(
+            &workspace.id,
+            &cancel,
+            |verified| {
+                assert_eq!(verified.folder, workspace.folder);
+                preflight.set(verified.folder_observation());
+            },
+            |row| {
+                assert!(preflight.get().is_some());
+                observed.push(row.id.clone());
+                cancel.store(true, Ordering::Release);
+            },
+        )
         .err()
         .expect("canceling after the first row should refuse a final snapshot");
     assert_eq!(result.code(), "workspace_status_cancelled");

@@ -30,6 +30,12 @@ export function createAdvisorySession(invoke, onChange = () => {}) {
     workspaceId = nextWorkspaceId;
   }
 
+  function invalidateScope(changedScope, changedWorkspaceId) {
+    if (scope !== changedScope || (scope === 'workspace' && workspaceId !== changedWorkspaceId)) return;
+    invalidate();
+    onChange();
+  }
+
   function cancel() {
     if (!active) return;
     invalidate();
@@ -70,5 +76,5 @@ export function createAdvisorySession(invoke, onChange = () => {}) {
     }
   }
 
-  return { state, setTarget, check, cancel };
+  return { state, setTarget, invalidateScope, check, cancel };
 }

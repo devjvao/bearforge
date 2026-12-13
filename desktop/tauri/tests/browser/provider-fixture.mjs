@@ -38,6 +38,8 @@ let successfulRelocationFixture = false;
 let recreateCheckoutFixture = false;
 let checkoutRecreated = false;
 let recreatedCheckoutObserved = false;
+let delayedRepairCatalog, delayedRepairStorage, delayedRepairStatus;
+let nextCatalogRead;
 function observedWorkspaces() {
   const [alpha,beta] = workspaces;
   if (recoveredAlpha) return [relocatedAlpha,beta];
@@ -54,7 +56,10 @@ const pullRequests = [
 ];
 const browserRequests = [];
 window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessage = onmessage; } }, invoke:async (command,args={}) => {
-  if (layoutResponses && Object.hasOwn(layoutResponses, command)) return layoutResponses[command];
+  if (layoutResponses && Object.hasOwn(layoutResponses, command)) {
+    const response = layoutResponses[command];
+    return typeof response === 'function' ? response(args) : response;
+  }
   calls.push(command);
   switch (command) {
     case 'list_workspaces':
@@ -78,7 +83,9 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
         registrations:[{path:'D:/work/beta/api',branch:'main',head:'abcdef',locked:true,stale:true,atSavedPath:true}],
         blockers:['Resolve the locked Git registration.'],preserves:['The bare repository and its local refs.'],
         cannotRecover:['Uncommitted files from the missing checkout.']};
-    case 'cancel_recovery_review': return;
+    case 'begin_recovery_review': return String(calls.length);
+    case 'cancel_recovery_review':
+    case 'cancel_recovery_review_request': return;
     case 'list_recovery_operations': return pendingRecovery ? [pendingRecovery] : [];
     case 'confirm_recovery_repair':
       if (recreateCheckoutFixture && args.token === 'checkout-token' && args.requestId) {
@@ -120,6 +127,8 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
       const workspace = scope.find(row=>row.id===args.workspaceId);
       const workspaceObservation = calls.length;
       const observed = snapshot => ({...snapshot,workspace,workspaceObservation});
+      args.onRow.onmessage({kind:'workspace',workspace,workspaceObservation});
+      const emit = row => args.onRow.onmessage({kind:'row',row});
       if (driftRecoveryFixture === 'paths' && args.workspaceId === 'beta') {
         if (checkoutRecreated) {
           recreatedCheckoutObserved = true;
@@ -127,16 +136,17 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
             {id:'other',folder:'D:/work/beta/other',branch:'main',status:'dirty'},
             {id:'api',folder:checkoutMissing.path,branch:'main',expectedBranch:'main',status:'clean'},
           ];
-          for (const row of rows) args.onRow.onmessage(row);
-          return {rows,warnings:[]};
+          for (const row of rows) emit(row);
+          if (delayedRepairStatus) await delayedRepairStatus.promise;
+          return observed({rows,warnings:[]});
         }
         return observed({rows:[{id:'api',folder:checkoutMissing.path,expectedBranch:'main',status:'missing',issue:checkoutMissing}],warnings:[]});
       }
       if (catalogMembershipFixture) {
         const rows = ['aaa','api'].map(id=>({id,branch:'main',folder:'D:/work/Atlas/'+id,head:'abcdef',status:'clean'}));
-        args.onRow.onmessage(rows[0]);
+        emit(rows[0]);
         return new Promise(resolve => {
-          catalogStatus = { emitPreferred: () => args.onRow.onmessage(rows[1]),
+          catalogStatus = { emitPreferred: () => emit(rows[1]),
             finish: () => resolve(observed({rows:rows.map(row=>({...row})),warnings:[]})) };
         });
       }
@@ -145,6 +155,7 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
       return observed({rows:[],warnings:[]});
     }
     case 'get_bare_storage':
+      if (delayedRepairStorage) return delayedRepairStorage.promise;
       if (driftRecoveryFixture === 'registry') throw registryMissing;
       if (driftRecoveryFixture === 'empty-storage') {
         return {kind:'unavailable',folder:storageMissing.path,detail:storageMissing.message,issue:storageMissing};
@@ -182,6 +193,12 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
       pausedClone = null;
       return ['D:/bare/.bearforge-clone-stage'];
     case 'list_repositories':
+      if (nextCatalogRead) {
+        const pending = nextCatalogRead;
+        nextCatalogRead = null;
+        return pending.promise;
+      }
+      if (delayedRepairCatalog) return delayedRepairCatalog.promise;
       if (driftRecoveryFixture === 'registry') throw registryMissing;
       if (driftRecoveryFixture === 'empty-storage') return [];
       if (driftRecoveryFixture === 'catalog-ready') return [
@@ -643,9 +660,26 @@ async function run() {
   click('show-workspaces');
   await until(()=>by('workspace-list').querySelector('[data-workspace=alpha]'),'saved Alpha workspace');
   by('workspace-list').querySelector('[data-workspace=alpha]').click();
-  await until(()=>by('workspace-title').textContent==='Alpha' && !by('workspace-advisory-check').disabled,'Alpha advisory action');
+  await until(()=>by('workspace-title').textContent==='Alpha' && !by('workspace-advisory-check').disabled &&
+    by('workspace-advisory-check').getAttribute('aria-disabled')!=='true','Alpha advisory action');
   click('workspace-advisory-check');
   await until(()=>pendingAdvisory,'pending advisory scan');
+  by('workspace-advisory-cancel').focus();
+  pendingStatus = true;
+  click('refresh');
+  await until(()=>typeof pendingStatus==='function','same-workspace refresh before the advisory returns');
+  check(canceledAdvisory===pendingAdvisory.id && document.activeElement===by('workspace-advisory-check'),
+    'refresh cancels the advisory and preserves focus in the visible panel');
+  pendingAdvisory.resolve({advisories:[{kind:'unmanaged_clone',path:'D:/work/alpha/stale'}],capped:false,inaccessible:false});
+  await new Promise(resolve => setTimeout(resolve, 0));
+  check(!by('workspace-advisory-rows').children.length,'an advisory reply cannot appear during workspace verification');
+  const refreshAlpha = pendingStatus;
+  pendingStatus = null;
+  refreshAlpha({rows:[],warnings:[]});
+  await until(()=>by('workspace-advisory-check').getAttribute('aria-disabled')!=='true','advisory action restored after refresh');
+  pendingAdvisory = null;
+  click('workspace-advisory-check');
+  await until(()=>pendingAdvisory,'pending advisory scan before navigation');
   click('workspace-back');
   await until(()=>by('workspace-list').querySelector('[data-workspace=beta]'),'saved Beta workspace');
   by('workspace-list').querySelector('[data-workspace=beta]').click();
@@ -739,6 +773,39 @@ async function run() {
     'repair switches to All and keeps the repaired checkout selected');
   check(!checkoutOpener.checkVisibility() && document.activeElement===by('workspace-title'),
     'focus stays on the workspace heading after checkout recovery removes its opener');
+
+  checkoutRecreated = false;
+  recreatedCheckoutObserved = false;
+  click('refresh');
+  await until(()=>checkoutOpener.checkVisibility() && !checkoutOpener.disabled,'checkout review for a second repair');
+  click('review-missing-checkout');
+  await until(()=>by('drift-recovery-confirm').checkVisibility() && !by('drift-recovery-confirm').disabled,'second repair review ready');
+  delayedRepairCatalog = Promise.withResolvers();
+  delayedRepairStorage = Promise.withResolvers();
+  delayedRepairStatus = Promise.withResolvers();
+  click('drift-recovery-confirm');
+  const otherWorktree = () => by('repository-rows').querySelector('[data-repository=other] button');
+  await until(()=>!by('drift-recovery-dialog').open && recreatedCheckoutObserved && otherWorktree(),
+    'checkout status starts while catalog and storage follow-up reads are pending');
+  check(checkoutOpener.disabled || !checkoutOpener.checkVisibility(),'old checkout repair cannot start before the next status result');
+  otherWorktree().click();
+  click('show-attention');
+  delayedRepairStatus.resolve();
+  delayedRepairStatus = null;
+  await until(()=>by('worktree-list').getAttribute('aria-busy')==='false','new checkout status completes');
+  check(by('show-attention').getAttribute('aria-pressed')==='true' && by('detail-title').textContent==='other',
+    'repair status does not replace a newer worktree selection or filter');
+  click('workspace-back');
+  await until(()=>by('workspace-list').querySelector('[data-workspace=beta]'),'Beta can be reopened during slow catalog and storage reads');
+  by('workspace-list').querySelector('[data-workspace=beta]').click();
+  await until(()=>by('detail-view').checkVisibility() && otherWorktree() &&
+    by('worktree-list').getAttribute('aria-busy')==='false','later visit to the same workspace');
+  otherWorktree().click();
+  delayedRepairCatalog.resolve([]);
+  delayedRepairStorage.resolve({kind:'verified',folder:'D:/bare'});
+  delayedRepairCatalog = delayedRepairStorage = null;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  check(by('detail-title').textContent==='other','background reads preserve selection after leaving and reopening the same workspace');
   recreateCheckoutFixture = false;
 
   successfulRelocationFixture = true;
@@ -764,6 +831,17 @@ async function run() {
     .filter(action => action.checkVisibility() && !action.disabled && action.getAttribute('aria-disabled') !== 'true' && !action.closest('[inert]'));
   await until(()=>visibleCatalogActions().length===4 && by('storage-advisory-check').checkVisibility(),
     'verified storage and current catalog actions before registry loss');
+  const staleCatalog = Promise.withResolvers();
+  nextCatalogRead = staleCatalog;
+  click('recheck-repositories');
+  by('catalog-rows').querySelector('[data-reassign]').click();
+  await until(()=>by('reassign-dialog').open,'reassignment opens during catalog recheck');
+  staleCatalog.resolve([{id:'api',workspaceCount:0,issue:storageMissing}]);
+  await until(()=>!by('reassign-dialog').open && by('repository-count').textContent==='1','new catalog closes obsolete reassignment');
+  check(!by('catalog-storage-issue').checkVisibility() && !by('review-catalog-storage-backup').checkVisibility(),
+    'verified storage is authoritative when the earlier catalog saw a missing root');
+  click('recheck-repositories');
+  await until(()=>visibleCatalogActions().length===4,'rechecked catalog before registry loss');
   driftRecoveryFixture = 'registry';
   click('recheck-repositories');
   const failedCatalog = () => by('catalog-error-message').textContent===registryMissing.message &&

@@ -82,6 +82,43 @@ fn local_clone_has_independent_objects_and_the_exact_reviewed_origin() {
     assert!(git.verify_bare_clone(&bare, &source).is_err());
 }
 
+#[test]
+fn only_the_exact_origin_survives_when_both_path_spellings_are_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("seed");
+    let intermediate = root.join("step");
+    fs::create_dir(&intermediate).unwrap();
+    let exact = local_clone::git_path(&source).unwrap();
+    let alias = format!("{}/../seed", local_clone::git_path(&intermediate).unwrap());
+    assert!(advisory::local_origin_matches(&exact, &source).unwrap());
+    assert!(!advisory::local_origin_matches(&alias, &source).unwrap());
+    fs::create_dir(&source).unwrap();
+    assert!(advisory::local_origin_matches(&alias, &source).unwrap());
+
+    let oversized = format!("{exact}/{}", "step/../".repeat(32_768));
+    assert!(
+        advisory::local_origin_matches(&oversized, &source)
+            .unwrap_err()
+            .contains("limit")
+    );
+}
+
+#[test]
+fn a_case_distinct_alias_cannot_verify_a_different_local_origin() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("seed");
+    fs::create_dir(&source).unwrap();
+    if fs::create_dir(root.join("Seed")).is_err() {
+        return;
+    }
+    let intermediate = root.join("step");
+    fs::create_dir(&intermediate).unwrap();
+    let alias = format!("{}/../Seed", local_clone::git_path(&intermediate).unwrap());
+    assert!(!advisory::local_origin_matches(&alias, &source).unwrap());
+}
+
 #[cfg(unix)]
 #[test]
 fn clone_rejects_an_origin_with_an_unsearchable_directory_before_parent_traversal() {

@@ -14,7 +14,7 @@ use crate::{
     WorkspaceError, WorkspaceStore,
     git::{Git, GitRead},
     state::{Registry, valid_repository_id},
-    storage::{self, OpenDirectory},
+    storage::{self, DirectoryIdentity, OpenDirectory},
 };
 
 mod pending;
@@ -81,7 +81,7 @@ impl WorkspaceStore {
     ) -> Result<AdvisoryScan, WorkspaceError> {
         let deadline = Instant::now() + ADVISORY_SCAN_BUDGET;
         check_cancel(cancel)?;
-        let registry = Registry::read(self.data_dir())?;
+        let (registry, revision) = Registry::read_with_revision(self.data_dir())?;
         if let Some(expected) = expected_folder {
             let saved = match scope {
                 AdvisoryScope::Workspace(id) => {
@@ -143,7 +143,7 @@ impl WorkspaceStore {
                     |checkout, read| {
                         // Match the saved root even when its case spelling changed on disk.
                         if workspace_identities.contains(&checkout.identity)
-                            || pending.contains(checkout)
+                            || !pending.permits_unmanaged(checkout)
                         {
                             return Ok(None);
                         }
@@ -173,8 +173,10 @@ impl WorkspaceStore {
                         )
                     },
                 )?;
-                scan.capped |= pending.capped;
-                scan.inaccessible |= storage_unavailable || pending.inaccessible;
+                scan.inaccessible |= storage_unavailable;
+                self.recheck_advisory_claims(
+                    &mut scan, pending, &revision, scope, &root, cancel, deadline,
+                )?;
                 Ok(scan)
             }
             AdvisoryScope::Storage => {
@@ -200,15 +202,58 @@ impl WorkspaceStore {
                             directory,
                             &git,
                             read,
-                            pending.contains(directory),
+                            pending.permits_unmanaged(directory),
                         )
                     },
                 )?;
-                scan.capped |= pending.capped;
-                scan.inaccessible |= pending.inaccessible;
+                self.recheck_advisory_claims(
+                    &mut scan, pending, &revision, scope, &root, cancel, deadline,
+                )?;
                 Ok(scan)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recheck_advisory_claims(
+        &self,
+        scan: &mut AdvisoryScan,
+        initial: pending::Destinations,
+        revision: &[u8],
+        scope: AdvisoryScope<'_>,
+        root: &OpenDirectory,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<(), WorkspaceError> {
+        scan.capped |= initial.capped;
+        scan.inaccessible |= initial.inaccessible;
+        if scan
+            .advisories
+            .iter()
+            .any(|row| row.kind != AdvisoryKind::OriginChanged)
+        {
+            let current =
+                pending::Destinations::load(self.data_dir(), scope, root, cancel, deadline)?;
+            scan.capped |= current.capped;
+            scan.inaccessible |= current.inaccessible;
+            scan.advisories.retain(|row| {
+                row.kind == AdvisoryKind::OriginChanged || current.permits_unmanaged_path(&row.path)
+            });
+        }
+        if scan_expired(cancel, deadline)? {
+            scan.capped = true;
+            scan.advisories
+                .retain(|row| row.kind == AdvisoryKind::OriginChanged);
+        }
+        check_cancel(cancel)?;
+        check_root(root)?;
+        if !scan.advisories.is_empty()
+            && Registry::read_with_revision(self.data_dir())?.1 != revision
+        {
+            scan.advisories.clear();
+            scan.inaccessible = true;
+        }
+        Ok(())
     }
 }
 
@@ -227,7 +272,8 @@ fn scan_entries(
         scan.capped = true;
         return Ok(scan);
     }
-    let mut entries = fs::read_dir(&root.path)
+    let mut entries = root
+        .entry_names()
         .map_err(|error| {
             WorkspaceError::new(
                 "advisory_unavailable",
@@ -247,11 +293,15 @@ fn scan_entries(
             scan.capped = true;
             break;
         }
-        let Ok(entry) = entry else {
+        let Ok(name) = entry else {
             scan.inaccessible = true;
             continue;
         };
-        let path = entry.path();
+        let path = root.path.join(&name);
+        if path.to_str().is_none() {
+            scan.inaccessible = true;
+            continue;
+        }
         if !eligible(&path) {
             continue;
         }
@@ -260,11 +310,10 @@ fn scan_entries(
             scan.capped = true;
             break;
         }
-        let observed =
-            open_candidate(root, &entry.file_name()).and_then(|candidate| match candidate {
-                Some(directory) => inspect(&directory, read),
-                None => Ok(None),
-            });
+        let observed = open_candidate(root, &name).and_then(|candidate| match candidate {
+            Some(directory) => inspect(&directory, read),
+            None => Ok(None),
+        });
         if scan_expired(cancel, deadline)? {
             scan.capped = true;
             break;
@@ -301,8 +350,20 @@ fn check_root(root: &OpenDirectory) -> Result<(), WorkspaceError> {
 
 fn open_candidate(parent: &OpenDirectory, name: &OsStr) -> Result<Option<OpenDirectory>, String> {
     let path = parent.path.join(name);
-    let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-    if !metadata.is_dir() || storage::is_link(&metadata) {
+    #[cfg(unix)]
+    let is_directory = {
+        use rustix::fs::{AtFlags, FileType, statat};
+
+        let metadata = statat(parent.handle(), name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| error.to_string())?;
+        FileType::from_raw_mode(metadata.st_mode) == FileType::Directory
+    };
+    #[cfg(windows)]
+    let is_directory = {
+        let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        metadata.is_dir() && !storage::is_link(&metadata)
+    };
+    if !is_directory {
         return Ok(None);
     }
     let directory = parent.open_child(name).map_err(|error| error.to_string())?;
@@ -391,7 +452,15 @@ fn inspect_workspace_child_with_read(
         return Ok(None);
     }
     let target = Git::advisory_gitfile_target(checkout)?;
-    if let Some(git_dir) = Git::advisory_workspace_gitdir(workspace, &target, read)? {
+    let registered_workspace = |identity: &DirectoryIdentity| {
+        registry
+            .workspaces
+            .values()
+            .any(|record| &record.identity == identity)
+    };
+    if let Some(git_dir) =
+        Git::advisory_workspace_gitdir(workspace, &target, registered_workspace, read)?
+    {
         return ordinary_clone(&git_dir);
     }
     let Some(storage_root) = storage_root else {
@@ -440,7 +509,7 @@ fn inspect_storage_child(
     directory: &OpenDirectory,
     git: &Git,
     read: GitRead<'_>,
-    pending_owned: bool,
+    permits_unmanaged: bool,
 ) -> Result<Option<Advisory>, String> {
     let Some(id) = bare_entry_name(&directory.path) else {
         return Ok(None);
@@ -455,7 +524,7 @@ fn inspect_storage_child(
             return Ok(None);
         }
         (AdvisoryKind::OriginChanged, Some(id))
-    } else if !pending_owned && git.advisory_repository_at(directory, None, read)? {
+    } else if permits_unmanaged && git.advisory_repository_at(directory, None, read)? {
         (AdvisoryKind::UnregisteredBare, None)
     } else {
         return Ok(None);
@@ -469,9 +538,7 @@ fn inspect_storage_child(
 }
 
 fn bare_entry_name(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_str()?;
-    #[cfg(windows)]
-    let name = name.to_ascii_lowercase();
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
     let prefix = name.strip_suffix(".git")?;
     (!prefix.is_empty()).then(|| prefix.to_ascii_lowercase())
 }
@@ -493,6 +560,25 @@ fn find_git() -> Result<Git, WorkspaceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn entries_remain_bound_to_the_opened_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().canonicalize().unwrap();
+        let path = parent.join("workspace");
+        fs::create_dir_all(path.join("original-entry")).unwrap();
+        let saved = storage::open_directory(&path).unwrap();
+        fs::rename(&path, parent.join("retained")).unwrap();
+        fs::create_dir_all(path.join("replacement-entry")).unwrap();
+
+        let names = saved
+            .entry_names()
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(names, [OsString::from("original-entry")]);
+    }
 
     #[test]
     fn interrupted_scan_does_not_return_partial_advisories() {
@@ -529,6 +615,8 @@ mod tests {
             &script,
             r#"#!/bin/sh
 case "$*" in
+    *repositoryformatversion*) exit 1 ;;
+    *'--get-regexp ^extensions\.'*) exit 1 ;;
     *--get-regexp*) printf 'shape\n' >> "$0.calls"; printf 'core.bare\ntrue\0extensions.worktreeconfig\ntrue\0' ;;
     *'--get core.bare') printf 'worktree\n' >> "$0.calls"; sleep 10; printf 'true\n' ;;
     *) exit 1 ;;
@@ -574,7 +662,7 @@ esac
             &cancel,
             started + Duration::from_secs(1),
             |_| true,
-            |candidate, read| inspect_storage_child(&registry, &root, candidate, &git, read, false),
+            |candidate, read| inspect_storage_child(&registry, &root, candidate, &git, read, true),
         )
         .unwrap();
         assert!(scan.capped, "{scan:?}");
@@ -606,7 +694,7 @@ esac
                 started + ADVISORY_SCAN_BUDGET,
                 |_| true,
                 |candidate, read| {
-                    inspect_storage_child(&registry, &root, candidate, &git, read, false)
+                    inspect_storage_child(&registry, &root, candidate, &git, read, true)
                 },
             );
             canceler.join().unwrap();

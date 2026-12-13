@@ -5,11 +5,16 @@ const reviewCommands = new Map([
   ['locate', 'choose_workspace_relocation'],
 ]);
 
-export function createDriftRecoverySession(invoke, onChange = () => {}, applyRepair) {
+const reviewRequests = {
+  backup: { begin: 'begin_recovery_backup_review', cancel: 'cancel_recovery_backup_review' },
+  repair: { begin: 'begin_recovery_review', cancel: 'cancel_recovery_review_request' },
+};
+
+export function createDriftRecoverySession(invoke, onChange = () => {}, applyRepair, canApply = () => true) {
   const state = { target: null, loading: false, applying: false, review: null, error: '' };
   let request = 0;
-  let backupRequestId = null;
-  let backupStart = Promise.resolve();
+  let activeRequest = null;
+  let reservation = Promise.resolve();
 
   async function revoke(token) {
     if (!token) return;
@@ -17,17 +22,17 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
     catch { /* A superseding picker or confirmation may have consumed the token. */ }
   }
 
-  async function cancelBackup(requestId) {
-    try { await invoke('cancel_recovery_backup_review', { requestId }); }
-    catch { /* The backup review may already have finished. */ }
+  async function cancelRequest(command, requestId) {
+    try { await invoke(command, { requestId }); }
+    catch { /* The review may already have finished. */ }
   }
 
   function close() {
     if (!state.target || state.applying) return;
     void revoke(state.review?.token);
-    if (backupRequestId !== null) {
-      void cancelBackup(backupRequestId);
-      backupRequestId = null;
+    if (activeRequest) {
+      void cancelRequest(activeRequest.command, activeRequest.id);
+      activeRequest = null;
     }
     ++request;
     Object.assign(state, { target: null, loading: false, review: null, error: '' });
@@ -42,25 +47,22 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
 
     const command = reviewCommands.get(kind) ?? 'review_missing_checkout';
     try {
-      let payload = args;
-      if (kind === 'backup') {
-        // Reserve tokens in order so a delayed allocation cannot replace a newer review.
-        const start = backupStart.then(() => current === request ? invoke('begin_recovery_backup_review') : null);
-        backupStart = start.catch(() => {});
-        const requestId = await start;
-        if (current !== request) {
-          if (requestId !== null) void cancelBackup(requestId);
-          return;
-        }
-        backupRequestId = requestId;
-        payload = { ...args, requestId };
+      const { begin, cancel } = reviewRequests[kind === 'backup' ? 'backup' : 'repair'];
+      // Reserve in order so a delayed allocation cannot replace a newer review.
+      const start = reservation.then(() => current === request ? invoke(begin) : null);
+      reservation = start.catch(() => {});
+      const requestId = await start;
+      if (current !== request) {
+        if (requestId !== null) void cancelRequest(cancel, requestId);
+        return;
       }
-      const review = await invoke(command, payload);
+      activeRequest = { command: cancel, id: requestId };
+      const review = await invoke(command, { ...args, requestId });
       if (current !== request) {
         await revoke(review?.token);
         return;
       }
-      backupRequestId = null;
+      activeRequest = null;
       if (kind !== 'recreate' && review === null) {
         close();
         return;
@@ -79,7 +81,7 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
       state.error = messageFor(error, 'Could not review recovery. Start the review again.');
     } finally {
       if (current === request) {
-        backupRequestId = null;
+        activeRequest = null;
         state.loading = false;
         onChange();
       }
@@ -88,7 +90,7 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
 
   async function confirm() {
     const { review, target, applying } = state;
-    if (!target || target.kind === 'backup' || applying || !review?.canConfirm || !review.token || !applyRepair) return;
+    if (!target || target.kind === 'backup' || applying || !review?.canConfirm || !review.token || !applyRepair || !canApply()) return;
     state.applying = true;
     state.error = '';
     onChange();
@@ -111,6 +113,7 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
     locate: workspaceId => open('locate', { workspaceId }),
     recreate: (workspaceId, repositoryId) => open('recreate', { workspaceId, repositoryId }),
     backup: (scope, repositoryId) => open('backup', { scope, ...(repositoryId ? { repositoryId } : {}) }),
+    canApply,
     confirm,
     close,
   };

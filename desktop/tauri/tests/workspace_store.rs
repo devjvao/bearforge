@@ -315,9 +315,11 @@ fn inspect_distinguishes_empty_known_and_unmanaged_folders() {
 
     let created = store.create_workspace(review).unwrap();
     fs::write(folder.join("retained.txt"), "existing work").unwrap();
+    let registered = store.open_workspace(&created.id).unwrap();
     let FolderInspection::Managed(opened) = store.inspect_folder(&folder).unwrap() else {
         panic!("expected a managed workspace after adding a file");
     };
+    assert!(opened.folder_observation().unwrap() > registered.folder_observation().unwrap());
     assert_eq!(opened.id, created.id);
     assert_eq!(opened.name, "Release Québec");
     assert_eq!(

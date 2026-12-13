@@ -28,9 +28,10 @@ test('a paused repair is dismissible while its follow-up reads are pending', asy
   const paused = 'Checkout recovery was paused.';
   const invoke = async (command, args) => {
     switch (command) {
+      case 'begin_recovery_review': return 'review-request';
       case 'review_missing_checkout': return review;
       case 'confirm_recovery_repair': return completion.promise;
-      case 'pause_operation': pauses.push(args.requestId); return;
+      case 'pause_operation': pauses.push(args.requestId); return pauses.length > 1;
       case 'get_operation_progress': return 'Reading checkout metadata…';
       case 'list_recovery_operations': return pendingList.promise;
       case 'cancel_recovery_review': return;
@@ -53,6 +54,7 @@ test('a paused repair is dismissible while its follow-up reads are pending', asy
       progress: () => operations.state.feedback,
       pause: operations.pause,
       pausing: () => operations.state.pausing,
+      canPause: () => operations.state.pauseReady,
       active: () => operations.state.requestId !== null,
       pending: target => !operations.state.operationsLoading && operations.state.operations.some(record =>
         record.canResume && record.kind === target.kind && record.workspaceId === target.workspaceId &&
@@ -62,8 +64,20 @@ test('a paused repair is dismissible while its follow-up reads are pending', asy
     confirmation = session.confirm();
     assert.equal(by('close').disabled, true);
     assert.equal(by('pause').hidden, false);
+    assert.equal(by('pause').disabled, true);
+    by('pause').listeners.click();
+    assert.deepEqual(pauses, []);
+    await afterTurn();
+    assert.equal(by('pause').disabled, false);
     by('pause').listeners.click();
     assert.deepEqual(pauses, [operations.state.requestId]);
+    await afterTurn();
+    assert.equal(by('pause').disabled, false);
+    assert.doesNotMatch(operations.state.feedback, /^Pausing/);
+    by('pause').listeners.click();
+    await afterTurn();
+    assert.deepEqual(pauses, [operations.state.requestId, operations.state.requestId]);
+    assert.match(operations.state.feedback, /^Pausing/);
     assert.equal(by('pause').disabled, true);
 
     completion.reject(new Error(paused));
