@@ -13,13 +13,17 @@ const workflows = {
     list: 'list_worktree_add_operations', resume: 'resume_worktree_add',
     starting: 'Adding', done: 'Added', label: 'worktree addition',
   },
+  repair: {
+    list: 'list_recovery_operations', resume: 'resume_recovery_repair',
+    starting: 'Repairing', done: 'Recovered', label: 'repair',
+  },
 };
 
-export function createOperationSession(kind, invoke, onChange, reload) {
+export function createOperationSession(kind, invoke, onChange, reload, captureReloadContext = () => {}) {
   const workflow = workflows[kind];
   const state = {
     operations: [], operationsLoading: false, operationsError: '',
-    requestId: null, pausing: false, feedback: '', failed: false,
+    requestId: null, pauseReady: false, pausing: false, feedback: '', failed: false,
     affectedWorkspaceId: null, started: 0,
   };
   let listRequest = 0;
@@ -44,23 +48,31 @@ export function createOperationSession(kind, invoke, onChange, reload) {
 
   async function run(command, args, record) {
     if (state.requestId) return;
+    const reloadContext = captureReloadContext();
     const requestId = crypto.randomUUID();
     state.requestId = requestId;
     state.started = Date.now();
     state.affectedWorkspaceId = record.workspaceId ?? null;
     state.pausing = false;
+    state.pauseReady = kind !== 'repair';
     state.failed = false;
-    const subject = kind === 'import' ? String(record.rows.length) + (record.rows.length === 1 ? ' repository' : ' repositories') : record.repositoryId;
+    let subject = record.repositoryId || 'workspace location';
+    if (kind === 'import') {
+      const count = record.rows.length;
+      subject = `${count} ${count === 1 ? 'repository' : 'repositories'}`;
+    }
     if (kind === 'import' && command !== workflow.resume) state.results = null;
     state.feedback = (command === workflow.resume ? 'Resuming' : workflow.starting) + ' ' + subject + '…';
     onChange();
 
     let timer;
     let completed = true;
+    let imported = false;
     async function poll() {
       try {
         const progress = await invoke('get_operation_progress', { requestId });
-        if (state.requestId === requestId && !state.pausing && progress && state.feedback !== progress) {
+        if (state.requestId === requestId && !state.pausing && progress && (!state.pauseReady || state.feedback !== progress)) {
+          state.pauseReady = true;
           state.feedback = progress;
           onChange();
         }
@@ -80,12 +92,14 @@ export function createOperationSession(kind, invoke, onChange, reload) {
         return result;
       }
       if (command === 'clone_https_repository' && result.status === 'accountRequired') {
+        completed = false;
         state.feedback = '';
         return result;
       }
       if (kind === 'import') {
         state.results = result.rows;
         const completed = result.rows.filter(row => row.status === 'completed').length;
+        imported = completed > 0;
         state.failed = completed !== result.rows.length;
         state.feedback = completed + ' of ' + result.rows.length + ' repositories imported.';
       } else {
@@ -98,15 +112,23 @@ export function createOperationSession(kind, invoke, onChange, reload) {
     } finally {
       clearTimeout(timer);
       state.requestId = null;
+      state.pauseReady = false;
       state.pausing = false;
-      await Promise.all([loadOperations(), reload(record.workspaceId, record.repositoryId, completed && !state.failed)]);
+      const succeeded = imported || (completed && !state.failed);
+      const reloadRecord = () => reload(record.workspaceId, record.repositoryId, succeeded, reloadContext);
+      if (kind === 'repair') {
+        // Release the review when the native repair has reported its outcome.
+        void Promise.allSettled([reloadRecord(), loadOperations()]);
+      } else {
+        await Promise.all([loadOperations(), reloadRecord()]);
+      }
     }
   }
 
   function resume(id) {
     if (state.requestId || state.operationsLoading || state.operationsError) return;
     const operation = state.operations.find(record => record.id === id && (record.canResume ?? (kind === 'import' && record.rows?.some(row => row.status !== 'completed'))));
-    if (operation) return run(workflow.resume, { id }, operation);
+    if (operation) return run(workflow.resume, kind === 'repair' ? { id, kind: operation.kind } : { id }, operation);
   }
 
   async function reviewAbandon(id) {
@@ -167,18 +189,21 @@ export function createOperationSession(kind, invoke, onChange, reload) {
       state.feedback = messageFor(error, 'Could not abandon this clone.');
     } finally {
       state.abandon = null;
-      await Promise.all([loadOperations(), reload()]);
+      await Promise.all([loadOperations(), reload(undefined, undefined, !state.failed)]);
     }
   }
 
   async function pause() {
     const requestId = state.requestId;
-    if (!requestId || state.pausing) return;
+    if (!requestId || state.pausing || !state.pauseReady) return;
     state.pausing = true;
-    state.feedback = 'Pausing the ' + workflow.label + '…';
     onChange();
     try {
-      await invoke('pause_operation', { requestId });
+      const accepted = await invoke('pause_operation', { requestId });
+      if (state.requestId !== requestId) return;
+      if (accepted === false) state.pausing = false;
+      else state.feedback = 'Pausing the ' + workflow.label + '…';
+      onChange();
     } catch (error) {
       if (state.requestId !== requestId) return;
       state.pausing = false;

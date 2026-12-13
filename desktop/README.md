@@ -89,6 +89,8 @@ Run these commands in PowerShell from the repository root.
 
 Install stable Rust and the [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/), including WebView2. Cloning, adding worktrees and inspecting member status require Git 2.40 or later on `PATH`.
 
+Automatic recreation of a missing checkout on Windows requires Git 2.46 or later. Bearforge uses one Git ref transaction to verify the reviewed branch tip and attach the recreated checkout.
+
 ```powershell
 cargo build --locked --release --manifest-path desktop/tauri/Cargo.toml --target-dir bin/tauri
 .\bin\tauri\release\bearforge-tauri.exe
@@ -97,6 +99,8 @@ cargo build --locked --release --manifest-path desktop/tauri/Cargo.toml --target
 With the Windows GNU Rust target, keep the generated `WebView2Loader.dll` alongside `bearforge-tauri.exe`. The GNU linker can warn about multiple Windows manifests. The verified GNU build retains Tauri's default application manifest for WebView2 startup.
 
 ## Automated checks
+
+Use the [desktop development guidelines](AGENTS.md) when implementing or reviewing changes to the app.
 
 The repository CI runs Clippy, the native Rust tests, and a build of the Tauri application on Windows, macOS, and Linux. Linux also checks Rust formatting. A separate Windows job runs the JavaScript unit tests and exercises the rendered workflows in headless Edge at 1280×800 and 320×480. The browser tests use fixture responses and disposable profiles. [CI workflow](../.github/workflows/ci.yml)
 

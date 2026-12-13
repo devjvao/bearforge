@@ -87,7 +87,7 @@ pub(crate) async fn discover_repositories(
         let id = request_id.unwrap_or_else(|| guard.begin_discovery());
         let flag = guard
             .requests
-            .token(&id)
+            .claim(&id)
             .ok_or("Repository discovery was canceled.")?;
         (id, flag)
     };
@@ -97,7 +97,7 @@ pub(crate) async fn discover_repositories(
     })
     .await;
     let mut guard = selection_state(&state)?;
-    if guard.requests.token(&id).is_none() {
+    if !guard.requests.is_current(&id) {
         return Err("Repository discovery was canceled.".into());
     }
     guard.requests.finish(&id);

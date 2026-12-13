@@ -73,6 +73,18 @@ impl Record {
             .join(format!("{}.git", self.repository_id))
     }
 
+    pub(super) fn pending_advisory_destination(
+        &self,
+        root: &OpenDirectory,
+    ) -> Option<(PathBuf, DirectoryIdentity)> {
+        let Phase::Ready { stage } = &self.phase else {
+            return None;
+        };
+        (self.storage.identity == root.identity
+            && storage::paths_equal(&self.storage.folder, &root.path))
+        .then(|| (self.destination(), stage.identity.clone()))
+    }
+
     pub fn save(&self, data: &Path, initial: bool) -> Result<(), WorkspaceError> {
         operation_file::save(data, &format!("{}.json", self.id), self, initial)
     }
@@ -208,6 +220,7 @@ pub(super) fn list(data: &Path) -> Result<Vec<CloneOperation>, WorkspaceError> {
         let filename = entry.file_name();
         let name = filename.to_string_lossy();
         if crate::workspace_add::operation_filename(&name)
+            || crate::recovery_operation::operation_filename(&name)
             || super::import::operation_id(&name).is_some()
         {
             continue;

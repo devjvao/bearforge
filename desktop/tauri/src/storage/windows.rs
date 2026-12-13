@@ -1,5 +1,5 @@
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
     io,
     os::windows::{
@@ -32,7 +32,7 @@ pub(super) fn require_local_drive(path: &Path, for_bare_storage: bool) -> io::Re
         }
     }
     Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
+        io::ErrorKind::Unsupported,
         "choose a folder on a local drive",
     ))
 }
@@ -60,14 +60,13 @@ pub(super) fn open_directory(path: &Path, for_bare_storage: bool) -> io::Result<
     // Hold the selected folder against rename and deletion while its contents
     // are checked and the workspace registration is published.
     let mut options = OpenOptions::new();
-    options.read(true);
+    let mut access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
     if for_bare_storage {
         // Request the directory permissions used by cloning without writing a probe.
-        options.access_mode(
-            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
-        );
+        access |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
     }
     let handle = options
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
@@ -83,6 +82,25 @@ pub(super) fn open_directory(path: &Path, for_bare_storage: bool) -> io::Result<
         identity,
         _handle: handle,
     })
+}
+
+pub(super) fn open_child_file(parent: &OpenDirectory, name: &OsStr) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(parent.path.join(name))?;
+    let path = final_path(file.as_raw_handle())?;
+    if !path
+        .parent()
+        .is_some_and(|actual| super::paths_equal(actual, &parent.path))
+        || !parent.is_current()
+    {
+        return Err(io::Error::other(
+            "The directory path changed during inspection.",
+        ));
+    }
+    Ok(file)
 }
 
 fn handle_information(native: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
@@ -116,6 +134,10 @@ fn file_identity(info: &BY_HANDLE_FILE_INFORMATION) -> DirectoryIdentity {
             info.ftCreationTime.dwLowDateTime,
         ),
     }
+}
+
+pub(super) fn opened_file_identity(file: &File) -> io::Result<DirectoryIdentity> {
+    Ok(file_identity(&handle_information(file.as_raw_handle())?))
 }
 
 pub(crate) fn entry_identity(path: &Path) -> io::Result<DirectoryIdentity> {

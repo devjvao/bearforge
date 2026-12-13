@@ -2,6 +2,8 @@
 
 Bearforge is a local Go CLI and terminal dashboard for managing shared bare Git repositories and linked worktrees in named workspaces. It invokes the installed Git executable; there is no daemon or database service. GitHub and Bitbucket integrations provide authentication, repository discovery/import, and read-only pull-request observations.
 
+For the Rust and Tauri desktop app, follow the [desktop development guidelines](desktop/AGENTS.md).
+
 ## Commands and prerequisites
 
 Run development commands from this checkout's root. Use **Go 1.27.4** (`go.mod`) and **Git 2.40+** on PATH. CI reads its Go version from `go.mod`; the production release toolchain requirement must stay aligned with it.

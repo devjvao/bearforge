@@ -74,6 +74,8 @@ by the configured App.
 
 ## Requesting a review
 
+For desktop changes, use the [desktop author checklist](../desktop/AGENTS.md#before-requesting-review) before requesting an automated review.
+
 Once the workflow is on the default branch, the repository owner (`devjvao`)
 can review an open PR, including a draft, by posting this exact text as a new
 comment in the PR's Conversation tab:

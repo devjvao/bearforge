@@ -8,6 +8,9 @@ export async function checkDesktopLayout({by, click, until, check, useResponses}
     open_workspace: workspace,
     workspace_status: {rows:ids.map(id => ({id, status:'dirty', branch:'main', folder:workspace.folder + '/' + id, detail:longDetail})), warnings:[]},
     list_repositories: ids.map(id => ({id, workspaceCount:1})),
+    begin_advisory_scan: 'layout-advisory',
+    scan_path_advisories: {advisories:ids.map(id => ({kind:'unregistered_bare',path:'D:/bare/' + id + '.git'})),
+      capped:false,inaccessible:false},
     list_connections: ids.map(id => ({id, name:id, provider:'github', installation:'https://github.com', account:'sample', gitRepositories:[]})),
     inspect_workspace_pull_requests: {workspaceId:workspace.id, rows:ids.map((repositoryId, i) => ({
       repositoryId, branch:'main', observedAt:1800000000,
@@ -72,6 +75,59 @@ export async function checkDesktopLayout({by, click, until, check, useResponses}
     ...shellControls, by('repositories-title'), by('import-repositories'), by('clone-repository'), by('repository-library-heading'), by('repository-filter'),
   ]);
   check(page.scrollTop === 0, 'scrolling repository rows leaves the page at the top');
+
+  if (innerHeight <= 560) {
+    clickInPage('storage-advisory-check');
+    const advisoryRows = by('storage-advisory-rows');
+    await until(() => advisoryRows.children.length === ids.length, 'populated storage advisories at compact height');
+    const advisories = advisoryRows.parentElement;
+    catalog.scrollTop = 0;
+    advisoryRows.lastElementChild.scrollIntoView({block:'center'});
+    check(advisories.scrollTop > 0 && visibleAtCenter(advisoryRows.lastElementChild),
+      'the last storage advisory is reachable at compact height');
+    const lastCatalogName = catalog.lastElementChild.querySelector('strong');
+    lastCatalogName.scrollIntoView({block:'center'});
+    check(catalog.clientHeight >= catalog.lastElementChild.offsetHeight &&
+      catalog.scrollTop > 0 && visibleAtCenter(lastCatalogName),
+      'the last managed repository is reachable while compact advisories are open');
+    check(shellControls.every(visibleAtCenter) && document.documentElement.scrollHeight <= innerHeight + 1,
+      'compact repository scrolling keeps the shell accessible');
+
+    const pendingScan = Promise.withResolvers();
+    responses.scan_path_advisories = () => pendingScan.promise;
+    responses.list_clone_operations = [{id:'paused-clone',repositoryId:'paused',canResume:true,detail:'Clone interrupted.'}];
+    click('show-repositories');
+    await until(() => by('open-clone-recovery').checkVisibility(), 'paused operation notice above the catalog');
+    const status = by('storage-advisory-status');
+    const checkCatalogAndFeedback = (feedback, message) => {
+      feedback.scrollIntoView({block:'center'});
+      check(visibleAtCenter(feedback), message + ' remains readable with a paused operation notice');
+      const lastRepository = catalog.lastElementChild.querySelector('strong');
+      lastRepository.scrollIntoView({block:'center'});
+      check(visibleAtCenter(lastRepository), 'the last managed repository is reachable ' + message);
+    };
+    clickInPage('storage-advisory-check');
+    await until(() => status.textContent.includes('Checking local folders'), 'compact advisory while checking');
+    checkCatalogAndFeedback(status, 'while checking');
+    pendingScan.resolve({advisories:[],capped:false,inaccessible:false});
+    await until(() => status.textContent.includes('No bare repository advisories'), 'compact advisory with no findings');
+    checkCatalogAndFeedback(status, 'with an empty result');
+
+    const error = by('storage-advisory-error');
+    responses.scan_path_advisories = async () => { throw Error('A folder could not be checked. '.repeat(45)); };
+    clickInPage('storage-advisory-check');
+    await until(() => error.textContent.includes('A folder could not be checked'), 'compact advisory error');
+    error.scrollIntoView({block:'end'});
+    const bottom = error.getBoundingClientRect().bottom;
+    check(bottom <= innerHeight + 1 && bottom > advisories.getBoundingClientRect().top,
+      'the end of a long advisory error is reachable (bottom ' + bottom + ', region top ' +
+      advisories.getBoundingClientRect().top + ', region bottom ' + advisories.getBoundingClientRect().bottom + ')');
+    const lastRepository = catalog.lastElementChild.querySelector('strong');
+    lastRepository.scrollIntoView({block:'center'});
+    check(visibleAtCenter(lastRepository) && shellControls.every(visibleAtCenter),
+      'the catalog and shell remain reachable alongside a long advisory error');
+    delete responses.list_clone_operations;
+  }
 
   click('show-connections');
   const connections = by('connection-rows');

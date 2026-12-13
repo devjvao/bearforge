@@ -51,10 +51,12 @@ impl RunningOperations {
             .map(|run| run.phase.clone())
     }
 
-    pub(crate) fn cancel(&self, id: &str) {
+    pub(crate) fn cancel(&self, id: &str) -> bool {
         if let Some(run) = self.slot().as_ref().filter(|run| run.id == id) {
-            run.cancelled.store(true, Ordering::Relaxed);
+            run.cancelled.store(true, Ordering::Release);
+            return true;
         }
+        false
     }
 }
 
@@ -85,6 +87,23 @@ pub(crate) fn get_operation_progress(
 }
 
 #[tauri::command]
-pub(crate) fn pause_operation(state: State<'_, DesktopState>, request_id: String) {
-    state.operations.cancel(&request_id);
+pub(crate) fn pause_operation(state: State<'_, DesktopState>, request_id: String) -> bool {
+    state.operations.cancel(&request_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_reports_whether_the_operation_was_registered() {
+        let operations = Arc::new(RunningOperations::default());
+        assert!(!operations.cancel("repair"));
+        let run = operations.start("repair".into()).unwrap();
+        assert!(!operations.cancel("previous"));
+        assert!(operations.cancel("repair"));
+        assert!(run.cancelled().load(Ordering::Acquire));
+        drop(run);
+        assert!(!operations.cancel("repair"));
+    }
 }

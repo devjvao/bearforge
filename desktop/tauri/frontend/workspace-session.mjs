@@ -6,6 +6,30 @@ export function displayFolder(path) {
   return path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i, '');
 }
 
+const issueTitles = {
+  workspace: { missing: 'Workspace folder missing', replaced: 'Folder replaced', inaccessible: 'Folder inaccessible' },
+  storage: { missing: 'Storage folder missing', replaced: 'Storage folder replaced', inaccessible: 'Storage folder inaccessible' },
+  bare: {
+    missing: 'Managed bare missing', replaced: 'Managed bare replaced', inaccessible: 'Managed bare inaccessible',
+    invalid_git: 'Invalid managed bare repository', identity_unverified: 'Managed bare identity unverified',
+  },
+  checkout: {
+    missing: 'Checkout missing', replaced: 'Managed checkout path occupied', inaccessible: 'Checkout inaccessible',
+    invalid_git: 'Invalid checkout Git state', branch_changed: 'Branch changed',
+    stale_registration: 'Git registration stale or invalid', registration_unverified: 'Git registration unverified',
+    status_unavailable: 'Checkout status unavailable', checkout_occupied: 'Managed checkout path occupied',
+  },
+};
+
+export function pathIssueTitle(issue) {
+  return issueTitles[issue.asset]?.[issue.kind] ?? 'Path needs attention';
+}
+
+export function pathIssueSummary(issue, includePath = true) {
+  const location = includePath && issue.path ? ` ${displayFolder(issue.path)}.` : '';
+  return `${pathIssueTitle(issue)}.${location} ${issue.message}`;
+}
+
 export function workspaceLibrary(workspaces, query, lastOpenedId) {
   const term = query.trim().toLowerCase();
   return {
@@ -39,6 +63,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     recentAttention: [],
     listing: false,
     listError: '',
+    listErrorCode: '',
     openingId: null,
     workspace: null,
     review: null,
@@ -47,6 +72,11 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     creating: false,
     loading: false,
     statusError: '',
+    workspaceIssue: null,
+    storageIssue: null,
+    get detailIssue() {
+      return this.loading ? null : (this.workspaceIssue || this.storageIssue);
+    },
     rows: [],
     warnings: [],
   };
@@ -54,18 +84,118 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
   let openRequest = 0;
   let statusRequest = 0;
   let activeStatus = null;
+  let statusFolder;
   let statusStart = Promise.resolve();
+  let observationRequest = 0;
+  const latestFolders = new Map();
+
+  function withIssue(workspace, issue) {
+    if ((workspace.issue ?? null) === issue) return workspace;
+    const { issue: previousIssue, ...saved } = workspace;
+    return issue ? { ...saved, issue } : saved;
+  }
+
+  function workspaceSummary({ id, name, folder }) {
+    return { id, name, folder };
+  }
+
+  function rememberWorkspace(workspaceId, issue, workspace, verifiedOrder, requestOrder) {
+    const previous = latestFolders.get(workspaceId);
+    if (previous) {
+      const older = Number.isSafeInteger(verifiedOrder) && Number.isSafeInteger(previous.verifiedOrder)
+        ? verifiedOrder < previous.verifiedOrder
+        : requestOrder < previous.requestOrder;
+      if (older) return false;
+    }
+    latestFolders.set(workspaceId, {
+      issue, workspace: workspace ?? previous?.workspace, verifiedOrder, requestOrder,
+    });
+    return true;
+  }
+
+  function workspaceCard(card, { workspace, issue }) {
+    const changed = workspace && (workspace.folder !== card.folder || workspace.name !== card.name);
+    return withIssue(changed ? { ...card, ...workspace } : card, issue);
+  }
+
+  function recordWorkspaceIssue(workspaceId, issue, workspace, verifiedOrder, requestOrder) {
+    const previous = latestFolders.get(workspaceId)?.workspace;
+    if (!workspace && issue?.asset === 'workspace' && issue.path && previous) {
+      workspace = { ...previous, folder: issue.path };
+    }
+    if (!rememberWorkspace(workspaceId, issue, workspace, verifiedOrder, requestOrder)) return false;
+    const saved = latestFolders.get(workspaceId);
+    state.workspaces = state.workspaces.map(card => card.id === workspaceId ? workspaceCard(card, saved) : card);
+    if (state.workspace?.id === workspaceId) {
+      if (workspace) state.workspace = workspace;
+      state.workspaceIssue = issue;
+    }
+    return true;
+  }
+
+  function observeListedWorkspace(card, requestOrder) {
+    const prior = latestFolders.get(card.id);
+    const accepted = rememberWorkspace(card.id, card.issue ?? null, workspaceSummary(card), card.workspaceObservation, requestOrder);
+    const saved = latestFolders.get(card.id);
+    const updated = workspaceCard(listedCard(card), saved);
+    if (accepted && state.lastOpenedId === card.id && (saved.issue ||
+      (prior?.workspace && prior.workspace.folder !== saved.workspace.folder))) {
+      state.recentAttention = [];
+    }
+    if (accepted && state.workspace?.id === card.id) {
+      const folderChanged = saved.workspace.folder !== state.workspace.folder;
+      const previousIssue = state.workspaceIssue;
+      const newerStatus = statusStillNewer(saved);
+      if (!newerStatus || !folderChanged) state.workspace = saved.workspace;
+      if (!newerStatus) state.workspaceIssue = saved.issue;
+      if (!newerStatus && (folderChanged || saved.issue)) {
+        invalidateStatus();
+        state.loading = false;
+        if (folderChanged) state.statusError = '';
+        state.storageIssue = null;
+        state.rows = [];
+        state.warnings = [];
+      }
+      return { card: updated, refresh: !newerStatus && !saved.issue &&
+        (folderChanged || (!!previousIssue && !state.loading && !state.statusError)) };
+    }
+    return { card: updated, refresh: false };
+  }
+
+  function listedCard(card) {
+    if (!Object.hasOwn(card, 'workspaceObservation')) return card;
+    const { workspaceObservation, ...workspace } = card;
+    return workspace;
+  }
+
+  function statusStillNewer(latest) {
+    if (!statusFolder) return false;
+    const { verifiedOrder, requestOrder } = statusFolder;
+    if (Number.isSafeInteger(verifiedOrder) && Number.isSafeInteger(latest.verifiedOrder)) {
+      return verifiedOrder > latest.verifiedOrder;
+    }
+    return requestOrder > latest.requestOrder;
+  }
 
   async function loadWorkspaces() {
     const request = ++listRequest;
+    const requestOrder = ++observationRequest;
     state.listing = true;
     state.listError = '';
+    state.listErrorCode = '';
     onChange();
     try {
       const workspaces = await invoke('list_workspaces');
-      if (request === listRequest) state.workspaces = workspaces;
+      if (request === listRequest) {
+        const observations = workspaces.map(workspace => observeListedWorkspace(workspace, requestOrder));
+        state.workspaces = observations.map(({ card }) => card);
+        if (observations.some(result => result.refresh)) void refresh();
+      }
     } catch (error) {
-      if (request === listRequest) state.listError = messageFor(error, 'Could not read saved workspaces.');
+      if (request === listRequest) {
+        state.listError = messageFor(error, 'Could not read saved workspaces.');
+        state.listErrorCode = error?.code ?? '';
+      }
     } finally {
       if (request === listRequest) {
         state.listing = false;
@@ -82,13 +212,16 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     ++statusRequest;
     if (activeStatus !== null) cancelStatus(activeStatus);
     activeStatus = null;
+    statusFolder = undefined;
   }
 
   async function refresh() {
     if (!state.workspace) return;
     invalidateStatus();
     const request = statusRequest;
+    const requestOrder = ++observationRequest;
     const workspaceId = state.workspace.id;
+    const previousFolder = latestFolders.get(workspaceId);
     state.loading = true;
     state.statusError = '';
     state.rows = [];
@@ -105,20 +238,47 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
         return;
       }
       activeStatus = requestId;
-      const onRow = createRowChannel(row => {
+      const onRow = createRowChannel(event => {
         if (request !== statusRequest || activeStatus !== requestId) return;
+        if (event.kind === 'workspace') {
+          statusFolder = { workspace: workspaceSummary(event.workspace), verifiedOrder: event.workspaceObservation, requestOrder };
+          return;
+        }
+        if (event.kind !== 'row' || !statusFolder) return;
+        const latest = latestFolders.get(workspaceId);
+        if (latest?.issue && !statusStillNewer(latest)) return;
+        if (statusFolder.workspace.folder !== state.workspace.folder) return;
+        const { row } = event;
         state.rows = [...state.rows.filter(previous => previous.id !== row.id), row];
         onChange();
       });
       const result = await invoke('workspace_status', { workspaceId, requestId, onRow });
       if (request !== statusRequest) return;
+      const workspace = result.workspace && workspaceSummary(result.workspace);
+      const accepted = recordWorkspaceIssue(workspaceId, null, workspace, result.workspaceObservation, requestOrder);
+      if (!accepted && (state.workspaceIssue || (workspace && workspace.folder !== state.workspace.folder))) {
+        state.rows = [];
+        state.storageIssue = null;
+        state.recentAttention = [];
+        return;
+      }
+      statusFolder = { workspace: workspace ?? state.workspace, verifiedOrder: result.workspaceObservation, requestOrder };
       state.rows = result.rows;
       state.warnings = result.warnings;
+      state.storageIssue = result.storageIssue ?? null;
       state.recentAttention = result.rows.filter(needsAttention);
     } catch (error) {
       if (request !== statusRequest) return;
-      state.statusError = messageFor(error, 'Refresh to try again.');
+      state.rows = [];
+      state.warnings = [];
+      state.storageIssue = null;
       state.recentAttention = [];
+      if (error?.issue) {
+        recordWorkspaceIssue(workspaceId, error.issue, null, error.workspaceObservation, requestOrder);
+      } else {
+        if (latestFolders.get(workspaceId) === previousFolder) state.workspaceIssue = null;
+        state.statusError = messageFor(error, 'Refresh to try again.');
+      }
     } finally {
       if (request === statusRequest) {
         activeStatus = null;
@@ -128,10 +288,16 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     }
   }
 
-  function open(workspace) {
-    state.workspace = workspace;
+  function open(workspace, requestOrder = ++observationRequest) {
+    const summary = workspaceSummary(workspace);
+    recordWorkspaceIssue(workspace.id, null, summary, workspace.workspaceObservation, requestOrder);
+    const latest = latestFolders.get(workspace.id);
+    if (latest.issue) return;
+    state.workspace = latest.workspace ?? summary;
     state.lastOpenedId = workspace.id;
     state.recentAttention = [];
+    state.workspaceIssue = latest.issue;
+    state.storageIssue = null;
     try { storage?.setItem(recentKey, workspace.id); }
     catch { /* Preserve the recent workspace for this session. */ }
     state.rows = [];
@@ -143,6 +309,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
   async function openRegistered(workspaceId) {
     if (state.choosing || state.creating || state.review) return;
     const request = ++openRequest;
+    const requestOrder = ++observationRequest;
     invalidateStatus();
     state.loading = false;
     state.openingId = workspaceId;
@@ -150,9 +317,10 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     onChange();
     try {
       const workspace = await invoke('open_workspace', { workspaceId });
-      if (request === openRequest) open(workspace);
+      if (request === openRequest) open(workspace, requestOrder);
     } catch (error) {
       if (request === openRequest) {
+        if (error?.issue && !recordWorkspaceIssue(workspaceId, error.issue, null, error.workspaceObservation, requestOrder)) return;
         state.notice = messageFor(error, 'Could not open this workspace.');
         if (workspaceId === state.lastOpenedId) state.recentAttention = [];
       }
@@ -171,6 +339,8 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     state.workspace = null;
     state.loading = false;
     state.statusError = '';
+    state.workspaceIssue = null;
+    state.storageIssue = null;
     state.rows = [];
     state.warnings = [];
     state.notice = '';

@@ -5,6 +5,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, Write},
     path::Path,
     process::Stdio,
+    sync::atomic::AtomicBool,
 };
 
 const MAX_POINTER_SIZE: usize = 1024;
@@ -45,10 +46,20 @@ impl Git {
         bare: &Path,
         oid: &str,
     ) -> Result<PointerCheckout, String> {
+        self.pointer_checkout_cancellable(bare, oid, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn pointer_checkout_cancellable(
+        &self,
+        bare: &Path,
+        oid: &str,
+        cancel: &AtomicBool,
+    ) -> Result<PointerCheckout, String> {
+        Self::check_read_cancel(cancel)?;
         // Git 2.40 supports --cached with a private index. None of these Git
         // commands checks out files, invokes a filter, or uses the real index.
         let scratch = tempfile::tempdir().map_err(io_error)?;
-        let mut listing = self.pointer_tree_listing(bare, oid)?;
+        let mut listing = self.pointer_tree_listing(bare, oid, cancel)?;
         let index = scratch.path().join("index");
         let mut pointers = Pointers {
             count: 0,
@@ -56,7 +67,7 @@ impl Git {
             entries: tempfile::tempfile().map_err(io_error)?,
         };
         loop {
-            let candidates = read_candidates(&mut listing)?;
+            let candidates = read_candidates(&mut listing, cancel)?;
             if candidates.is_empty() {
                 break;
             }
@@ -73,13 +84,14 @@ impl Git {
                         "read-tree",
                         oid,
                     ]);
-                Self::read_command(read, "read-tree")?;
+                Self::read_command_cancellable(read, "read-tree", cancel)?;
             }
-            let selected = self.lfs_attributed_files(bare, &index, candidates)?;
+            let selected = self.lfs_attributed_files(bare, &index, candidates, cancel)?;
             if !selected.is_empty() {
-                self.inspect_pointer_blobs(bare, selected, &mut pointers)?;
+                self.inspect_pointer_blobs(bare, selected, &mut pointers, cancel)?;
             }
         }
+        Self::check_read_cancel(cancel)?;
         if pointers.count == 0 {
             return Ok(PointerCheckout::None);
         }
@@ -91,7 +103,9 @@ impl Git {
             .arg(bare)
             .args(["hash-object", "--stdin"])
             .stdin(Stdio::from(pointers.entries));
-        let fingerprint = parse_oid(Self::read_command(hash, "hash-object")?.trim_ascii_end())?;
+        let fingerprint = parse_oid(
+            Self::read_command_cancellable(hash, "hash-object", cancel)?.trim_ascii_end(),
+        )?;
         Ok(PointerCheckout::Pointers {
             count: pointers.count,
             paths: pointers.paths,
@@ -99,14 +113,19 @@ impl Git {
         })
     }
 
-    fn pointer_tree_listing(&self, bare: &Path, oid: &str) -> Result<BufReader<File>, String> {
+    fn pointer_tree_listing(
+        &self,
+        bare: &Path,
+        oid: &str,
+        cancel: &AtomicBool,
+    ) -> Result<BufReader<File>, String> {
         let mut tree = self.isolated_command();
         tree.arg("-C")
             .arg(bare)
             .args(["ls-tree", "-rlz", "--full-tree", oid]);
         let mut listing = tempfile::tempfile().map_err(io_error)?;
         let (status, listing, _) =
-            Self::read_command_with(tree, "ls-tree", None, move |mut reader| {
+            Self::read_command_with_mutation_cancel(tree, "ls-tree", cancel, move |mut reader| {
                 // Bound the spill file while allowing listings much larger than
                 // the normal in-memory Git result. It is removed on every exit.
                 let limit = 16 * crate::git::OUTPUT_LIMIT;
@@ -129,6 +148,7 @@ impl Git {
         bare: &Path,
         index: &Path,
         candidates: Vec<Candidate>,
+        cancel: &AtomicBool,
     ) -> Result<Vec<Candidate>, String> {
         let mut input = tempfile::tempfile().map_err(io_error)?;
         for file in &candidates {
@@ -145,7 +165,7 @@ impl Git {
             .env("GIT_INDEX_FILE", index)
             .args(["check-attr", "--cached", "-z", "--stdin", "filter"])
             .stdin(Stdio::from(input));
-        let result = Self::read_command(attrs, "check-attr")?;
+        let result = Self::read_command_cancellable(attrs, "check-attr", cancel)?;
         let mut fields = result.split(|b| *b == 0);
         let mut selected = Vec::new();
         for file in candidates {
@@ -164,6 +184,7 @@ impl Git {
         bare: &Path,
         selected: Vec<Candidate>,
         pointers: &mut Pointers,
+        cancel: &AtomicBool,
     ) -> Result<(), String> {
         // ls-tree bounds these objects to at most 1 KiB each. cat-file
         // reads their exact stored contents, regardless of the LFS cache.
@@ -178,7 +199,7 @@ impl Git {
             .arg(bare)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::from(oids));
-        let bytes = Self::read_command(blobs, "cat-file")?;
+        let bytes = Self::read_command_cancellable(blobs, "cat-file", cancel)?;
         let mut bytes = bytes.as_slice();
         for file in selected {
             let header = format!("{} blob {}\n", file.oid, file.size);
@@ -207,11 +228,15 @@ impl Git {
     }
 }
 
-fn read_candidates(listing: &mut BufReader<File>) -> Result<Vec<Candidate>, String> {
+fn read_candidates(
+    listing: &mut BufReader<File>,
+    cancel: &AtomicBool,
+) -> Result<Vec<Candidate>, String> {
     let mut files = Vec::new();
     let mut row = Vec::new();
     let mut retained = 0;
     while files.len() < 256 && retained < 1024 * 1024 {
+        Git::check_read_cancel(cancel)?;
         row.clear();
         let count = listing
             .by_ref()
