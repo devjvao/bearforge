@@ -47,7 +47,9 @@ Open **Connections → Add connection** and give the connection a name that dist
 | --- | --- |
 | GitHub | Installation URL and personal access token. Use `https://github.com` for GitHub.com or the web installation URL for GitHub Enterprise Server. |
 | Bitbucket Cloud | Workspace slug, Atlassian account email and Atlassian API token. Discovery uses the specified workspace. |
-| Bitbucket Server / Data Center | HTTPS installation URL, including any context path, Git username and personal access token. |
+| Bitbucket Server / Data Center | HTTPS installation base URL, Bitbucket username and a personal HTTP access token. |
+
+For Bitbucket Server / Data Center, use the installation base URL as seen in your browser, such as `https://git.example.org/bitbucket`. Include the configured context path and port. Use your Bitbucket login for HTTPS Git and a personal token from **Manage account → HTTP access tokens** (called **Personal access tokens** on older versions). The account and token need read access to the repositories you want to use. [Atlassian HTTP access token documentation](https://confluence.atlassian.com/bitbucketserver/http-access-tokens-939515499.html)
 
 Choose **Verify and save**. Bearforge checks the provider identity before saving the connection. **Verify API** repeats the check. On Windows the token lives in Windows Credential Manager and the connection metadata lives in the desktop app’s local data. On macOS and Linux, Connections and Clone explain that native credential storage is unavailable before asking for a token.
 

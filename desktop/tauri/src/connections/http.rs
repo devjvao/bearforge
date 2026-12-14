@@ -6,7 +6,9 @@ use reqwest::{
 };
 use std::{
     collections::HashMap,
-    io::Read,
+    error::Error,
+    fmt,
+    io::{self, Read},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -15,13 +17,91 @@ use std::{
 };
 use url::Url;
 
+#[derive(Debug)]
 pub(super) struct Response {
     pub body: Vec<u8>,
     pub link: Option<String>,
+    pub account_headers: Vec<String>,
 }
 pub(super) trait Transport: Send + Sync {
-    fn get(&self, url: &Url, auth: &GitCredential) -> Result<Response, String>;
+    fn get(&self, url: &Url, auth: &GitCredential) -> Result<Response, RequestError>;
 }
+
+#[derive(Debug)]
+pub(super) enum RequestError {
+    Message(String),
+    Status(u16),
+    Timeout,
+    Certificate,
+    Unreachable,
+}
+
+impl RequestError {
+    fn from_send(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            return Self::Timeout;
+        }
+        let mut cause = error.source();
+        while let Some(err) = cause {
+            if matches!(
+                err.downcast_ref::<rustls::Error>(),
+                Some(rustls::Error::InvalidCertificate(_))
+            ) {
+                return Self::Certificate;
+            }
+            // Hyper and Rustls can each wrap an IO error. Traversing source()
+            // alone can skip the concrete error carried by the IO wrapper.
+            cause = err
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+                .map(|inner| inner as &(dyn Error + 'static))
+                .or_else(|| err.source());
+        }
+        Self::Unreachable
+    }
+
+    fn bitbucket_verification(self) -> String {
+        match self {
+            Self::Status(401) => "The Bitbucket repository API returned HTTP 401. Check your Bitbucket username, user HTTP access token, expiry, and the server's sign-in policy.".into(),
+            Self::Status(403) => "The Bitbucket repository API returned HTTP 403. Check repository read permissions for the account and token, and the server's access policy.".into(),
+            Self::Status(404) => "The Bitbucket repository API returned HTTP 404. Check the HTTPS installation URL and its context path.".into(),
+            Self::Status(status @ 300..=399) => format!(
+                "The Bitbucket repository API redirected the request (HTTP {status}). Check the final installation URL and any sign-in or reverse proxy settings."
+            ),
+            Self::Status(status) => format!("The Bitbucket repository API returned HTTP {status}."),
+            Self::Timeout => "The Bitbucket repository API timed out. Check your network and try again.".into(),
+            Self::Certificate => "The Bitbucket TLS certificate could not be verified. Check the installation URL and the certificate trusted by this computer.".into(),
+            _ => format!("Bitbucket repository verification failed. {self}"),
+        }
+    }
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Message(message) => message,
+            Self::Status(300..=399) => "The provider redirected the request. Check the installation URL.",
+            Self::Status(401) => "The provider rejected the saved token.",
+            Self::Status(403) => "The token has insufficient provider permissions.",
+            Self::Status(404) => "The provider resource is unavailable to this connection.",
+            Self::Status(status) => return write!(f, "The provider request failed (HTTP {status})."),
+            Self::Timeout | Self::Certificate | Self::Unreachable => "The provider could not be reached over HTTPS. Check the installation and its TLS certificate.",
+        })
+    }
+}
+
+impl From<&str> for RequestError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.into())
+    }
+}
+
+impl From<RequestError> for String {
+    fn from(error: RequestError) -> Self {
+        error.to_string()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Https<'a> {
     pub(super) cancelled: Option<&'a AtomicBool>,
@@ -70,13 +150,13 @@ pub(super) fn client_builder() -> ClientBuilder {
         .user_agent("Bearforge-Desktop")
 }
 impl Transport for Https<'_> {
-    fn get(&self, url: &Url, auth: &GitCredential) -> Result<Response, String> {
-        static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    fn get(&self, url: &Url, auth: &GitCredential) -> Result<Response, RequestError> {
+        static CLIENT: OnceLock<Result<Client, &'static str>> = OnceLock::new();
         let client = CLIENT
             .get_or_init(|| {
                 client_builder()
                     .build()
-                    .map_err(|_| "Could not initialize the TLS client.".into())
+                    .map_err(|_| "Could not initialize the TLS client.")
             })
             .as_ref()
             .map_err(Clone::clone)?;
@@ -88,7 +168,7 @@ pub(super) fn request(
     url: &Url,
     auth: &GitCredential,
     cancelled: Option<&AtomicBool>,
-) -> Result<Response, String> {
+) -> Result<Response, RequestError> {
     static GATES: OnceLock<GateMap> = OnceLock::new();
     let gate = GATES
         .get_or_init(Mutex::default)
@@ -107,9 +187,12 @@ pub(super) fn request(
     let mut credential =
         HeaderValue::from_str(auth.authorization()).map_err(|_| "Invalid provider credential.")?;
     credential.set_sensitive(true);
-    let mut response=client.get(url.clone()).header(ACCEPT,"application/json")
-            .header(AUTHORIZATION,credential).send()
-            .map_err(|_|"The provider could not be reached over HTTPS. Check the installation and its TLS certificate.")?;
+    let mut response = client
+        .get(url.clone())
+        .header(ACCEPT, "application/json")
+        .header(AUTHORIZATION, credential)
+        .send()
+        .map_err(RequestError::from_send)?;
     let status = response.status().as_u16();
     let headers = response.headers();
     let exhausted = headers
@@ -124,19 +207,13 @@ pub(super) fn request(
             delay: Duration::from_secs(retry),
         });
         if refused {
-            return Err(format!(
+            return Err(RequestError::Message(format!(
                 "The provider rate limit was reached. Retry in {retry} seconds."
-            ));
+            )));
         }
     }
     if status != 200 {
-        return Err(match status {
-            300..=399 => "The provider redirected the request. Check the installation URL.".into(),
-            401 => "The provider rejected the saved token.".into(),
-            403 => "The token has insufficient provider permissions.".into(),
-            404 => "The provider resource is unavailable to this connection.".into(),
-            _ => format!("The provider request failed (HTTP {status})."),
-        });
+        return Err(RequestError::Status(status));
     }
     let link_headers = response
         .headers()
@@ -148,16 +225,42 @@ pub(super) fn request(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let link = (!link_headers.is_empty()).then(|| link_headers.join(", "));
+    // A second field makes the identity ambiguous. Two values are enough to detect it.
+    let account_headers = headers
+        .get_all("x-ausername")
+        .iter()
+        .take(2)
+        .map(|header| {
+            std::str::from_utf8(header.as_bytes())
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
     let mut body = Vec::new();
     response
         .by_ref()
         .take((LIMIT + 1) as u64)
         .read_to_end(&mut body)
-        .map_err(|_| "Could not read the provider response.")?;
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut
+                || error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+                    .is_some_and(reqwest::Error::is_timeout)
+            {
+                RequestError::Timeout
+            } else {
+                RequestError::from("Could not read the provider response.")
+            }
+        })?;
     if body.len() > LIMIT {
         return Err("The provider response exceeded the size limit.".into());
     }
-    Ok(Response { body, link })
+    Ok(Response {
+        body,
+        link,
+        account_headers,
+    })
 }
 
 pub(super) fn api_endpoint(c: &Connection, segments: &[&str]) -> Result<Url, String> {
@@ -177,6 +280,45 @@ pub(super) struct VerifiedIdentity {
     pub github_user_id: Option<NonZeroU64>,
 }
 
+fn verify_bitbucket_server(
+    c: &Connection,
+    auth: &GitCredential,
+    http: &dyn Transport,
+) -> Result<VerifiedIdentity, String> {
+    const NO_PAGE: &str = "The Bitbucket API did not return a repository page. Check the installation URL and any sign-in or reverse proxy settings.";
+    const NO_IDENTITY: &str = "The Bitbucket repository API did not return a verified account identity. Check your username and whether the reverse proxy preserves the X-AUSERNAME response header.";
+    let mut api = api_endpoint(c, &["repos"])?;
+    api.query_pairs_mut()
+        .append_pair("limit", "1")
+        .append_pair("permission", "REPO_READ");
+    let response = http
+        .get(&api, auth)
+        .map_err(RequestError::bitbucket_verification)?;
+    let page: serde_json::Value = serde_json::from_slice(&response.body).map_err(|_| NO_PAGE)?;
+    if !page["values"].is_array() {
+        return Err(NO_PAGE.into());
+    }
+    // The repository page is also available anonymously. Require the server's
+    // authenticated identity even when the page contains visible repositories.
+    let [account] = response.account_headers.as_slice() else {
+        return Err(NO_IDENTITY.into());
+    };
+    if !super::label(account, 250)
+        || !account.eq_ignore_ascii_case(&c.username)
+        || account.contains([',', ':'])
+        || account.contains(char::is_whitespace)
+        || ["anonymous", "-", "x-token-auth"]
+            .iter()
+            .any(|reserved| account.eq_ignore_ascii_case(reserved))
+    {
+        return Err(NO_IDENTITY.into());
+    }
+    Ok(VerifiedIdentity {
+        account: account.to_owned(),
+        github_user_id: None,
+    })
+}
+
 pub(super) fn verify_identity(
     c: &Connection,
     secret: &str,
@@ -184,49 +326,29 @@ pub(super) fn verify_identity(
 ) -> Result<VerifiedIdentity, String> {
     let auth = c.api_credential(secret);
     let invalid = "The provider did not return a verified account identity.";
-    let (account, github_user_id) = if c.provider == Provider::BitbucketServer {
-        let endpoint = Url::parse(&format!(
-            "{}/plugins/servlet/applinks/whoami",
-            c.installation
-        ))
-        .map_err(|_| invalid)?;
-        let account = String::from_utf8(http.get(&endpoint, &auth)?.body).map_err(|_| invalid)?;
-        let account = account.trim();
-        if account.eq_ignore_ascii_case("anonymous") || !account.eq_ignore_ascii_case(&c.username) {
-            return Err(invalid.into());
+    if c.provider == Provider::BitbucketServer {
+        return verify_bitbucket_server(c, &auth, http);
+    }
+    let data: serde_json::Value =
+        serde_json::from_slice(&http.get(&api_endpoint(c, &["user"])?, &auth)?.body)
+            .map_err(|_| invalid)?;
+    let (account, github_user_id) = match c.provider {
+        Provider::Github => {
+            let id = data["id"]
+                .as_u64()
+                .and_then(NonZeroU64::new)
+                .ok_or(invalid)?;
+            (data["login"].as_str().ok_or(invalid)?.to_owned(), Some(id))
         }
-        let mut api = api_endpoint(c, &["repos"])?;
-        api.query_pairs_mut()
-            .append_pair("limit", "1")
-            .append_pair("permission", "REPO_READ");
-        let accessible: serde_json::Value =
-            serde_json::from_slice(&http.get(&api, &auth)?.body).map_err(|_| invalid)?;
-        if !accessible["values"].is_array() {
-            return Err(invalid.into());
-        }
-        (account.to_owned(), None)
-    } else {
-        let data: serde_json::Value =
-            serde_json::from_slice(&http.get(&api_endpoint(c, &["user"])?, &auth)?.body)
-                .map_err(|_| invalid)?;
-        match c.provider {
-            Provider::Github => {
-                let id = data["id"]
-                    .as_u64()
-                    .and_then(NonZeroU64::new)
-                    .ok_or(invalid)?;
-                (data["login"].as_str().ok_or(invalid)?.to_owned(), Some(id))
-            }
-            Provider::BitbucketCloud => (
-                data["uuid"]
-                    .as_str()
-                    .filter(|id| uuid::Uuid::parse_str(id.trim_matches(['{', '}'])).is_ok())
-                    .ok_or(invalid)?
-                    .to_owned(),
-                None,
-            ),
-            _ => return Err(invalid.into()),
-        }
+        Provider::BitbucketCloud => (
+            data["uuid"]
+                .as_str()
+                .filter(|id| uuid::Uuid::parse_str(id.trim_matches(['{', '}'])).is_ok())
+                .ok_or(invalid)?
+                .to_owned(),
+            None,
+        ),
+        Provider::BitbucketServer => unreachable!(),
     };
     if !super::label(&account, 255) {
         return Err(invalid.into());

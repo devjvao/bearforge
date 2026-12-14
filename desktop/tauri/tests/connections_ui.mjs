@@ -6,10 +6,28 @@ const connection = {id:'1', name:'Team', provider:'github', installation:'https:
 const repo = 'https://github.com/team/api.git';
 
 test('provider changes drop inapplicable fields and scope the Cloud installation', () => {
-  const fields = {name:' Team ', installation:'https://enterprise.example', username:'me@example.test', workspace:'project', token:' disposable '};
-  assert.deepEqual(connectionInput('github', fields), {...fields, provider:'github', name:'Team', username:'', workspace:''});
+  const fields = {name:' Team ', installation:' https://enterprise.example/bitbucket ', username:' me@example.test ', workspace:'project', token:' disposable '};
+  assert.deepEqual(connectionInput('github', fields), {...fields, provider:'github', name:'Team', installation:'https://enterprise.example/bitbucket', username:'', workspace:''});
   assert.equal(connectionInput('bitbucket-cloud', fields).installation, 'https://bitbucket.org');
-  assert.equal(connectionInput('bitbucket-server', fields).workspace, '');
+  assert.deepEqual(connectionInput('bitbucket-server', fields), {
+    provider:'bitbucket-server', name:'Team', installation:'https://enterprise.example/bitbucket',
+    username:'me@example.test', workspace:'', token:' disposable ',
+  });
+});
+
+test('connection actions preserve diagnostics for the failing provider check', async () => {
+  const diagnostics = {
+    save_connection: 'The Bitbucket repository API returned HTTP 404. Check the HTTPS installation URL and its context path.',
+    verify_connection: "The Bitbucket repository API returned HTTP 403. Check repository read permissions for the account and token, and the server's access policy.",
+    replace_connection_token: "The Bitbucket repository API returned HTTP 401. Check your Bitbucket username, user HTTP access token, expiry, and the server's sign-in policy.",
+  };
+  const session = createConnectionsSession(async command => { throw diagnostics[command]; });
+  assert.equal(await session.save({token:'test-secret'}), false);
+  assert.equal(session.state.error, diagnostics.save_connection);
+  assert.equal(await session.verify('server-id'), false);
+  assert.equal(session.state.error, diagnostics.verify_connection);
+  assert.equal(await session.replaceToken('server-id', 'test-secret'), false);
+  assert.equal(session.state.error, diagnostics.replace_connection_token);
 });
 
 test('saving checks identity and separate grant mutations update only their repository', async () => {

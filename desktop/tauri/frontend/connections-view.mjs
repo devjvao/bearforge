@@ -55,6 +55,7 @@ export function bindConnectionsView(e, session, checkCredentialStorage) {
   function syncProvider() {
     const cloud = provider.value === 'bitbucket-cloud';
     const github = provider.value === 'github';
+    const server = provider.value === 'bitbucket-server';
     e['connection-installation-field'].hidden = cloud;
     e['connection-workspace-field'].hidden = !cloud;
     e['connection-username-field'].hidden = github;
@@ -62,8 +63,13 @@ export function bindConnectionsView(e, session, checkCredentialStorage) {
     username.disabled = github;
     workspace.disabled = !cloud;
     username.type = cloud ? 'email' : 'text';
-    e['connection-username-caption'].textContent = cloud ? 'Atlassian account email' : 'Git username';
+    e['connection-username-caption'].textContent = cloud ? 'Atlassian account email' : 'Bitbucket username';
     e['connection-token-caption'].textContent = cloud ? 'Atlassian API token' : 'Personal access token';
+    for (const [field, hint] of [[installation, 'connection-installation-hint'], [token, 'connection-token-hint']]) {
+      e[hint].hidden = !server;
+      if (server) field.setAttribute('aria-describedby', hint);
+      else field.removeAttribute('aria-describedby');
+    }
     installation.value = github ? 'https://github.com' : '';
     installation.placeholder = github ? 'https://github.example.org' : 'https://git.example.org/bitbucket';
     workspace.value = username.value = token.value = '';

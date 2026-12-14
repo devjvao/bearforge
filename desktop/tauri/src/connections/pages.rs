@@ -140,7 +140,7 @@ pub(super) fn collect_pages(
         if !seen.insert(url.to_string()) {
             return Err(INVALID.into());
         }
-        let Response { body, link } = io.get(&url, auth)?;
+        let Response { body, link, .. } = io.get(&url, auth)?;
         let v: Value = serde_json::from_slice(&body).map_err(|_| "Invalid provider response.")?;
         let entries = match provider {
             Provider::Github => v.as_array(),

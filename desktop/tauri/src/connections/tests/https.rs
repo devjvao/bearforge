@@ -12,6 +12,8 @@ use std::{
     time::Duration,
 };
 
+mod bitbucket_server;
+
 struct Server {
     url: Url,
     ca: reqwest::Certificate,
@@ -121,7 +123,8 @@ fn redirect_is_reported_without_target_or_credential_and_never_followed() {
         None,
     )
     .err()
-    .unwrap();
+    .unwrap()
+    .to_string();
     assert!(result.contains("redirect"));
     for sensitive in ["test-secret", "private-target", "sensitive upstream body"] {
         assert!(!result.contains(sensitive));
@@ -155,6 +158,7 @@ fn concurrent_authenticated_requests_share_secondary_rate_limit_cooldown() {
                 )
                 .err()
                 .unwrap()
+                .to_string()
             }));
         }
         barrier.wait();
@@ -166,39 +170,10 @@ fn concurrent_authenticated_requests_share_secondary_rate_limit_cooldown() {
 }
 struct TlsClient<'a>(reqwest::blocking::Client, Option<&'a AtomicBool>);
 impl Transport for TlsClient<'_> {
-    fn get(&self, u: &Url, auth: &GitCredential) -> Result<Response, String> {
+    fn get(&self, u: &Url, auth: &GitCredential) -> Result<Response, http::RequestError> {
         http::request(&self.0, u, auth, self.1)
     }
 }
-#[test]
-fn dc_requires_authenticated_named_user_before_repository_access() {
-    let server = Server::new(|request| {
-        let expected = GitCredential::basic("fixture", "fake");
-        assert!(request.to_ascii_lowercase().contains(
-            &format!("authorization: {}", expected.authorization()).to_ascii_lowercase()
-        ));
-        if request.starts_with("GET /stash/plugins/servlet/applinks/whoami ") {
-            return reply("200 OK", "", "fixture");
-        }
-        assert!(request.starts_with("GET /stash/rest/api/1.0/repos?"));
-        reply("200 OK", "", r#"{"values":[]}"#)
-    });
-    let mut c = github();
-    c.provider = Provider::BitbucketServer;
-    c.username = "fixture".into();
-    c.installation = server.url.join("stash").unwrap().to_string();
-    assert_eq!(
-        http::verify_identity(&c, "fake", &TlsClient(server.client(), None))
-            .unwrap()
-            .account,
-        "fixture"
-    );
-    assert_eq!(server.hits.load(Ordering::SeqCst), 2);
-    let io = Fixture::new(&[("anonymous", None)]);
-    assert!(http::verify_identity(&c, "fake", &io).is_err());
-    assert_eq!(io.seen.lock().unwrap().len(), 1);
-}
-
 #[test]
 fn cancelled_pr_inspection_does_not_send_a_second_page() {
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -242,7 +217,8 @@ fn http_date_retry_after_holds_future_requests() {
     let auth = github().api_credential("fixture");
     let error = http::request(&client, &server.url, &auth, None)
         .err()
-        .unwrap();
+        .unwrap()
+        .to_string();
     let delay: u64 = error
         .split("Retry in ")
         .nth(1)

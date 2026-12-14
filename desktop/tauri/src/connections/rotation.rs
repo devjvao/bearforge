@@ -1,4 +1,4 @@
-use super::{Connection, ConnectionStore, Envelope, http};
+use super::{Connection, ConnectionStore, Envelope, Provider, http};
 use zeroize::{Zeroize, Zeroizing};
 
 pub(super) fn valid_token(token: &str) -> bool {
@@ -17,7 +17,14 @@ impl Envelope {
                 _ => Ok(()),
             };
         }
-        if self.connection.account != identity.account {
+        let matches = match self.connection.provider {
+            Provider::BitbucketServer => self
+                .connection
+                .account
+                .eq_ignore_ascii_case(&identity.account),
+            _ => self.connection.account == identity.account,
+        };
+        if !matches {
             return Err(CHANGED.into());
         }
         Ok(())
