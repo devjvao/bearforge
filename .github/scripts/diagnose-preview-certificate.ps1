@@ -1,6 +1,6 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. "$PSScriptRoot/desktop-preview-signing.ps1"
+. "$PSScriptRoot/desktop-signing.ps1"
 
 function Assert-ExitCode([string]$Step, [int]$Code) {
     if ($Code -ne 0) { throw "$Step failed with exit code $Code." }
@@ -32,18 +32,18 @@ Write-Host "::add-mask::$password"
 Remove-Item -LiteralPath "Cert:/CurrentUser/My/$($cert.Thumbprint)" -DeleteKey
 $cert.Dispose()
 try {
-    $env:DESKTOP_PREVIEW_PFX_BASE64 = $pfx
-    $env:DESKTOP_PREVIEW_PFX_PASSWORD = $password
-    $env:DESKTOP_PREVIEW_CERT_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw))
+    $env:DESKTOP_SIGNING_PFX_BASE64 = $pfx
+    $env:DESKTOP_SIGNING_PFX_PASSWORD = $password
+    $env:DESKTOP_SIGNING_CERT_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw))
     Write-Host 'Reading and pinning the certificate'
-    $identity = Read-DesktopPreviewIdentity
+    $identity = Read-DesktopSigningIdentity
     Write-Host 'Importing the certificate and trust'
-    $session = New-DesktopPreviewSigningSession $identity (Join-Path $scratch 'probe.cer')
+    $session = New-DesktopSigningSigningSession $identity (Join-Path $scratch 'probe.cer')
     Write-Host 'Signing fixture PE'
     & $signTool sign /fd SHA256 /s My /sha1 $identity.Thumbprint $binary
     Assert-ExitCode 'Sign PE' $LASTEXITCODE
     Write-Host 'Removing the private signing key'
-    Remove-DesktopPreviewSigningKey $session
+    Remove-DesktopSigningSigningKey $session
     if (Test-Path -LiteralPath "Cert:/CurrentUser/My/$($identity.Thumbprint)") { throw 'Signing key still present.' }
     Write-Host 'Verifying signature on the fixture after private key removal'
     & $signTool verify /pa /v $binary
@@ -53,7 +53,7 @@ try {
         throw 'Windows did not verify the pinned embedded signature.'
     }
 } finally {
-    if ($null -ne $session) { Remove-DesktopPreviewSigningSession $session }
-    if ($null -ne $identity) { Clear-DesktopPreviewIdentity $identity }
+    if ($null -ne $session) { Remove-DesktopSigningSigningSession $session }
+    if ($null -ne $identity) { Clear-DesktopSigningIdentity $identity }
 }
 if (Test-Path -LiteralPath "Cert:/LocalMachine/Root/$($identity.Thumbprint)") { throw 'Runner still trusts the probe certificate.' }
