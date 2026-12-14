@@ -1,8 +1,10 @@
 use std::{ffi::OsStr, path::Path};
 
+#[cfg(windows)]
+use super::unconfirmed;
 use super::{
     NamedWorkspaceError, OpenDirectory, child_exists, creation_error, destination_exists,
-    registry_io, unconfirmed, verify_root,
+    registry_io, verify_root,
 };
 
 #[cfg(windows)]
