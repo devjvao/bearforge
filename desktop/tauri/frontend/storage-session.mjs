@@ -1,6 +1,18 @@
 import { messageFor } from './workspace-session.mjs';
 
-export function createStorageSession(invoke, onChange = () => {}) {
+export function createWorkspaceRootSession(invoke, onChange) {
+  return createFolderSettingSession(invoke, onChange, 'workspace_root', {
+    location: 'workspace root', folder: 'workspace root folder', review: 'workspace root review',
+  });
+}
+
+export function createStorageSession(invoke, onChange) {
+  return createFolderSettingSession(invoke, onChange, 'bare_storage', {
+    location: 'storage location', folder: 'storage folder', review: 'storage review',
+  });
+}
+
+function createFolderSettingSession(invoke, onChange = () => {}, resource, labels) {
   const state = { status: null, review: null, phase: 'idle', loading: false, readFailed: false, readErrorCode: '', error: '' };
   let request = 0;
 
@@ -16,7 +28,7 @@ export function createStorageSession(invoke, onChange = () => {}) {
     state.readErrorCode = '';
     onChange();
     try {
-      const status = await invoke('get_bare_storage');
+      const status = await invoke(`get_${resource}`);
       if (current === request) {
         state.status = status;
         state.readFailed = false;
@@ -25,7 +37,7 @@ export function createStorageSession(invoke, onChange = () => {}) {
       if (current === request) {
         state.readFailed = true;
         state.readErrorCode = error?.code ?? '';
-        const readError = messageFor(error, 'Could not check the saved storage location.');
+        const readError = messageFor(error, `Could not check the saved ${labels.location}.`);
         state.error = saveError ? `${saveError} ${readError}` : readError;
       }
     } finally {
@@ -42,9 +54,9 @@ export function createStorageSession(invoke, onChange = () => {}) {
     state.error = '';
     onChange();
     try {
-      state.review = await invoke('choose_bare_storage');
+      state.review = await invoke(`choose_${resource}`) ?? null;
     } catch (error) {
-      state.error = messageFor(error, 'Could not select a storage folder.');
+      state.error = messageFor(error, `Could not select a ${labels.folder}.`);
     } finally {
       state.phase = 'idle';
       onChange();
@@ -57,10 +69,10 @@ export function createStorageSession(invoke, onChange = () => {}) {
     state.phase = save ? 'saving' : 'canceling';
     onChange();
     try {
-      if (save) state.status = await invoke('confirm_bare_storage', { token });
-      else await invoke('cancel_bare_storage', { token });
+      if (save) state.status = await invoke(`confirm_${resource}`, { token });
+      else await invoke(`cancel_${resource}`, { token });
     } catch (error) {
-      state.error = messageFor(error, save ? 'Could not save this storage location.' : 'Could not cancel the storage review.');
+      state.error = messageFor(error, save ? `Could not save this ${labels.location}.` : `Could not cancel the ${labels.review}.`);
       if (save) await readStatus(state.error);
     } finally {
       state.phase = 'idle';

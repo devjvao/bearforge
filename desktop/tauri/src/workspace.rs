@@ -110,6 +110,15 @@ impl WorkspaceError {
         self.issue.as_deref()
     }
 
+    pub(crate) fn for_path_issue(code: &'static str, issue: PathIssue) -> Self {
+        Self {
+            code,
+            message: issue.message.clone(),
+            issue: Some(Box::new(issue)),
+            folder_observation: None,
+        }
+    }
+
     pub fn folder_observation(&self) -> Option<u64> {
         self.folder_observation
     }
@@ -408,7 +417,7 @@ pub(crate) fn verify_workspace_folder(
     Ok(directory)
 }
 
-fn summary(id: &str, record: &WorkspaceRecord) -> WorkspaceSummary {
+pub(crate) fn summary(id: &str, record: &WorkspaceRecord) -> WorkspaceSummary {
     let display_name = record
         .folder
         .file_name()

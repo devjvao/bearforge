@@ -11,14 +11,15 @@ mod desktop_requests;
 mod desktop_worktree;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
 use bearforge_tauri::{
     AdvisoryScan, AdvisoryScope, BareStorageReview, BareStorageStatus, CloneReview,
-    FolderInspection, FolderReview, RepositoryListEntry, WorkspaceError, WorkspaceListEntry,
-    WorkspaceStatus, WorkspaceStore, WorkspaceSummary,
+    FolderInspection, FolderReview, PathIssue, RepositoryListEntry, WorkspaceError,
+    WorkspaceListEntry, WorkspaceRootReview, WorkspaceRootStatus, WorkspaceStatus, WorkspaceStore,
+    WorkspaceSummary,
 };
 use serde::Serialize;
 use tauri::{
@@ -31,6 +32,7 @@ struct DesktopState {
     store: Arc<WorkspaceStore>,
     selection: Mutex<FolderSelection<FolderReview>>,
     storage_selection: Mutex<FolderSelection<BareStorageReview>>,
+    workspace_root_selection: Mutex<FolderSelection<WorkspaceRootReview>>,
     clone_selection: Mutex<FolderSelection<CloneReview>>,
     abandon_selection: Mutex<FolderSelection<bearforge_tauri::CloneAbandonReview>>,
     imports: Mutex<desktop_import::ImportSelections>,
@@ -136,16 +138,17 @@ struct StorageChoice {
     folder: PathBuf,
 }
 
-impl FolderSelection<BareStorageReview> {
-    fn storage_choice(
+impl<T> FolderSelection<T> {
+    fn location_choice(
         &mut self,
         generation: u64,
-        review: BareStorageReview,
+        review: T,
+        folder: impl FnOnce(&T) -> &Path,
     ) -> Option<StorageChoice> {
         if generation != self.generation {
             return None;
         }
-        let folder = review.folder().to_owned();
+        let folder = folder(&review).to_owned();
         self.review = Some(review);
         Some(StorageChoice {
             token: generation.to_string(),
@@ -248,7 +251,9 @@ async fn choose_bare_storage(
     .await
     .map_err(|e| e.to_string())??;
     let mut selection = selection(&state.storage_selection)?;
-    Ok(reviewed.and_then(|review| selection.storage_choice(generation, review)))
+    Ok(reviewed.and_then(|review| {
+        selection.location_choice(generation, review, BareStorageReview::folder)
+    }))
 }
 
 #[tauri::command]
@@ -273,6 +278,187 @@ async fn confirm_bare_storage(
 fn cancel_bare_storage(state: State<'_, DesktopState>, token: String) -> Result<(), String> {
     selection(&state.storage_selection)?.cancel(&token);
     Ok(())
+}
+
+#[tauri::command]
+async fn get_workspace_root(
+    state: State<'_, DesktopState>,
+) -> Result<WorkspaceRootStatus, InvokeError> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store.workspace_root().map_err(workspace_root_error)
+    })
+    .await
+    .map_err(workspace_task_error)?
+}
+
+#[tauri::command]
+async fn choose_workspace_root(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<Option<StorageChoice>, InvokeError> {
+    let generation = selection(&state.workspace_root_selection)
+        .map_err(workspace_root_selection_error)?
+        .begin();
+    let store = Arc::clone(&state.store);
+    let reviewed = tauri::async_runtime::spawn_blocking(move || {
+        select_folder(&app, "Choose a Workspace Root folder")
+            .map_err(workspace_root_selection_error)?
+            .map(|folder| {
+                store
+                    .review_workspace_root(&folder)
+                    .map_err(workspace_root_error)
+            })
+            .transpose()
+    })
+    .await
+    .map_err(workspace_task_error)??;
+    let mut selection =
+        selection(&state.workspace_root_selection).map_err(workspace_root_selection_error)?;
+    Ok(reviewed.and_then(|review| {
+        selection.location_choice(generation, review, WorkspaceRootReview::folder)
+    }))
+}
+
+#[tauri::command]
+async fn confirm_workspace_root(
+    state: State<'_, DesktopState>,
+    token: String,
+) -> Result<WorkspaceRootStatus, InvokeError> {
+    let review = selection(&state.workspace_root_selection)
+        .map_err(workspace_root_selection_error)?
+        .take_review(&token)
+        .ok_or_else(|| {
+            workspace_command_error(
+                "stale_workspace_root_review",
+                "Choose a Workspace Root again to review it.".into(),
+                None,
+                None,
+            )
+        })?;
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .confirm_workspace_root(review)
+            .map_err(workspace_root_error)
+    })
+    .await
+    .map_err(workspace_task_error)?
+}
+
+#[tauri::command]
+fn cancel_workspace_root(state: State<'_, DesktopState>, token: String) -> Result<(), InvokeError> {
+    selection(&state.workspace_root_selection)
+        .map_err(workspace_root_selection_error)?
+        .cancel(&token);
+    Ok(())
+}
+
+#[tauri::command]
+async fn create_named_workspace(
+    state: State<'_, DesktopState>,
+    name: String,
+    expected_binding: String,
+) -> Result<WorkspaceSummary, InvokeError> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .create_named_workspace(&name, &expected_binding)
+            .map_err(|error| {
+                workspace_command_error(
+                    error.code(),
+                    error.to_string(),
+                    error.issue(),
+                    error.path(),
+                )
+            })
+    })
+    .await
+    .map_err(workspace_task_error)?
+}
+
+fn workspace_root_error(error: WorkspaceError) -> InvokeError {
+    workspace_command_error(error.code(), error.to_string(), error.issue(), None)
+}
+
+fn workspace_root_selection_error(message: String) -> InvokeError {
+    workspace_command_error("workspace_root_selection", message, None, None)
+}
+
+fn workspace_task_error(error: impl std::fmt::Display) -> InvokeError {
+    workspace_command_error("workspace_task_failed", error.to_string(), None, None)
+}
+
+fn workspace_command_error(
+    code: &str,
+    message: String,
+    issue: Option<&PathIssue>,
+    path: Option<&Path>,
+) -> InvokeError {
+    let mut response = serde_json::json!({ "code": code, "message": message });
+    if let Some(issue) = issue {
+        response["issue"] = serde_json::json!(issue);
+    }
+    if let Some(path) = path {
+        response["path"] = serde_json::json!(path);
+    }
+    response.into()
+}
+
+#[cfg(test)]
+mod workspace_root_command_tests {
+    use super::*;
+
+    #[test]
+    fn root_review_can_only_be_taken_once_for_the_current_picker() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let store = WorkspaceStore::new(fixture.path().join("app"));
+        let mut slot = FolderSelection::default();
+        let obsolete = slot.begin();
+        let current = slot.begin();
+        let review = || store.review_workspace_root(&root).unwrap();
+        assert!(
+            slot.location_choice(obsolete, review(), WorkspaceRootReview::folder)
+                .is_none()
+        );
+        let choice = slot
+            .location_choice(current, review(), WorkspaceRootReview::folder)
+            .unwrap();
+        assert_eq!(choice.folder, root);
+        slot.cancel(&obsolete.to_string());
+        assert!(slot.take_review(&choice.token).is_some());
+        assert!(slot.take_review(&choice.token).is_none());
+
+        let canceled = slot.begin();
+        let choice = slot
+            .location_choice(canceled, review(), WorkspaceRootReview::folder)
+            .unwrap();
+        slot.cancel(&choice.token);
+        assert!(slot.take_review(&choice.token).is_none());
+        assert!(!store.data_dir().exists());
+    }
+
+    #[test]
+    fn missing_root_and_partial_registration_keep_structured_ipc_details() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap().join("missing");
+        let store = WorkspaceStore::new(fixture.path().join("app"));
+        let missing = workspace_root_error(store.review_workspace_root(&root).unwrap_err()).0;
+        assert_eq!(missing["code"], "workspace_root_missing");
+        assert_eq!(missing["issue"]["asset"], "workspace_root");
+        assert_eq!(missing["issue"]["path"], serde_json::json!(root));
+        let partial = workspace_command_error(
+            "workspace_folder_created",
+            "Folder created. Register it with Add Existing Workspace.".into(),
+            None,
+            Some(&root),
+        )
+        .0;
+        assert_eq!(partial["code"], "workspace_folder_created");
+        assert_eq!(partial["path"], serde_json::json!(root));
+    }
 }
 
 #[derive(Serialize)]
@@ -534,6 +720,7 @@ fn main() {
                 store: Arc::new(WorkspaceStore::new(data_dir)),
                 selection: Mutex::default(),
                 storage_selection: Mutex::default(),
+                workspace_root_selection: Mutex::default(),
                 clone_selection: Mutex::default(),
                 abandon_selection: Mutex::default(),
                 imports: Mutex::default(),
@@ -555,6 +742,11 @@ fn main() {
             choose_bare_storage,
             confirm_bare_storage,
             cancel_bare_storage,
+            get_workspace_root,
+            choose_workspace_root,
+            confirm_workspace_root,
+            cancel_workspace_root,
+            create_named_workspace,
             desktop_connections::credential_storage_limitation,
             desktop_connections::list_connections,
             desktop_connections::save_connection,
@@ -680,8 +872,14 @@ mod tests {
         let old = selection.begin();
         let latest = selection.begin();
         let review = || store.review_bare_storage(&folder).unwrap();
-        assert!(selection.storage_choice(old, review()).is_none());
-        let choice = selection.storage_choice(latest, review()).unwrap();
+        assert!(
+            selection
+                .location_choice(old, review(), BareStorageReview::folder)
+                .is_none()
+        );
+        let choice = selection
+            .location_choice(latest, review(), BareStorageReview::folder)
+            .unwrap();
         selection.cancel(&old.to_string());
         assert_eq!(
             selection.take_review(&choice.token).unwrap().folder(),
@@ -689,7 +887,9 @@ mod tests {
         );
         assert!(selection.take_review(&choice.token).is_none());
         let next = selection.begin();
-        let cancelled = selection.storage_choice(next, review()).unwrap();
+        let cancelled = selection
+            .location_choice(next, review(), BareStorageReview::folder)
+            .unwrap();
         selection.cancel(&cancelled.token);
         assert!(selection.take_review(&cancelled.token).is_none());
     }

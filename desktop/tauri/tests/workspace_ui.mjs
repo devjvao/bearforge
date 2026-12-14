@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createStorageSession } from '../frontend/storage-session.mjs';
+import { createStorageSession, createWorkspaceRootSession } from '../frontend/storage-session.mjs';
 import { createWorkspaceSession as createStreamingWorkspaceSession, displayFolder, pathIssueSummary, pathIssueTitle, workspaceLibrary } from '../frontend/workspace-session.mjs';
 import { pullRequestBranchNote } from '../frontend/pull-requests-view.mjs';
 
@@ -666,6 +666,163 @@ test('choosing an empty folder asks for a separate creation confirmation', async
   ]);
 });
 
+const namedRoot = { kind: 'verified', folder: 'D:\\Projects', binding: 'root-binding' };
+const namedWorkspace = { id: 'release', name: 'Release Notes', folder: 'D:\\Projects\\Release Notes' };
+
+test('named creation uses the displayed root binding and stays complete if follow-up reads fail', async () => {
+  const calls = [];
+  const create = Promise.withResolvers();
+  const session = createWorkspaceSession(async (command, args) => {
+    calls.push([command, args]);
+    if (command === 'get_workspace_root') return namedRoot;
+    if (command === 'create_named_workspace') return create.promise;
+    if (command === 'list_workspaces') throw new Error('Library read failed');
+    assert.equal(command, 'workspace_status');
+    throw new Error('Status read failed');
+  });
+
+  await session.openNamedCreation();
+  assert.equal(session.state.named.root, namedRoot);
+  const pending = session.createNamedWorkspace('Release Notes');
+  await session.createNamedWorkspace('Other');
+  await session.choose();
+  await session.openRegistered(existing.id);
+  assert.equal(session.cancelNamedCreation(), false);
+  assert.deepEqual(calls, [
+    ['get_workspace_root', undefined],
+    ['create_named_workspace', { name: 'Release Notes', expectedBinding: 'root-binding' }],
+  ]);
+
+  create.resolve(namedWorkspace);
+  await pending;
+  await tick();
+  assert.equal(session.state.named, null);
+  assert.deepEqual(session.state.workspace, namedWorkspace);
+  assert.equal(session.state.lastOpenedId, namedWorkspace.id);
+  assert.equal(session.state.listError, 'Library read failed');
+  assert.equal(session.state.statusError, 'Status read failed');
+});
+
+test('a canceled root read cannot change the next name dialog', async () => {
+  const oldRead = Promise.withResolvers();
+  const reads = [oldRead.promise, namedRoot];
+  const calls = [];
+  const session = createWorkspaceSession(async command => {
+    calls.push(command);
+    assert.equal(command, 'get_workspace_root');
+    return reads.shift();
+  });
+
+  const pending = session.openNamedCreation();
+  assert.equal(session.cancelNamedCreation(), true);
+  await session.openNamedCreation();
+  oldRead.reject({ code: 'workspace_root_unavailable', message: 'Previous root unavailable' });
+  await pending;
+
+  assert.deepEqual(calls, ['get_workspace_root', 'get_workspace_root']);
+  assert.equal(session.state.named.root, namedRoot);
+  assert.equal(session.state.named.error, null);
+  assert.equal(session.state.named.canSubmit, true);
+});
+
+test('the existing picker registers a folder with Workspace Root unset or unavailable', async () => {
+  for (const root of [
+    { kind: 'unconfigured' },
+    { kind: 'unavailable', folder: namedRoot.folder, issue: { asset: 'workspace_root', kind: 'missing' } },
+  ]) {
+    const calls = [];
+    const session = createWorkspaceSession(async (command, args) => {
+      calls.push([command, args]);
+      if (command === 'get_workspace_root') return root;
+      if (command === 'choose_workspace_folder') return review;
+      if (command === 'confirm_workspace_creation') return created;
+      assert.equal(command, 'workspace_status');
+      return emptyStatus;
+    });
+
+    await session.openNamedCreation();
+    await session.createNamedWorkspace('Release Notes');
+    assert.equal(session.state.named.canSubmit, false);
+    assert.equal(session.cancelNamedCreation(), true);
+    await session.choose();
+    await session.confirmCreation();
+    await tick();
+
+    assert.deepEqual(calls, [
+      ['get_workspace_root', undefined],
+      ['choose_workspace_folder', undefined],
+      ['confirm_workspace_creation', { selectionId: 'new-folder' }],
+      ['workspace_status', { workspaceId: created.id }],
+    ]);
+    assert.deepEqual(session.state.workspace, created);
+  }
+});
+
+test('an invalid name can be edited, and a changed Workspace Root requires a fresh check', async () => {
+  const calls = [];
+  const invalid = { code: 'invalid_workspace_name', message: 'Invalid workspace name' };
+  const stale = { code: 'stale_workspace_root', message: 'Check the Workspace Root again.' };
+  const reads = [namedRoot, { ...namedRoot, folder: 'E:\\Projects', binding: 'fresh-binding' }];
+  const moved = { ...namedWorkspace, folder: 'E:\\Projects\\Release Notes' };
+  const responses = [invalid, stale, moved];
+  const session = createWorkspaceSession(async (command, args) => {
+    calls.push([command, args]);
+    if (command === 'get_workspace_root') return reads.shift();
+    if (command === 'create_named_workspace') {
+      const response = responses.shift();
+      if (response.code) throw response;
+      return response;
+    }
+    if (command === 'list_workspaces') return [moved];
+    assert.equal(command, 'workspace_status');
+    return emptyStatus;
+  });
+
+  await session.openNamedCreation();
+  await session.createNamedWorkspace('Team ');
+  assert.equal(session.state.named.error, invalid);
+  assert.equal(session.state.named.canSubmit, true);
+  await session.createNamedWorkspace('Release Notes');
+  assert.equal(session.state.named.error, stale);
+  assert.equal(session.state.named.canSubmit, false);
+  await session.createNamedWorkspace('Release Notes');
+  await session.checkNamedRoot();
+  assert.equal(session.state.named.error, null);
+  await session.createNamedWorkspace('Release Notes');
+
+  assert.deepEqual(calls.filter(([command]) => command === 'create_named_workspace'), [
+    ['create_named_workspace', { name: 'Team ', expectedBinding: 'root-binding' }],
+    ['create_named_workspace', { name: 'Release Notes', expectedBinding: 'root-binding' }],
+    ['create_named_workspace', { name: 'Release Notes', expectedBinding: 'fresh-binding' }],
+  ]);
+  assert.deepEqual(session.state.workspace, moved);
+});
+
+test('partial named outcomes retain their native path and block another submit', async () => {
+  for (const code of ['workspace_folder_created', 'workspace_creation_unconfirmed']) {
+    const issue = { code, path: namedWorkspace.folder, message: 'Check the created folder.' };
+    const calls = [];
+    const session = createWorkspaceSession(async command => {
+      calls.push(command);
+      if (command === 'get_workspace_root') return namedRoot;
+      if (command === 'list_workspaces') return [namedWorkspace];
+      assert.equal(command, 'create_named_workspace');
+      throw issue;
+    });
+
+    await session.openNamedCreation();
+    await session.createNamedWorkspace('Release Notes');
+    await session.createNamedWorkspace('Other');
+    assert.equal(session.state.named.partial, true);
+    assert.equal(session.state.named.canSubmit, false);
+    assert.equal(session.state.named.error, issue);
+    assert.equal(session.state.workspace, null);
+    assert.deepEqual(calls, code === 'workspace_creation_unconfirmed'
+      ? ['get_workspace_root', 'create_named_workspace', 'list_workspaces']
+      : ['get_workspace_root', 'create_named_workspace']);
+  }
+});
+
 test('picker cancellation, refusal, and failure retain the open workspace', async () => {
   const picks = [loaded(existing), { kind: 'cancelled' }, { kind: 'unmanagedNonempty' }, new Error('Access denied')];
   const session = createWorkspaceSession(async command => {
@@ -745,6 +902,41 @@ test('an earlier workspace status cannot replace the current workspace rows or w
 
 const storageReview = { token: 'review-token', folder: 'D:\\Bare' };
 const configured = { kind: 'verified', folder: storageReview.folder };
+
+test('the Workspace Root setting uses independent commands and reloads after a failed save', async () => {
+  const calls = [];
+  const rootReview = { token: 'workspace-root-review', folder: namedRoot.folder };
+  const absent = { kind: 'unconfigured' };
+  let saved = absent;
+  const root = createWorkspaceRootSession(async (command, args) => {
+    calls.push([command, args]);
+    if (command === 'get_workspace_root') return saved;
+    if (command === 'choose_workspace_root') return rootReview;
+    if (command === 'cancel_workspace_root') return;
+    assert.equal(command, 'confirm_workspace_root');
+    saved = namedRoot;
+    throw { code: 'registry_io', message: 'Save could not be confirmed.' };
+  });
+
+  await root.load();
+  await root.choose();
+  await root.cancel();
+  assert.deepEqual(root.state.status, absent);
+  await root.choose();
+  await root.confirm();
+
+  assert.equal(root.state.status, namedRoot);
+  assert.equal(root.state.review, null);
+  assert.equal(root.state.error, 'Save could not be confirmed.');
+  assert.deepEqual(calls, [
+    ['get_workspace_root', undefined],
+    ['choose_workspace_root', undefined],
+    ['cancel_workspace_root', { token: rootReview.token }],
+    ['choose_workspace_root', undefined],
+    ['confirm_workspace_root', { token: rootReview.token }],
+    ['get_workspace_root', undefined],
+  ]);
+});
 
 test('a folder selection needs explicit confirmation before it becomes the saved storage setting', async () => {
   let saved = { kind: 'unconfigured' };

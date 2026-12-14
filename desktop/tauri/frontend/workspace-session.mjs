@@ -8,6 +8,7 @@ export function displayFolder(path) {
 
 const issueTitles = {
   workspace: { missing: 'Workspace folder missing', replaced: 'Folder replaced', inaccessible: 'Folder inaccessible' },
+  workspace_root: { missing: 'Workspace Root missing', replaced: 'Workspace Root replaced', inaccessible: 'Workspace Root inaccessible' },
   storage: { missing: 'Storage folder missing', replaced: 'Storage folder replaced', inaccessible: 'Storage folder inaccessible' },
   bare: {
     missing: 'Managed bare missing', replaced: 'Managed bare replaced', inaccessible: 'Managed bare inaccessible',
@@ -67,9 +68,13 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     openingId: null,
     workspace: null,
     review: null,
+    named: null,
     notice: '',
     choosing: false,
     creating: false,
+    get workspaceActionPending() {
+      return this.choosing || this.creating || this.review !== null || this.named !== null;
+    },
     loading: false,
     statusError: '',
     workspaceIssue: null,
@@ -307,7 +312,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
   }
 
   async function openRegistered(workspaceId) {
-    if (state.choosing || state.creating || state.review) return;
+    if (state.workspaceActionPending) return;
     const request = ++openRequest;
     const requestOrder = ++observationRequest;
     invalidateStatus();
@@ -348,7 +353,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
   }
 
   async function choose() {
-    if (state.choosing || state.creating || state.review || state.openingId) return;
+    if (state.workspaceActionPending || state.openingId) return;
     state.choosing = true;
     onChange();
     try {
@@ -410,10 +415,85 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     }
   }
 
+  async function checkNamedRoot() {
+    const named = state.named;
+    if (!named || named.checking || named.saving || named.partial) return;
+    named.root = null;
+    named.error = null;
+    named.checking = true;
+    onChange();
+    try {
+      named.root = await invoke('get_workspace_root');
+    } catch (error) {
+      named.error = error;
+    } finally {
+      named.checking = false;
+      if (state.named === named) onChange();
+    }
+  }
+
+  function openNamedCreation() {
+    if (state.workspaceActionPending || state.openingId) return;
+    state.notice = '';
+    state.named = {
+      root: null,
+      error: null,
+      checking: false,
+      saving: false,
+      get partial() {
+        return this.error?.code === 'workspace_folder_created' || this.error?.code === 'workspace_creation_unconfirmed';
+      },
+      get canSubmit() {
+        return !this.checking && !this.saving && !this.partial &&
+          this.root?.kind === 'verified' && typeof this.root.binding === 'string' && this.root.binding !== '';
+      },
+    };
+    return checkNamedRoot();
+  }
+
+  function cancelNamedCreation() {
+    if (!state.named || state.named.saving) return false;
+    state.named = null;
+    onChange();
+    return true;
+  }
+
+  async function createNamedWorkspace(name) {
+    const named = state.named;
+    if (!named?.canSubmit) return;
+    const expectedBinding = named.root.binding;
+    named.error = null;
+    named.saving = true;
+    onChange();
+    let workspace;
+    try {
+      workspace = await invoke('create_named_workspace', { name, expectedBinding });
+    } catch (error) {
+      named.error = error;
+      if (['stale_workspace_root', 'workspace_root_unconfigured', 'workspace_root_conflict'].includes(error?.code) ||
+          error?.issue?.asset === 'workspace_root') {
+        named.root = null;
+      }
+    } finally {
+      named.saving = false;
+    }
+    if (workspace) {
+      state.named = null;
+      open(workspace);
+      void loadWorkspaces();
+    } else if (named.error?.code === 'workspace_creation_unconfirmed') {
+      void loadWorkspaces();
+    }
+    onChange();
+  }
+
   function dismissNotice() {
     state.notice = '';
     onChange();
   }
 
-  return { state, dismissNotice, loadWorkspaces, openRegistered, closeWorkspace, choose, confirmCreation, cancelCreation, refresh };
+  return {
+    state, dismissNotice, loadWorkspaces, openRegistered, closeWorkspace, choose, confirmCreation, cancelCreation,
+    openNamedCreation, cancelNamedCreation, checkNamedRoot, createNamedWorkspace, refresh,
+  };
 }

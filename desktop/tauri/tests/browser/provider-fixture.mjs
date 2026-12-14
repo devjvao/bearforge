@@ -40,11 +40,19 @@ let checkoutRecreated = false;
 let recreatedCheckoutObserved = false;
 let delayedRepairCatalog, delayedRepairStorage, delayedRepairStatus;
 let nextCatalogRead;
+let workspaceRoot = {kind:'unconfigured'};
+let workspaceRootReview;
+let existingFolderChoice;
+let existingSelection;
+const addedWorkspaces = [];
+const rootFolder = 'D:/workspace roots/Team projects';
+const rootBinding = 'team-projects-binding';
+const existingWorkspace = {id:'picked',name:'Existing folder',folder:'D:/elsewhere/Existing folder'};
 function observedWorkspaces() {
   const [alpha,beta] = workspaces;
-  if (recoveredAlpha) return [relocatedAlpha,beta];
-  if (driftRecoveryFixture === 'paths') return [{...alpha,issue:workspaceMissing},beta];
-  return workspaces;
+  const first = recoveredAlpha ? relocatedAlpha
+    : driftRecoveryFixture === 'paths' ? {...alpha,issue:workspaceMissing} : alpha;
+  return [first,beta,...addedWorkspaces.map(workspace=>({...workspace,worktreeCount:0}))];
 }
 function checkoutStatus(branch, checkoutObservationStarted) {
   return {rows:[{id:'a',folder:'D:/work/alpha/a',branch,head:'abcdef',status:'clean',checkoutObservationStarted}],warnings:[]};
@@ -111,7 +119,24 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
       if (args.scope !== 'registry' || args.requestId !== 'registry-backup-review') throw Error('Expected the registry backup review');
       return {scope:'registry',savedPath:'D:/data/state.json',observedPath:'D:/backup/state.json',
         members:[],blockers:['Review the operation journal before restoring this backup.']};
-    case 'choose_workspace_folder': throw Error('Could not inspect the folder (O sistema não pode encontrar o arquivo especificado. (os error 2)).');
+    case 'choose_workspace_folder':
+      if (existingFolderChoice === 'cancelled') return {kind:'cancelled'};
+      if (existingFolderChoice === 'unmanagedNonempty') return {kind:'unmanagedNonempty'};
+      if (existingFolderChoice === 'managed') {
+        return {kind:'managed',workspace:{...existingWorkspace,workspaceObservation:calls.length}};
+      }
+      if (existingFolderChoice === 'empty') {
+        existingSelection = String(calls.length);
+        return {kind:'empty',selectionId:existingSelection,folder:existingWorkspace.folder};
+      }
+      throw Error('Could not inspect the folder (O sistema não pode encontrar o arquivo especificado. (os error 2)).');
+    case 'confirm_workspace_creation':
+    case 'cancel_workspace_creation':
+      if (!existingSelection || args.selectionId !== existingSelection) throw Error('Expected the active existing-folder selection');
+      existingSelection = undefined;
+      if (command === 'cancel_workspace_creation') return;
+      addedWorkspaces.push(existingWorkspace);
+      return existingWorkspace;
     case 'open_workspace': {
       const scope = catalogMembershipFixture ? catalogWorkspaces : observedWorkspaces();
       if (catalogMembershipFixture) {
@@ -161,6 +186,31 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
         return {kind:'unavailable',folder:storageMissing.path,detail:storageMissing.message,issue:storageMissing};
       }
       return {kind:'verified',folder:'D:/bare'};
+    case 'get_workspace_root':
+      if (driftRecoveryFixture === 'registry') throw registryMissing;
+      return workspaceRoot;
+    case 'choose_workspace_root':
+      workspaceRootReview = {token:String(calls.length),folder:rootFolder};
+      return workspaceRootReview;
+    case 'confirm_workspace_root':
+    case 'cancel_workspace_root':
+      if (!workspaceRootReview || args.token !== workspaceRootReview.token) throw Error('Expected the active Workspace Root review');
+      workspaceRootReview = undefined;
+      if (command === 'cancel_workspace_root') return;
+      workspaceRoot = {kind:'verified',folder:rootFolder,binding:rootBinding};
+      return workspaceRoot;
+    case 'create_named_workspace': {
+      if (workspaceRoot.kind !== 'verified' || args.expectedBinding !== rootBinding) throw Error('Expected the displayed Workspace Root binding');
+      if (args.name === '../Outside') throw {code:'invalid_workspace_name',message:'Enter one folder name without path separators.'};
+      if (args.name !== 'Release Notes') throw Error('Unexpected name submitted to named creation');
+      const folder = rootFolder + '/' + args.name;
+      if (addedWorkspaces.some(workspace=>workspace.folder === folder)) {
+        throw {code:'workspace_destination_exists',message:'A folder with this name already exists.',path:folder};
+      }
+      const workspace = {id:'named',name:args.name,folder};
+      addedWorkspaces.push(workspace);
+      return workspace;
+    }
     case 'begin_advisory_scan': return String(calls.length);
     case 'cancel_advisory_scan': canceledAdvisory = args.requestId; return;
     case 'scan_path_advisories': {
@@ -321,6 +371,146 @@ async function report(message) {
 }
 window.addEventListener('error',event=>{if(event.message) void report(event.message);});
 window.addEventListener('unhandledrejection',event=>void report(String(event.reason)));
+
+async function checkWorkspaceRootFlows() {
+  function reachable(id) {
+    const element = by(id);
+    element.scrollIntoView({block:'nearest'});
+    const bounds = element.getBoundingClientRect();
+    const hit = document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2);
+    check(bounds.width > 0 && bounds.height > 0 && element.contains(hit),
+      id + ' is reachable at ' + innerWidth + '×' + innerHeight);
+  }
+
+  function count(command) {
+    return calls.filter(call=>call === command).length;
+  }
+
+  driftRecoveryFixture = undefined;
+  click('show-workspaces');
+  await until(()=>by('workspace-list').checkVisibility(), 'workspace library for Add Workspace checks');
+  for (const [id,label] of [['add-workspace','Add Workspace'],['choose-folder','Add Existing Workspace']]) {
+    check(by(id).textContent.trim() === label, 'Workspaces presents ' + label);
+    reachable(id);
+  }
+
+  const namedDialog = by('named-workspace-dialog');
+  const existingDialog = by('workspace-confirmation');
+  const rootDialog = by('workspace-root-confirmation');
+  const firstNamedCount = count('create_named_workspace');
+  let pickerCount = count('choose_workspace_folder');
+  click('add-workspace');
+  await until(()=>namedDialog.open && by('open-workspace-root-settings').checkVisibility(),
+    'unset Workspace Root links to Settings');
+  check(by('create-named-workspace').disabled && count('choose_workspace_folder') === pickerCount,
+    'unset Workspace Root blocks named creation without opening the folder picker');
+  reachable('cancel-named-workspace');
+  click('cancel-named-workspace');
+  await until(()=>!namedDialog.open && document.activeElement === by('add-workspace'), 'cancel focuses Add Workspace');
+
+  existingFolderChoice = 'cancelled';
+  click('choose-folder');
+  await until(()=>!by('choose-folder').disabled && count('choose_workspace_folder') === pickerCount + 1,
+    'cancelled existing folder picker');
+  check(!existingDialog.open, 'cancelled picker leaves the existing-folder dialog closed');
+  existingFolderChoice = 'empty';
+  click('choose-folder');
+  await until(()=>existingDialog.open, 'existing empty folder confirmation with Workspace Root unset');
+  check(by('create-path').textContent === existingWorkspace.folder, 'existing-folder review shows the selected path');
+  reachable('cancel-create');
+  click('cancel-create');
+  await until(()=>!existingDialog.open && document.activeElement === by('choose-folder'), 'cancel focuses Add Existing Workspace');
+  check(!existingSelection, 'existing-folder cancellation releases the native selection');
+
+  click('choose-folder');
+  await until(()=>existingDialog.open, 'reselect the empty existing folder');
+  reachable('create-workspace');
+  click('create-workspace');
+  await until(()=>!existingDialog.open && by('workspace-title').textContent === existingWorkspace.name &&
+    document.activeElement === by('workspace-title'), 'registered existing workspace opens with focus');
+  check(count('create_named_workspace') === firstNamedCount, 'Add Existing Workspace never invokes named creation');
+  click('workspace-back');
+  await until(()=>by('workspace-list').querySelector('[data-workspace=picked]'), 'existing registration appears in the library');
+
+  click('add-workspace');
+  await until(()=>by('open-workspace-root-settings').checkVisibility(), 'Workspace Root settings shortcut');
+  reachable('open-workspace-root-settings');
+  click('open-workspace-root-settings');
+  await until(()=>!namedDialog.open && by('workspace-root-settings').checkVisibility() &&
+    !by('choose-workspace-root').disabled, 'Workspace Root under Settings → Storage');
+  check(by('storage-folder').textContent === 'D:/bare', 'bare repository location is still visible in Storage');
+  reachable('choose-workspace-root');
+  click('choose-workspace-root');
+  await until(()=>rootDialog.open, 'Workspace Root folder review');
+  check(rootDialog.textContent.includes(rootFolder), 'Workspace Root review displays the selected folder');
+  reachable('cancel-workspace-root');
+  click('cancel-workspace-root');
+  await until(()=>!rootDialog.open && document.activeElement === by('choose-workspace-root'), 'cancel focuses Choose Workspace Root');
+  check(workspaceRoot.kind === 'unconfigured', 'cancelling the root review leaves the setting unset');
+  click('choose-workspace-root');
+  await until(()=>rootDialog.open, 'new Workspace Root folder review');
+  reachable('confirm-workspace-root');
+  click('confirm-workspace-root');
+  await until(()=>!rootDialog.open && by('workspace-root-folder').textContent === rootFolder, 'saved Workspace Root');
+  check(by('storage-folder').textContent === 'D:/bare', 'saving Workspace Root leaves bare repository location intact');
+
+  click('show-workspaces');
+  pickerCount = count('choose_workspace_folder');
+  const rootReads = count('get_workspace_root');
+  click('add-workspace');
+  await until(()=>namedDialog.open && by('named-workspace-root').textContent === rootFolder &&
+    document.activeElement === by('workspace-name'), 'named creation displays the verified root and focuses the name');
+  check(count('get_workspace_root') > rootReads, 'opening Add Workspace reads the current root');
+  reachable('workspace-name');
+  set('workspace-name','../Outside');
+  reachable('create-named-workspace');
+  click('create-named-workspace');
+  await until(()=>by('named-workspace-error').textContent.includes('without path separators'), 'inline native name refusal');
+  check(by('workspace-name').value === '../Outside' && namedDialog.open, 'invalid name remains editable');
+  reachable('named-workspace-error');
+
+  set('workspace-name','Release Notes');
+  reachable('create-named-workspace');
+  click('create-named-workspace');
+  await until(()=>!namedDialog.open && by('workspace-title').textContent === 'Release Notes' &&
+    document.activeElement === by('workspace-title'), 'named creation opens the empty workspace with focus');
+  check(by('workspace-path').textContent === rootFolder + '/Release Notes', 'the workspace opens under the selected root');
+  check(count('choose_workspace_folder') === pickerCount, 'Add Workspace never invokes the existing-folder picker');
+  click('workspace-back');
+  await until(()=>by('workspace-list').querySelector('[data-workspace=named]'), 'named workspace appears in the library');
+  click('add-workspace');
+  await until(()=>namedDialog.open && document.activeElement === by('workspace-name'), 'another named workspace form');
+  set('workspace-name','Release Notes');
+  click('create-named-workspace');
+  await until(()=>by('named-workspace-error').textContent.includes('already exists'), 'inline destination collision');
+  check(addedWorkspaces.filter(workspace=>workspace.id === 'named').length === 1, 'the collision leaves one registered workspace');
+  reachable('named-workspace-error');
+  reachable('cancel-named-workspace');
+  click('cancel-named-workspace');
+  await until(()=>!namedDialog.open && document.activeElement === by('add-workspace'), 'cancel after collision returns focus');
+
+  const issue = {asset:'workspace_root',kind:'missing',path:rootFolder,message:'Choose an available Workspace Root.'};
+  workspaceRoot = {kind:'unavailable',folder:rootFolder,detail:issue.message,issue};
+  click('add-workspace');
+  await until(()=>by('open-workspace-root-settings').checkVisibility() &&
+    by('named-workspace-root').textContent === rootFolder, 'missing Workspace Root shows its saved path');
+  check(by('create-named-workspace').disabled, 'missing Workspace Root blocks named creation');
+  namedDialog.dispatchEvent(new Event('cancel',{cancelable:true}));
+  await until(()=>!namedDialog.open && document.activeElement === by('add-workspace'), 'Escape dismissal restores the opener');
+
+  existingFolderChoice = 'unmanagedNonempty';
+  click('choose-folder');
+  await until(()=>by('notice').checkVisibility() && by('notice').textContent.includes('contains files'), 'nonempty unregistered folder warning');
+  check(!existingDialog.open, 'the nonempty folder does not trigger registration');
+  click('dismiss-notice');
+  existingFolderChoice = 'managed';
+  click('choose-folder');
+  await until(()=>by('workspace-title').textContent === existingWorkspace.name && by('detail-view').checkVisibility(),
+    'the existing picker reopens a registered workspace while Workspace Root is missing');
+  check(document.documentElement.scrollWidth <= innerWidth + 1 &&
+    document.documentElement.scrollHeight <= innerHeight + 1, 'workspace actions keep scrolling inside the shell');
+}
+
 async function run() {
   await until(()=>by('workspace-list')?.children.length,'initial workspace cards');
   orphanedConnection = 'removed';
@@ -880,6 +1070,7 @@ async function run() {
   check(by('catalog-storage-issue').textContent.includes(storageMissing.message) &&
     by('review-catalog-storage-backup').checkVisibility() && by('recheck-repositories').checkVisibility() &&
     by('storage-advisories').hidden,'empty catalog keeps storage backup and Check again controls available');
+  await checkWorkspaceRootFlows();
   await report('passed');
 }
 window.addEventListener('DOMContentLoaded',()=>run().catch(error=>report(error.stack || String(error))));

@@ -13,6 +13,7 @@ use crate::{
     bare_storage::StorageBinding,
     storage,
     workspace::{WorkspaceError, overlaps},
+    workspace_root::WorkspaceRootBinding,
 };
 
 const SCHEMA_VERSION: u32 = 1;
@@ -42,6 +43,8 @@ pub(crate) struct Registry {
     schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bare_storage: Option<StorageBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<WorkspaceRootBinding>,
     pub workspaces: BTreeMap<String, WorkspaceRecord>,
     repositories: BTreeMap<String, RepositoryRecord>,
 }
@@ -75,6 +78,7 @@ impl Default for Registry {
         Self {
             schema_version: SCHEMA_VERSION,
             bare_storage: None,
+            workspace_root: None,
             workspaces: BTreeMap::new(),
             repositories: BTreeMap::new(),
         }
@@ -200,36 +204,10 @@ impl Registry {
     pub fn read_with_revision(data_dir: &Path) -> Result<(Self, Vec<u8>), WorkspaceError> {
         let Some(bytes) = read_registry_file(&data_dir.join(STATE_FILE)).map_err(storage_error)?
         else {
-            match fs::symlink_metadata(data_dir.join(INITIALIZED_FILE)) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Ok(_) => {
-                    return Err(registry_recovery_error(
-                        "registry_missing",
-                        "The workspace registry is missing from initialized application storage.",
-                    ));
-                }
-                Err(_) => {
-                    return Err(registry_recovery_error(
-                        "registry_missing",
-                        "The workspace registry is missing and initialization could not be checked.",
-                    ));
-                }
-            }
-            // The journal directory is created only when checkpointing an
-            // operation. Its presence survives the retirement of the last record.
-            return match storage::check_directory_chain(&data_dir.join("operations/pending")) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    Ok((Self::default(), Vec::new()))
-                }
-                Ok(()) => Err(registry_recovery_error(
-                    "registry_missing",
-                    "The workspace registry is missing, but its operation directory still exists.",
-                )),
-                Err(_) => Err(registry_recovery_error(
-                    "registry_missing",
-                    "The workspace registry is missing and the operation directory could not be checked.",
-                )),
-            };
+            return Self::uninitialized(
+                fs::symlink_metadata(data_dir.join(INITIALIZED_FILE)).map(drop),
+                || storage::check_directory_chain(&data_dir.join("operations/pending")),
+            );
         };
         Ok((Self::decode(&bytes)?, bytes))
     }
@@ -242,6 +220,69 @@ impl Registry {
         let file = data
             .open_regular_file(OsStr::new(STATE_FILE))
             .map_err(storage_error)?;
+        Self::decode_open(data, file)
+    }
+
+    pub(crate) fn read_open_allow_uninitialized(
+        data: &storage::OpenDirectory,
+    ) -> Result<Self, WorkspaceError> {
+        data.verify_location().map_err(storage_error)?;
+        let read = match data.open_regular_file(OsStr::new(STATE_FILE)) {
+            Ok(file) => Self::decode_open(data, file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::uninitialized(
+                data.open_regular_file(OsStr::new(INITIALIZED_FILE))
+                    .map(drop),
+                || {
+                    data.open_child(OsStr::new("operations"))?
+                        .open_child(OsStr::new("pending"))
+                        .map(drop)
+                },
+            ),
+            Err(error) => Err(storage_error(error)),
+        };
+        data.verify_location().map_err(storage_error)?;
+        read.map(|(registry, _)| registry)
+    }
+
+    fn uninitialized(
+        marker: io::Result<()>,
+        pending: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(Self, Vec<u8>), WorkspaceError> {
+        match marker {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Ok(()) => {
+                return Err(registry_recovery_error(
+                    "registry_missing",
+                    "The workspace registry is missing from initialized application storage.",
+                ));
+            }
+            Err(_) => {
+                return Err(registry_recovery_error(
+                    "registry_missing",
+                    "The workspace registry is missing and initialization could not be checked.",
+                ));
+            }
+        }
+        // The operation directory survives retirement of its last record.
+        match pending() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Ok((Self::default(), Vec::new()))
+            }
+            Ok(()) => Err(registry_recovery_error(
+                "registry_missing",
+                "The workspace registry is missing, but its operation directory still exists.",
+            )),
+            Err(_) => Err(registry_recovery_error(
+                "registry_missing",
+                "The workspace registry is missing and the operation directory could not be checked.",
+            )),
+        }
+    }
+
+    fn decode_open(
+        data: &storage::OpenDirectory,
+        file: File,
+    ) -> Result<(Self, Vec<u8>), WorkspaceError> {
         let mut bytes = Vec::new();
         file.take(MAX_STATE + 1)
             .read_to_end(&mut bytes)
@@ -299,6 +340,17 @@ impl Registry {
         if self.schema_version != SCHEMA_VERSION {
             return Err(invalid_state(
                 "The workspace registry has an unsupported schema.",
+            ));
+        }
+        if self.workspace_root.as_ref().is_some_and(|root| {
+            !root.folder.is_absolute()
+                || root
+                    .folder
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+        }) {
+            return Err(invalid_state(
+                "The workspace registry contains an invalid Workspace Root.",
             ));
         }
         if let Some(storage) = &self.bare_storage
@@ -407,13 +459,28 @@ impl Registry {
         data: &storage::OpenDirectory,
         verify_folder: impl FnOnce() -> Result<Guard, WorkspaceError>,
     ) -> Result<(), WorkspaceError> {
-        self.publish_with_sync(data, verify_folder, storage::OpenDirectory::sync_entries)
+        self.publish_open_rechecked(data, verify_folder, || Ok(()))
+    }
+
+    pub(crate) fn publish_open_rechecked<Guard>(
+        &self,
+        data: &storage::OpenDirectory,
+        verify_folder: impl FnOnce() -> Result<Guard, WorkspaceError>,
+        before_replace: impl FnOnce() -> Result<(), WorkspaceError>,
+    ) -> Result<(), WorkspaceError> {
+        self.publish_with_sync(
+            data,
+            verify_folder,
+            before_replace,
+            storage::OpenDirectory::sync_entries,
+        )
     }
 
     fn publish_with_sync<Guard>(
         &self,
         data: &storage::OpenDirectory,
         verify_folder: impl FnOnce() -> Result<Guard, WorkspaceError>,
+        before_replace: impl FnOnce() -> Result<(), WorkspaceError>,
         sync: impl FnOnce(&storage::OpenDirectory) -> io::Result<()>,
     ) -> Result<(), WorkspaceError> {
         let bytes = self.encoded()?;
@@ -424,9 +491,13 @@ impl Registry {
         // Keep verified checkout handles alive through publication and sync.
         let _verified = verify_folder()?;
         record_initialization(data).map_err(storage_error)?;
-        staged
-            .publish(data, OsStr::new(STATE_FILE), false)
-            .map_err(storage_error)?;
+        staged.publish_when(
+            data,
+            OsStr::new(STATE_FILE),
+            false,
+            before_replace,
+            storage_error,
+        )?;
         sync(data).map_err(storage_error)
     }
 }
@@ -511,7 +582,7 @@ fn registry_recovery_error(code: &'static str, detail: &str) -> WorkspaceError {
     )
 }
 
-fn storage_error(error: io::Error) -> WorkspaceError {
+pub(crate) fn storage_error(error: io::Error) -> WorkspaceError {
     WorkspaceError::new(
         "registry_io",
         format!("Could not access the workspace registry ({error})."),
@@ -620,6 +691,7 @@ mod publication_tests {
         let err = Registry::default()
             .publish_with_sync(
                 &data,
+                || Ok(()),
                 || Ok(()),
                 |dir| {
                     assert_eq!(dir.path, path);

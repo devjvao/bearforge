@@ -21,15 +21,21 @@ of a missing checkout requires Git 2.46 or later. [WebView2 installer behavior](
 
 ## Open the app
 
-The Tauri desktop app opens on **Workspaces**. Search by name or path, switch between cards and a list, or reopen the last workspace you used. Select **Add workspace** to choose an empty folder and confirm **Create workspace**. The folder picker can also reopen a registered workspace. Other nonempty folders show a warning, including folders with ordinary Git clones or Go Bearforge data.
+The Tauri desktop app opens on **Workspaces**. Search by name or path, switch between cards and a list, or reopen the last workspace you used. Select **Add Workspace**, enter a name, and choose **Create workspace**. Bearforge creates an empty folder for that name in the configured **Workspace Root** and opens the workspace. The dialog links to Storage settings if the root needs setup or is unavailable.
 
-An empty workspace is registered in Windows app-local data, under `com.bearforge.desktop`. Its folder stays empty until worktrees are added. **Repositories** reads the Rust catalog and displays each bare repository’s workspace count and links. Filter by repository or workspace name, then select a workspace link to open it with that repository selected. Clone a repository from its HTTPS or SSH URL, or choose a local Git folder as the source. Use **Import** to discover and clone several repositories through a saved connection. Inside a workspace, **Pull requests** inspects its checked-out branches on demand. Use the header Settings gear to configure bare storage or resume an interrupted operation.
+Select **Add Existing Workspace** to choose an empty folder and confirm registration. The picker can also reopen a registered workspace. Other nonempty folders show a warning, including folders with ordinary Git clones or Go Bearforge data.
 
-## Set up bare repository storage
+Bearforge registers workspaces in Windows app-local data under `com.bearforge.desktop`. A new workspace stays empty until you add worktrees. **Repositories** reads the Rust catalog and displays each bare repository’s workspace count and links. Filter by repository or workspace name, then select a workspace link to open it with that repository selected. Clone a repository from its HTTPS or SSH URL, or choose a local Git folder as the source. Use **Import** to discover and clone several repositories through a saved connection. Inside a workspace, **Pull requests** inspects its checked-out branches on demand. Use the header Settings gear to configure storage or resume an interrupted operation.
 
-Open the Settings gear, select **Storage**, and choose a dedicated, empty folder on a local drive. Confirm its absolute path. Bearforge records the folder in app-local data and checks its identity when reading worktree status. You can create or reopen an empty workspace before choosing storage.
+## Set up Storage
 
-If the folder moves or is replaced, Settings shows the saved path and the affected worktrees remain visible as unavailable. Restore the original folder at that path and recheck storage. The app allows switching to another empty folder while the store has no managed repositories or pending operations.
+Open **Settings → Storage → Workspace Root** to choose and confirm a writable folder on a local drive. It can contain existing workspace folders. Changing the root applies to future named workspaces. Existing workspaces keep their registered paths. If the root is missing, replaced, or inaccessible, restore access to the saved folder and recheck, or choose another root. **Add Existing Workspace** is available while the root is unset or unavailable.
+
+If Bearforge reports that it created a folder but could not register it, use **Add Existing Workspace** to register the reported folder if it is still empty. If registration is unconfirmed, refresh **Workspaces** and check for the new entry before retrying.
+
+Under **Bare repository location**, choose and confirm a dedicated empty folder on a local drive. Bearforge checks its saved identity when reading worktree status. You can create or reopen a workspace before setting this location. If the bare repository folder moves or is replaced, Settings shows the saved path and affected worktrees remain visible as unavailable. Restore the original folder at that path and recheck storage. The app allows switching to another empty folder while the store has no managed repositories or pending operations.
+
+After saving **Workspace Root**, use a desktop version that supports this setting. Earlier desktop versions reject the new registry field.
 
 ## Connect a provider account
 
@@ -131,9 +137,13 @@ completed run. [Desktop package preview](../.github/workflows/desktop-package-pr
 
 ## Verify the Rust workspace flow
 
-On Windows, choose a disposable empty folder, cancel the first confirmation, and then choose it again and create the workspace. Restart the app, open the workspace from the saved list, and return to the list. Reopen the same folder from the picker. Try a second folder with a hidden file or an ordinary Git clone and check that the app refuses it. Add a file to another empty folder after picking it and before confirming to verify that creation rechecks the folder.
+1. On Windows, open **Add Workspace** before setting a Workspace Root. Follow the link to **Storage**, choose a disposable root, cancel the review, then choose it again and save.
+2. Start **Add Workspace** and cancel once. Reopen it and create `Release Notes`. Check that the empty folder appears under the root and the app opens the new workspace. Return to Workspaces and try the same name to check the collision message.
+3. Restart and verify the saved root and workspace. Change the root and create a second named workspace. Verify both folders still open at their registered paths. Move the current root aside and check that the name dialog shows its saved path and directs you to Settings.
+4. With the root still unavailable, select **Add Existing Workspace**, cancel the picker, then choose a disposable empty folder outside the root and cancel its confirmation. Choose it again, confirm, and reopen the registered folder from the picker.
+5. Try an unregistered folder with a hidden file or an ordinary Git clone and check that the picker refuses it. Add a file to a different empty folder after picking it and before confirming to verify that registration rechecks the folder.
 
-In Settings, choose a separate empty storage folder and cancel the review. Select it again, confirm, then restart and verify the saved path. Rename the disposable storage folder and recheck its availability. Restore its name and recheck.
+In **Bare repository location**, choose a separate empty storage folder and cancel the review. Select it again, confirm, then restart and verify the saved path. Rename the disposable bare storage folder and recheck its availability. Restore its name and recheck.
 
 Check that the dark interface remains legible at narrow window widths and that the window icon shows the curled bear. Run the focused tests from the repository root with Cargo and Node.js.
 
@@ -143,7 +153,7 @@ cargo test --locked --manifest-path desktop/tauri/Cargo.toml --target-dir bin/ta
 node --test (Get-ChildItem desktop/tauri/tests/*.mjs).FullName
 ```
 
-Run the following command from the repository root to exercise the rendered Connections, Import, recovery and Pull requests screens in a narrow Edge window. The test launches a headless browser with a temporary profile and supplies fixture responses at the Tauri command boundary. It requires Node.js and an installed Chromium-based browser. On Windows it locates Edge in its default installation folder. To use another browser, pass its executable path as the final argument.
+Run the following command from the repository root to exercise the rendered Workspaces, Storage, Connections, Import, recovery and Pull requests screens in Edge. The test launches a headless browser with a temporary profile and supplies fixture responses at the Tauri command boundary. It requires Node.js and an installed Chromium-based browser. On Windows it locates Edge in its default installation folder. To use another browser or viewport, pass its executable path and the desired width and height.
 
 ```powershell
 node desktop/tauri/tests/browser/provider-smoke.mjs

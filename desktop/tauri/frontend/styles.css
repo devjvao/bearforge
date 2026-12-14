@@ -272,10 +272,11 @@ tbody tr.selected th { box-shadow: inset 2px 0 var(--selected-edge); }
 .notice { padding: 10px 13px; margin-bottom: 12px; color: var(--danger); background: var(--danger-bg); border: 1px solid currentColor; border-radius: var(--radius); overflow-wrap: anywhere; }
 .warnings { margin: 0 0 var(--section-gap); padding: 10px 13px 10px 32px; color: var(--warn); background: var(--warn-bg); border-radius: var(--radius); overflow-wrap: anywhere; }
 .settings-sections { margin-bottom: 14px; }
+.storage-panels { display: grid; gap: var(--section-gap); }
 .storage-content { display: grid; gap: 14px; }
 .storage-content .path { margin-top: 4px; overflow-wrap: anywhere; }
-#storage-description, #storage-detail { color: var(--muted); }
-#storage-detail { margin-top: 6px; }
+#storage-description, #storage-detail, #workspace-root-description, #workspace-root-detail { color: var(--muted); }
+#storage-detail, #workspace-root-detail { margin-top: 6px; }
 .storage-content .notice { margin: 0; }
 #add-pointer-warning { white-space: pre-wrap; font: inherit; max-height: 30vh; overflow: auto; }
 
@@ -382,6 +383,8 @@ dialog {
 @media (max-width: 600px) { .connection-actions { margin-inline-start: 0; } }
 dialog::backdrop { background: #0b0b0dbd; }
 dialog .path { margin-top: 8px; color: var(--muted); }
+#named-workspace-root-description { margin-top: 8px; color: var(--muted); overflow-wrap: anywhere; }
+#named-workspace-dialog .notice { margin-bottom: 0; }
 .dialog-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: var(--section-gap); }
 wa-button.primary::part(button), .button.button-primary { color: var(--on-primary); background: var(--primary); border-color: var(--primary); }
 wa-button.primary:not([disabled]):hover::part(button), .button.button-primary:not(:disabled):hover { background: var(--primary-hover); }

@@ -1,5 +1,55 @@
-use crate::storage::{self, DirectoryIdentity};
-use std::{io, path::Path};
+use crate::storage::{self, DirectoryIdentity, OpenDirectory, require_leaf};
+use std::{ffi::OsStr, io, path::Path};
+
+pub(crate) fn publish_child(
+    parent: &OpenDirectory,
+    source: &OsStr,
+    destination: &OsStr,
+    expected: &DirectoryIdentity,
+) -> io::Result<()> {
+    require_leaf(source)?;
+    require_leaf(destination)?;
+    let stage = parent.open_child(source);
+    parent.verify_location()?;
+    let stage = stage?;
+    if &stage.identity != expected {
+        return Err(io::Error::other(
+            "The staged directory was replaced before publication.",
+        ));
+    }
+    if stage.entry_names()?.next().transpose()?.is_some() {
+        return Err(io::Error::other("The staged directory is no longer empty."));
+    }
+    stage.verify_location()?;
+    parent.verify_location()?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{RenameFlags, renameat_with};
+        stage.verify_location()?;
+        Ok(renameat_with(
+            parent.handle(),
+            source,
+            parent.handle(),
+            destination,
+            RenameFlags::NOREPLACE,
+        )?)
+    }
+    #[cfg(windows)]
+    {
+        // The native rename acquires its own DELETE handle and verifies the identity.
+        drop(stage);
+        publish(
+            &parent.path.join(source),
+            &parent.path.join(destination),
+            expected,
+        )
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Atomic directory publication is unavailable on this platform.",
+    ))
+}
 
 // A vacancy check alone cannot reserve a destination. All supported platforms
 // supply a same-volume rename that fails if another entry won the name.

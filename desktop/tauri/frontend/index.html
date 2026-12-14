@@ -63,7 +63,10 @@
           <section id="workspaces-view" aria-labelledby="workspaces-title">
             <header class="pagehead">
               <div><h1 id="workspaces-title" tabindex="-1">Workspaces</h1><p id="workspace-summary" class="subtle"></p></div>
-              <wa-button id="choose-folder" class="btn primary" appearance="filled"><svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-plus"></use></svg> Add workspace</wa-button>
+              <div class="page-actions">
+                <wa-button id="add-workspace" class="btn primary" appearance="filled"><svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-plus"></use></svg> Add Workspace</wa-button>
+                <wa-button id="choose-folder" appearance="outlined">Add Existing Workspace</wa-button>
+              </div>
             </header>
             <div class="feature-grid" id="workspace-feature" hidden>
               <section class="hero" id="last-opened" aria-labelledby="last-opened-name" hidden>
@@ -282,25 +285,44 @@
               <button id="settings-storage" type="button" aria-pressed="true" aria-controls="storage-panel">Storage</button>
               <button id="settings-operations" type="button" aria-pressed="false" aria-controls="operations-panel">Operations and recovery</button>
             </div>
-            <section id="storage-panel" class="panel" aria-labelledby="storage-title">
-              <header class="panel-heading"><h2 id="storage-title">Bare repository location</h2></header>
-              <div class="panel-content storage-content">
-                <div class="storage-details">
-                  <div role="status">
-                    <p id="storage-description"></p>
-                    <p id="storage-folder" class="path mono" hidden></p>
-                    <p id="storage-detail" hidden></p>
+            <div id="storage-panel" class="storage-panels">
+              <section class="panel" aria-labelledby="storage-title">
+                <header class="panel-heading"><h2 id="storage-title">Bare repository location</h2></header>
+                <div class="panel-content storage-content">
+                  <div class="storage-details">
+                    <div role="status">
+                      <p id="storage-description"></p>
+                      <p id="storage-folder" class="path mono" hidden></p>
+                      <p id="storage-detail" hidden></p>
+                    </div>
+                    <p id="storage-error" class="notice" role="alert" hidden></p>
                   </div>
-                  <p id="storage-error" class="notice" role="alert" hidden></p>
+                  <div class="page-actions">
+                    <wa-button id="choose-storage" class="btn primary" appearance="filled" disabled>Choose location</wa-button>
+                    <wa-button id="recheck-storage" appearance="outlined" hidden>Check again</wa-button>
+                    <button id="review-storage-backup" class="button" type="button" hidden>Review storage backup</button>
+                    <button id="review-storage-registry-backup" class="button" type="button" hidden>Review registry backup</button>
+                  </div>
                 </div>
-                <div class="page-actions">
-                  <wa-button id="choose-storage" class="btn primary" appearance="filled" disabled>Choose location</wa-button>
-                  <wa-button id="recheck-storage" appearance="outlined" hidden>Check again</wa-button>
-                  <button id="review-storage-backup" class="button" type="button" hidden>Review storage backup</button>
-                  <button id="review-storage-registry-backup" class="button" type="button" hidden>Review registry backup</button>
+              </section>
+              <section id="workspace-root-settings" class="panel" aria-labelledby="workspace-root-title">
+                <header class="panel-heading"><h2 id="workspace-root-title" tabindex="-1">Workspace Root</h2></header>
+                <div class="panel-content storage-content">
+                  <div class="storage-details">
+                    <div role="status">
+                      <p id="workspace-root-description"></p>
+                      <p id="workspace-root-folder" class="path mono" hidden></p>
+                      <p id="workspace-root-detail" hidden></p>
+                    </div>
+                    <p id="workspace-root-error" class="notice" role="alert" hidden></p>
+                  </div>
+                  <div class="page-actions">
+                    <wa-button id="choose-workspace-root" class="btn primary" appearance="filled" disabled>Choose location</wa-button>
+                    <wa-button id="recheck-workspace-root" appearance="outlined" hidden>Check again</wa-button>
+                  </div>
                 </div>
-              </div>
-            </section>
+              </section>
+            </div>
             <section id="operations-panel" class="panel" aria-labelledby="operations-title" hidden>
               <header class="panel-heading"><h2 id="operations-title" tabindex="-1">Pending operations</h2><button class="button" id="refresh-operations" type="button">Refresh</button></header>
               <div class="panel-content recovery-content">
@@ -493,6 +515,14 @@
           <button type="button" id="confirm-storage" class="button button-primary">Save location</button>
         </div>
       </dialog>
+      <dialog id="workspace-root-confirmation" aria-labelledby="workspace-root-review-title" aria-describedby="workspace-root-review-path">
+        <h2 id="workspace-root-review-title">Use this folder for new workspaces?</h2>
+        <p id="workspace-root-review-path" class="path mono"></p>
+        <div class="dialog-actions">
+          <button type="button" id="cancel-workspace-root" class="button" autofocus>Cancel</button>
+          <button type="button" id="confirm-workspace-root" class="button button-primary">Save location</button>
+        </div>
+      </dialog>
       <dialog id="drift-recovery-dialog" aria-labelledby="drift-recovery-title">
         <h2 id="drift-recovery-title">Review recovery</h2>
         <p id="drift-recovery-review-status" class="sr-only" role="status" aria-atomic="true"></p>
@@ -513,6 +543,25 @@
           <button type="button" id="cancel-create" class="button" autofocus>Cancel</button>
           <button type="button" id="create-workspace" class="button button-primary">Create workspace</button>
         </div>
+      </dialog>
+      <dialog id="named-workspace-dialog" aria-labelledby="named-workspace-title" aria-describedby="named-workspace-root-status">
+        <h2 id="named-workspace-title">Add Workspace</h2>
+        <div id="named-workspace-root-status" role="status">
+          <p id="named-workspace-root-description"></p>
+          <p id="named-workspace-root" class="path mono" hidden></p>
+        </div>
+        <form id="named-workspace-form" class="operation-fields">
+          <label>Workspace name<input id="workspace-name" type="text" autocomplete="off" required autofocus></label>
+          <p id="named-workspace-error" class="notice" role="alert" hidden></p>
+          <div class="dialog-actions">
+            <button type="button" id="open-workspace-root-settings" class="button" hidden>Open Storage settings</button>
+            <button type="button" id="recheck-named-workspace-root" class="button" hidden>Check Workspace Root again</button>
+            <button type="button" id="register-created-workspace" class="button" hidden>Add Existing Workspace</button>
+            <button type="button" id="refresh-workspace-library" class="button" hidden>Refresh Workspaces</button>
+            <button type="button" id="cancel-named-workspace" class="button">Cancel</button>
+            <button type="submit" id="create-named-workspace" class="button button-primary" disabled>Create workspace</button>
+          </div>
+        </form>
       </dialog>
     </div>
   </body>

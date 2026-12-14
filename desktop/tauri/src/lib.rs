@@ -25,6 +25,8 @@ mod workspace;
 mod workspace_add;
 mod workspace_pull_requests;
 mod workspace_relocation;
+mod workspace_root;
+pub use workspace_root::{NamedWorkspaceError, WorkspaceRootReview, WorkspaceRootStatus};
 mod workspace_status;
 pub use workspace_add::{
     BranchSource, PointerCheckout, WorktreeAddOperation, WorktreeAddOutcome, WorktreeAddReview,

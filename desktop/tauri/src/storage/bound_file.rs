@@ -49,18 +49,36 @@ impl OpenDirectory {
     }
 
     pub(crate) fn ensure_child(&self, name: &OsStr) -> io::Result<OpenDirectory> {
-        require_leaf(name)?;
-        #[cfg(unix)]
-        let result = fs::mkdirat(self.handle(), name, Mode::from_bits_truncate(0o777))
-            .map_err(io::Error::from);
-        #[cfg(windows)]
-        let result = fs::create_dir(self.path.join(name));
-        match result {
+        match self.create_child_exclusive(name) {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(error) => return Err(error),
         }
         self.open_child(name)
+    }
+
+    pub(crate) fn create_child_exclusive(&self, name: &OsStr) -> io::Result<()> {
+        require_leaf(name)?;
+        #[cfg(unix)]
+        return fs::mkdirat(self.handle(), name, Mode::from_bits_truncate(0o777))
+            .map_err(io::Error::from);
+        #[cfg(windows)]
+        return fs::create_dir(self.path.join(name));
+    }
+
+    pub(crate) fn has_entry(&self, name: &OsStr) -> io::Result<bool> {
+        require_leaf(name)?;
+        #[cfg(unix)]
+        let entry = fs::statat(self.handle(), name, AtFlags::SYMLINK_NOFOLLOW)
+            .map(drop)
+            .map_err(io::Error::from);
+        #[cfg(windows)]
+        let entry = fs::symlink_metadata(self.path.join(name)).map(drop);
+        match entry {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn lock_file(&self, name: &OsStr) -> io::Result<File> {
