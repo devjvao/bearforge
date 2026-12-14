@@ -48,7 +48,12 @@ try {
     Write-Host 'Verifying signature on the fixture after private key removal'
     & $signTool verify /pa /v $binary
     Assert-ExitCode 'Verify PE' $LASTEXITCODE
+    $signature = Get-AuthenticodeSignature -LiteralPath $binary
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -cne $identity.Thumbprint) {
+        throw 'Windows did not verify the pinned embedded signature.'
+    }
 } finally {
     if ($null -ne $session) { Remove-DesktopPreviewSigningSession $session }
     if ($null -ne $identity) { Clear-DesktopPreviewIdentity $identity }
 }
+if (Test-Path -LiteralPath "Cert:/LocalMachine/Root/$($identity.Thumbprint)") { throw 'Runner still trusts the probe certificate.' }

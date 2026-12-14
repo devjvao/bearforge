@@ -139,30 +139,31 @@ function Remove-DesktopPreviewSigningSession {
     try {
         Remove-DesktopPreviewSigningKey $Session
     } catch {
-        $failures += 'My'
+        $failures += 'CurrentUser My'
     }
-    foreach ($store in $Session.TrustStores) {
+    if ($Session.RootInStore) {
         try {
-            $entry = "Cert:\CurrentUser\$store\$($Session.Thumbprint)"
+            $entry = "Cert:\LocalMachine\Root\$($Session.Thumbprint)"
             if (Test-Path -LiteralPath $entry) {
                 Remove-Item -LiteralPath $entry
             }
+            $Session.RootInStore = $false
         } catch {
-            $failures += $store
+            $failures += 'LocalMachine Root'
         }
     }
     if ($failures.Count -ne 0) {
-        throw "Could not clean up the temporary preview signing identity in CurrentUser $($failures -join ', ')."
+        throw "Could not clean up the temporary preview signing identity in $($failures -join ', ')."
     }
 }
 
 function New-DesktopPreviewSigningSession {
     param($Identity, [string]$PublicCertificatePath)
     Assert-DesktopPreviewRunner
-    $stores = @('My', 'Root', 'TrustedPublisher')
-    foreach ($store in $stores) {
-        if (Test-Path -LiteralPath "Cert:\CurrentUser\$store\$($Identity.Thumbprint)") {
-            throw "A matching preview certificate already exists in CurrentUser $store. Use a fresh runner."
+    $entries = @("Cert:\CurrentUser\My\$($Identity.Thumbprint)", "Cert:\CurrentUser\Root\$($Identity.Thumbprint)")
+    foreach ($entry in $entries) {
+        if (Test-Path -LiteralPath $entry) {
+            throw "A matching preview certificate already exists at $entry. Use a fresh runner."
         }
     }
 
@@ -178,7 +179,7 @@ function New-DesktopPreviewSigningSession {
         Certificate = $certificate
         Thumbprint = $Identity.Thumbprint
         KeyInStore = $false
-        TrustStores = @()
+        RootInStore = $false
     }
     try {
         $my = [X509Store]::new([StoreName]::My, [StoreLocation]::CurrentUser)
@@ -191,12 +192,11 @@ function New-DesktopPreviewSigningSession {
         }
 
         [IO.File]::WriteAllBytes($PublicCertificatePath, $Identity.Der)
-        foreach ($store in @('Root', 'TrustedPublisher')) {
-            $session.TrustStores += $store
-            # Use certutil's noninteractive import for the public certificate only.
-            & "$env:SystemRoot\System32\certutil.exe" -f -user -addstore $store $PublicCertificatePath | Write-Host
-            Assert-ExitCode "Preview certificate import into CurrentUser $store" $LASTEXITCODE
-        }
+        # The hosted Windows runner is an administrator. A CurrentUser Root
+        # import prompts for consent, so use its temporary machine trust store.
+        $session.RootInStore = $true
+        & "$env:SystemRoot\System32\certutil.exe" -f -addstore Root $PublicCertificatePath | Write-Host
+        Assert-ExitCode 'Preview certificate import into the runner LocalMachine Root store' $LASTEXITCODE
         return $session
     } catch {
         Remove-DesktopPreviewSigningSession $session
