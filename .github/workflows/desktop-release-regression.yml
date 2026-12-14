@@ -1,0 +1,21 @@
+name: Desktop release staging regression
+
+on:
+  push:
+    branches: [ci/desktop-preview-cert-probe-20261214-f2caba]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+      - run: go test -count=1 -timeout=5m ./internal/release ./cmd/release
