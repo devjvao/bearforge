@@ -1,5 +1,26 @@
 # Bearforge desktop
 
+## Install on Windows
+
+Search the Releases page for `desktop-v` and choose a tag such as
+`desktop-v0.1.0` for desktop version `0.1.0`. Download
+`bearforge-desktop_X.Y.Z_windows_amd64_setup.exe`, the matching
+`bearforge-desktop_X.Y.Z_windows_amd64.cer`, `checksums.txt` and
+`checksums.txt.sigstore.json` from that release. The installer uses a
+self-signed Authenticode certificate. Verify the downloads and the certificate's
+known SHA-256 fingerprint before choosing to trust it for your Windows account.
+Then check the installer's signature. Microsoft Defender SmartScreen may still
+show a warning. [GitHub Releases](https://github.com/devjvao/bearforge/releases) ·
+[Installer verification](../docs/releases.md#verify-the-windows-installer)
+
+Run the verified setup file to install Bearforge Desktop for your Windows account.
+The app uses the Microsoft Edge WebView2 Runtime. If the runtime is missing, the
+installer needs an internet connection to download it. Install Git 2.40 or later
+and make sure `git` is available on `PATH` before opening the app. Automatic recreation
+of a missing checkout requires Git 2.46 or later. [WebView2 installer behavior](https://v2.tauri.app/distribute/windows-installer/#downloaded-bootstrapper)
+
+## Open the app
+
 The Tauri desktop app opens on **Workspaces**. Search by name or path, switch between cards and a list, or reopen the last workspace you used. Select **Add workspace** to choose an empty folder and confirm **Create workspace**. The folder picker can also reopen a registered workspace. Other nonempty folders show a warning, including folders with ordinary Git clones or Go Bearforge data.
 
 An empty workspace is registered in Windows app-local data, under `com.bearforge.desktop`. Its folder stays empty until worktrees are added. **Repositories** reads the Rust catalog and displays each bare repository’s workspace count and links. Filter by repository or workspace name, then select a workspace link to open it with that repository selected. Clone a repository from its HTTPS or SSH URL, or choose a local Git folder as the source. Use **Import** to discover and clone several repositories through a saved connection. Inside a workspace, **Pull requests** inspects its checked-out branches on demand. Use the header Settings gear to configure bare storage or resume an interrupted operation.
@@ -103,6 +124,10 @@ With the Windows GNU Rust target, keep the generated `WebView2Loader.dll` alongs
 Use the [desktop development guidelines](AGENTS.md) when implementing or reviewing changes to the app.
 
 The repository CI runs Clippy, the native Rust tests, and a build of the Tauri application on Windows, macOS, and Linux. Linux also checks Rust formatting. A separate Windows job runs the JavaScript unit tests and exercises the rendered workflows in headless Edge at 1280×800 and 320×480. The browser tests use fixture responses and disposable profiles. [CI workflow](../.github/workflows/ci.yml)
+
+Run **Desktop package preview** in GitHub Actions to build an unsigned Windows x64
+installer for testing. Download `desktop-windows-amd64-unsigned` from the
+completed run. [Desktop package preview](../.github/workflows/desktop-package-preview.yml)
 
 ## Verify the Rust workspace flow
 

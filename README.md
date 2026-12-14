@@ -17,12 +17,18 @@ Server, and Data Center integrations.
 
 ## Install
 
-Download an archive for your platform from [Releases](https://github.com/devjvao/bearforge/releases),
-follow the [verification instructions](docs/releases.md), and put the
-`bearforge` executable on your `PATH`. Git 2.40 or newer is required.
+Git 2.40 or later on `PATH` is required for both editions.
 
-Version v0.2.0 predates the auth/import flow below. Use a current
-[source build](docs/development/README.md) to try those features.
+- **CLI and terminal dashboard.** Get your platform archive from a CLI release
+  with a tag such as `v1.2.0`. Verify it and put the `bearforge` executable on
+  your `PATH`. The Windows CLI comes in a ZIP archive. [Latest CLI release](https://github.com/devjvao/bearforge/releases/latest) ·
+  [Verify a download](docs/releases.md#verify-before-extracting-or-installing)
+- **Windows x64 desktop app.** Download `bearforge-desktop_X.Y.Z_windows_amd64_setup.exe`
+  and its matching public signing certificate from the same desktop release,
+  tagged `desktop-vX.Y.Z`. Verify both downloads before trusting the self-signed
+  certificate and running the per-user installer. Search for `desktop-v` on
+  the Releases page. [GitHub Releases](https://github.com/devjvao/bearforge/releases) ·
+  [Desktop installation guide](desktop/README.md#install-on-windows)
 
 ## Quick start
 
@@ -106,6 +112,7 @@ For everyday commands, run `bearforge --help` or `bearforge COMMAND --help`.
 | --- | --- |
 | [Onboarding](docs/onboarding.md) | Authentication, import, CLI workflows, configuration, and recovery |
 | [Dashboard](docs/dashboard.md) | Keyboard controls, repository selection, and workspace actions |
+| [Desktop](desktop/README.md) | Windows installation and desktop workflows |
 | [Development](docs/development/README.md) | Source builds, tests, CI, and platform requirements |
 | [Releases](docs/releases.md) | Download verification, release builds, and signing |
 | [PR reviews](docs/pr-reviews.md) | Automated reviews, GitHub App setup, and contributor approval |
