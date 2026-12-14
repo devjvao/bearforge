@@ -1,0 +1,205 @@
+using namespace System.Security.Cryptography
+using namespace System.Security.Cryptography.X509Certificates
+
+function Assert-DesktopPreviewRunner {
+    if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+        $env:RUNNER_OS -cne 'Windows') {
+        throw 'SelfSigned mode requires a GitHub-hosted Windows runner.'
+    }
+}
+
+function Read-DesktopPreviewIdentity {
+    $base64 = $env:DESKTOP_PREVIEW_PFX_BASE64
+    $password = $env:DESKTOP_PREVIEW_PFX_PASSWORD
+    # Keep the PFX and password out of the environment inherited by every child process.
+    $env:DESKTOP_PREVIEW_PFX_BASE64 = $null
+    $env:DESKTOP_PREVIEW_PFX_PASSWORD = $null
+    $thumbprint = $env:DESKTOP_PREVIEW_CERT_SHA256
+    if ($thumbprint -notmatch '\A[0-9a-f]{64}\z') {
+        throw 'DESKTOP_PREVIEW_CERT_SHA256 must be the 64-digit SHA-256 hash of the public DER certificate.'
+    }
+    if ($base64 -cnotmatch '\A[A-Za-z0-9+/]+={0,2}\z' -or [string]::IsNullOrWhiteSpace($password)) {
+        throw 'SelfSigned mode requires DESKTOP_PREVIEW_PFX_BASE64 and DESKTOP_PREVIEW_PFX_PASSWORD.'
+    }
+
+    $pfx = $null
+    $identity = $null
+    $certificates = [X509Certificate2Collection]::new()
+    try {
+        try {
+            $pfx = [Convert]::FromBase64String($base64)
+            if ([X509Certificate2]::GetCertContentType($pfx) -ne [X509ContentType]::Pfx) {
+                throw 'Expected a PKCS#12 file.'
+            }
+            $certificates.Import($pfx, $password, [X509KeyStorageFlags]::EphemeralKeySet)
+        } catch {
+            throw 'Could not open the preview PFX with the configured password.'
+        }
+        if ($certificates.Count -ne 1 -or !$certificates[0].HasPrivateKey) {
+            throw 'The preview PFX must contain one certificate and its private key.'
+        }
+        $certificate = $certificates[0]
+        $der = $certificate.RawData
+        $sha256 = [SHA256]::Create()
+        try {
+            $hash = [BitConverter]::ToString($sha256.ComputeHash($der)).Replace('-', '')
+        } finally {
+            $sha256.Dispose()
+        }
+        if ($hash -ne $thumbprint) {
+            throw 'The preview PFX certificate does not match DESKTOP_PREVIEW_CERT_SHA256.'
+        }
+        $now = [DateTime]::UtcNow
+        if ($now -lt $certificate.NotBefore.ToUniversalTime() -or $now -ge $certificate.NotAfter.ToUniversalTime()) {
+            throw 'The preview signing certificate is outside its validity period.'
+        }
+        $usage = $certificate.Extensions['2.5.29.15']
+        $eku = $certificate.Extensions['2.5.29.37']
+        $constraints = $certificate.Extensions['2.5.29.19']
+        if ($null -eq $usage -or $usage.KeyUsages -ne [X509KeyUsageFlags]::DigitalSignature -or
+            $null -eq $eku -or $eku.EnhancedKeyUsages.Count -ne 1 -or
+            $eku.EnhancedKeyUsages[0].Value -ne '1.3.6.1.5.5.7.3.3' -or
+            ($null -ne $constraints -and $constraints.CertificateAuthority) -or
+            $null -ne $certificate.Extensions['2.5.29.10']) {
+            throw 'The preview certificate must be dedicated to code signing and must not be a CA.'
+        }
+
+        if (!('BearforgePreviewCertificate' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class BearforgePreviewCertificate
+{
+    [DllImport("crypt32.dll")]
+    private static extern bool CryptVerifyCertificateSignatureEx(IntPtr provider, uint encoding,
+        uint subjectType, IntPtr subject, uint issuerType, IntPtr issuer, uint flags, IntPtr extra);
+
+    public static bool VerifySelfSignature(IntPtr certificate)
+    {
+        return CryptVerifyCertificateSignatureEx(IntPtr.Zero, 1 /* X509_ASN_ENCODING */,
+            2 /* SUBJECT_CERT */, certificate, 2 /* ISSUER_CERT */, certificate, 0, IntPtr.Zero);
+    }
+}
+'@
+        }
+        if ([Convert]::ToBase64String($certificate.SubjectName.RawData) -cne
+            [Convert]::ToBase64String($certificate.IssuerName.RawData) -or
+            ![BearforgePreviewCertificate]::VerifySelfSignature($certificate.Handle)) {
+            throw 'The preview signing certificate must be self-signed.'
+        }
+        $identity = [pscustomobject]@{
+            Der = $der
+            Thumbprint = $certificate.Thumbprint
+            Pfx = $pfx
+            Password = ConvertTo-SecureString $password -AsPlainText -Force
+        }
+        return $identity
+    } finally {
+        foreach ($certificate in $certificates) {
+            $certificate.Dispose()
+        }
+        if ($null -eq $identity -and $null -ne $pfx) {
+            [Array]::Clear($pfx, 0, $pfx.Length)
+        }
+    }
+}
+
+function Clear-DesktopPreviewIdentity {
+    param($Identity)
+    if ($null -ne $Identity.Pfx) {
+        [Array]::Clear($Identity.Pfx, 0, $Identity.Pfx.Length)
+        $Identity.Pfx = $null
+        $Identity.Password.Dispose()
+        $Identity.Password = $null
+    }
+}
+
+function Remove-DesktopPreviewSigningKey {
+    param($Session)
+    try {
+        if ($Session.KeyInStore) {
+            $entry = "Cert:\CurrentUser\My\$($Session.Thumbprint)"
+            if (Test-Path -LiteralPath $entry) {
+                Remove-Item -LiteralPath $entry -DeleteKey
+            }
+            $Session.KeyInStore = $false
+        }
+    } finally {
+        if ($null -ne $Session.Certificate) {
+            $Session.Certificate.Dispose()
+            $Session.Certificate = $null
+        }
+    }
+}
+
+function Remove-DesktopPreviewSigningSession {
+    param($Session)
+    $failures = @()
+    try {
+        Remove-DesktopPreviewSigningKey $Session
+    } catch {
+        $failures += 'My'
+    }
+    foreach ($store in $Session.TrustStores) {
+        try {
+            $entry = "Cert:\CurrentUser\$store\$($Session.Thumbprint)"
+            if (Test-Path -LiteralPath $entry) {
+                Remove-Item -LiteralPath $entry
+            }
+        } catch {
+            $failures += $store
+        }
+    }
+    if ($failures.Count -ne 0) {
+        throw "Could not clean up the temporary preview signing identity in CurrentUser $($failures -join ', ')."
+    }
+}
+
+function New-DesktopPreviewSigningSession {
+    param($Identity, [string]$PublicCertificatePath)
+    Assert-DesktopPreviewRunner
+    $stores = @('My', 'Root', 'TrustedPublisher')
+    foreach ($store in $stores) {
+        if (Test-Path -LiteralPath "Cert:\CurrentUser\$store\$($Identity.Thumbprint)") {
+            throw "A matching preview certificate already exists in CurrentUser $store. Use a fresh runner."
+        }
+    }
+
+    # Omit Exportable and PersistKeySet. The key is available to SignTool while the
+    # certificate is live and its container is released even if adding it to My fails.
+    try {
+        $certificate = [X509Certificate2]::new($Identity.Pfx, $Identity.Password, [X509KeyStorageFlags]::UserKeySet)
+    } finally {
+        Clear-DesktopPreviewIdentity $Identity
+    }
+
+    $session = [pscustomobject]@{
+        Certificate = $certificate
+        Thumbprint = $Identity.Thumbprint
+        KeyInStore = $false
+        TrustStores = @()
+    }
+    try {
+        $my = [X509Store]::new([StoreName]::My, [StoreLocation]::CurrentUser)
+        try {
+            $my.Open([OpenFlags]::ReadWrite)
+            $session.KeyInStore = $true
+            $my.Add($certificate)
+        } finally {
+            $my.Dispose()
+        }
+
+        [IO.File]::WriteAllBytes($PublicCertificatePath, $Identity.Der)
+        foreach ($store in @('Root', 'TrustedPublisher')) {
+            $session.TrustStores += $store
+            # Use certutil's noninteractive import for the public certificate only.
+            & "$env:SystemRoot\System32\certutil.exe" -f -user -addstore $store $PublicCertificatePath | Write-Host
+            Assert-ExitCode "Preview certificate import into CurrentUser $store" $LASTEXITCODE
+        }
+        return $session
+    } catch {
+        Remove-DesktopPreviewSigningSession $session
+        throw
+    }
+}
