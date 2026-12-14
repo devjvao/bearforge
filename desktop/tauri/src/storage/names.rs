@@ -1,5 +1,7 @@
 use std::{ffi::OsStr, path::Path};
 
+use super::OpenDirectory;
+
 pub(crate) fn equivalent_child_name(first: &OsStr, second: &OsStr, case_sensitive: bool) -> bool {
     if first == second {
         return true;
@@ -56,13 +58,9 @@ fn windows_case_equal(first: &OsStr, second: &OsStr) -> bool {
 
 #[cfg(windows)]
 pub(crate) fn case_sensitive(path: &Path) -> Option<bool> {
-    use std::{
-        fs::OpenOptions,
-        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
-    };
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FileCaseSensitiveInfo, GetFileInformationByHandleEx,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
     if crate::storage::check_directory_chain(path).is_err() {
         return None;
@@ -74,6 +72,21 @@ pub(crate) fn case_sensitive(path: &Path) -> Option<bool> {
     else {
         return None;
     };
+    windows_case_sensitive(&file)
+}
+
+#[cfg(windows)]
+pub(crate) fn case_sensitive_in(directory: &OpenDirectory) -> Option<bool> {
+    windows_case_sensitive(&directory._handle)
+}
+
+#[cfg(windows)]
+fn windows_case_sensitive(file: &std::fs::File) -> Option<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_CASE_SENSITIVE_INFO, FileCaseSensitiveInfo, GetFileInformationByHandleEx,
+    };
+
     let mut info = FILE_CASE_SENSITIVE_INFO::default();
     // The open directory handle is valid until the query completes. Flag 1
     // is FILE_CS_FLAG_CASE_SENSITIVE_DIR from the Windows SDK.
@@ -90,9 +103,20 @@ pub(crate) fn case_sensitive(path: &Path) -> Option<bool> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn case_sensitive(path: &Path) -> Option<bool> {
-    use std::{fs::File, os::fd::AsRawFd};
-    let dir = File::open(path).ok()?;
-    match unsafe { libc::fpathconf(dir.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } {
+    macos_case_sensitive(&std::fs::File::open(path).ok()?)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn case_sensitive_in(directory: &OpenDirectory) -> Option<bool> {
+    macos_case_sensitive(directory.handle())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_case_sensitive(file: &std::fs::File) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+
+    // The open directory owns the descriptor throughout the query.
+    match unsafe { libc::fpathconf(file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } {
         0 => Some(false),
         1 => Some(true),
         _ => None,
@@ -101,10 +125,34 @@ pub(crate) fn case_sensitive(path: &Path) -> Option<bool> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn case_sensitive(path: &Path) -> Option<bool> {
-    use std::{fs::File, mem::MaybeUninit, os::fd::AsRawFd};
-    let Ok(file) = File::open(path) else {
-        return None;
-    };
+    let file = std::fs::File::open(path).ok()?;
+    linux_case_sensitive(&file, || {
+        std::fs::read_dir(path).ok()?.flatten().find_map(|entry| {
+            let toggled = toggle_ascii_case(&entry.file_name())?;
+            std::fs::symlink_metadata(path.join(toggled))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                .then_some(true)
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn case_sensitive_in(directory: &OpenDirectory) -> Option<bool> {
+    linux_case_sensitive(directory.handle(), || {
+        directory.entry_names().ok()?.flatten().find_map(|name| {
+            let toggled = toggle_ascii_case(&name)?;
+            (!directory.has_entry(OsStr::new(&toggled)).ok()?).then_some(true)
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_case_sensitive(
+    file: &std::fs::File,
+    case_sensitive_entry: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+
     let fd = file.as_raw_fd();
     let mut fs = MaybeUninit::<libc::statfs>::uninit();
     if unsafe { libc::fstatfs(fd, fs.as_mut_ptr()) } != 0 {
@@ -118,21 +166,25 @@ pub(crate) fn case_sensitive(path: &Path) -> Option<bool> {
             (unsafe { libc::ioctl(fd, libc::FS_IOC_GETFLAGS, &raw mut flags) } == 0)
                 .then_some(flags & FS_CASEFOLD_FL == 0)
         }
-        // An existing real entry can prove distinct spellings without
-        // creating a probe. Packed refs alone give no such evidence here.
-        _ => std::fs::read_dir(path).ok()?.flatten().find_map(|entry| {
-            let name = entry.file_name();
-            let mut bytes = name.to_str()?.as_bytes().to_vec();
-            *bytes.iter_mut().find(|b| b.is_ascii_alphabetic())? ^= 0x20;
-            std::fs::symlink_metadata(path.join(String::from_utf8(bytes).ok()?))
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                .then_some(true)
-        }),
+        // An existing real entry can prove distinct spellings without a write.
+        _ => case_sensitive_entry(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn toggle_ascii_case(name: &OsStr) -> Option<String> {
+    let mut bytes = name.to_str()?.as_bytes().to_vec();
+    *bytes.iter_mut().find(|byte| byte.is_ascii_alphabetic())? ^= 0x20;
+    String::from_utf8(bytes).ok()
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) fn case_sensitive(_path: &Path) -> Option<bool> {
+    None
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub(crate) fn case_sensitive_in(_directory: &OpenDirectory) -> Option<bool> {
     None
 }
 
@@ -157,5 +209,25 @@ mod tests {
             OsStr::new("Teal"),
             false
         ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn case_sensitivity_query_stays_bound_after_the_directory_moves() {
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let original = base.join("original");
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join("CaseProbe"), b"existing entry").unwrap();
+        let directory = crate::storage::open_directory(&original).unwrap();
+        let Some(expected) = case_sensitive_in(&directory) else {
+            return;
+        };
+
+        fs::rename(&original, base.join("moved")).unwrap();
+        assert_eq!(case_sensitive(&original), None);
+        assert_eq!(case_sensitive_in(&directory), Some(expected));
     }
 }

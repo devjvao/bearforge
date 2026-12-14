@@ -139,7 +139,7 @@ pub(super) fn check_saved_claims(
     let requested = destination
         .file_name()
         .expect("workspace names are leaf components");
-    let case_sensitive = names::case_sensitive(&root.path) == Some(true);
+    let case_sensitive = names::case_sensitive_in(root) == Some(true);
     let mut claims = Claims::read(root).map_err(claim_error)?;
     for workspace in registry.workspaces.values() {
         let overlap = observed == Some(&workspace.identity)
