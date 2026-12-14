@@ -1,6 +1,49 @@
 use crate::storage::{self, DirectoryIdentity};
 use std::{io, path::Path};
 
+#[cfg(unix)]
+pub(crate) fn publish_private_child(
+    source_parent: &storage::OpenDirectory,
+    source: &std::ffi::OsStr,
+    stage: &storage::OpenDirectory,
+    destination_parent: &storage::OpenDirectory,
+    destination: &std::ffi::OsStr,
+) -> io::Result<()> {
+    storage::require_leaf(source)?;
+    storage::require_leaf(destination)?;
+    source_parent.verify_location()?;
+    if !source_parent.has_owner_only_access()?
+        || source_parent.open_child(source)?.identity != stage.identity
+    {
+        return Err(io::Error::other(
+            "The private staging directory changed before publication.",
+        ));
+    }
+    if stage.entry_names()?.next().transpose()?.is_some() {
+        return Err(io::Error::other("The staged directory is no longer empty."));
+    }
+    stage.verify_location()?;
+    destination_parent.verify_location()?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{RenameFlags, renameat_with};
+        // The held source parent is private to this account. POSIX name-based
+        // rename cannot exclude a privileged process or another process of this UID.
+        Ok(renameat_with(
+            source_parent.handle(),
+            source,
+            destination_parent.handle(),
+            destination,
+            RenameFlags::NOREPLACE,
+        )?)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Atomic directory publication is unavailable on this platform.",
+    ))
+}
+
 // A vacancy check alone cannot reserve a destination. All supported platforms
 // supply a same-volume rename that fails if another entry won the name.
 #[cfg(windows)]

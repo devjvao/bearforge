@@ -13,6 +13,7 @@ use crate::{
     bare_storage::StorageBinding,
     storage,
     workspace::{WorkspaceError, overlaps},
+    workspace_root::WorkspaceRootBinding,
 };
 
 const SCHEMA_VERSION: u32 = 1;
@@ -42,6 +43,8 @@ pub(crate) struct Registry {
     schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bare_storage: Option<StorageBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<WorkspaceRootBinding>,
     pub workspaces: BTreeMap<String, WorkspaceRecord>,
     repositories: BTreeMap<String, RepositoryRecord>,
 }
@@ -75,6 +78,7 @@ impl Default for Registry {
         Self {
             schema_version: SCHEMA_VERSION,
             bare_storage: None,
+            workspace_root: None,
             workspaces: BTreeMap::new(),
             repositories: BTreeMap::new(),
         }
@@ -200,36 +204,10 @@ impl Registry {
     pub fn read_with_revision(data_dir: &Path) -> Result<(Self, Vec<u8>), WorkspaceError> {
         let Some(bytes) = read_registry_file(&data_dir.join(STATE_FILE)).map_err(storage_error)?
         else {
-            match fs::symlink_metadata(data_dir.join(INITIALIZED_FILE)) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Ok(_) => {
-                    return Err(registry_recovery_error(
-                        "registry_missing",
-                        "The workspace registry is missing from initialized application storage.",
-                    ));
-                }
-                Err(_) => {
-                    return Err(registry_recovery_error(
-                        "registry_missing",
-                        "The workspace registry is missing and initialization could not be checked.",
-                    ));
-                }
-            }
-            // The journal directory is created only when checkpointing an
-            // operation. Its presence survives the retirement of the last record.
-            return match storage::check_directory_chain(&data_dir.join("operations/pending")) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    Ok((Self::default(), Vec::new()))
-                }
-                Ok(()) => Err(registry_recovery_error(
-                    "registry_missing",
-                    "The workspace registry is missing, but its operation directory still exists.",
-                )),
-                Err(_) => Err(registry_recovery_error(
-                    "registry_missing",
-                    "The workspace registry is missing and the operation directory could not be checked.",
-                )),
-            };
+            return Self::uninitialized(
+                fs::symlink_metadata(data_dir.join(INITIALIZED_FILE)).map(drop),
+                || storage::check_directory_chain(&data_dir.join("operations/pending")),
+            );
         };
         Ok((Self::decode(&bytes)?, bytes))
     }
@@ -242,6 +220,69 @@ impl Registry {
         let file = data
             .open_regular_file(OsStr::new(STATE_FILE))
             .map_err(storage_error)?;
+        Self::decode_open(data, file)
+    }
+
+    pub(crate) fn read_open_allow_uninitialized(
+        data: &storage::OpenDirectory,
+    ) -> Result<Self, WorkspaceError> {
+        data.verify_location().map_err(storage_error)?;
+        let read = match data.open_regular_file(OsStr::new(STATE_FILE)) {
+            Ok(file) => Self::decode_open(data, file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::uninitialized(
+                data.open_regular_file(OsStr::new(INITIALIZED_FILE))
+                    .map(drop),
+                || {
+                    data.open_child(OsStr::new("operations"))?
+                        .open_child(OsStr::new("pending"))
+                        .map(drop)
+                },
+            ),
+            Err(error) => Err(storage_error(error)),
+        };
+        data.verify_location().map_err(storage_error)?;
+        read.map(|(registry, _)| registry)
+    }
+
+    fn uninitialized(
+        marker: io::Result<()>,
+        pending: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(Self, Vec<u8>), WorkspaceError> {
+        match marker {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Ok(()) => {
+                return Err(registry_recovery_error(
+                    "registry_missing",
+                    "The workspace registry is missing from initialized application storage.",
+                ));
+            }
+            Err(_) => {
+                return Err(registry_recovery_error(
+                    "registry_missing",
+                    "The workspace registry is missing and initialization could not be checked.",
+                ));
+            }
+        }
+        // The operation directory survives retirement of its last record.
+        match pending() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Ok((Self::default(), Vec::new()))
+            }
+            Ok(()) => Err(registry_recovery_error(
+                "registry_missing",
+                "The workspace registry is missing, but its operation directory still exists.",
+            )),
+            Err(_) => Err(registry_recovery_error(
+                "registry_missing",
+                "The workspace registry is missing and the operation directory could not be checked.",
+            )),
+        }
+    }
+
+    fn decode_open(
+        data: &storage::OpenDirectory,
+        file: File,
+    ) -> Result<(Self, Vec<u8>), WorkspaceError> {
         let mut bytes = Vec::new();
         file.take(MAX_STATE + 1)
             .read_to_end(&mut bytes)
@@ -299,6 +340,17 @@ impl Registry {
         if self.schema_version != SCHEMA_VERSION {
             return Err(invalid_state(
                 "The workspace registry has an unsupported schema.",
+            ));
+        }
+        if self.workspace_root.as_ref().is_some_and(|root| {
+            !root.folder.is_absolute()
+                || root
+                    .folder
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+        }) {
+            return Err(invalid_state(
+                "The workspace registry contains an invalid Workspace Root.",
             ));
         }
         if let Some(storage) = &self.bare_storage
@@ -407,13 +459,33 @@ impl Registry {
         data: &storage::OpenDirectory,
         verify_folder: impl FnOnce() -> Result<Guard, WorkspaceError>,
     ) -> Result<(), WorkspaceError> {
-        self.publish_with_sync(data, verify_folder, storage::OpenDirectory::sync_entries)
+        self.publish_with_sync(
+            data,
+            verify_folder,
+            None::<fn() -> Result<(), WorkspaceError>>,
+            storage::OpenDirectory::sync_entries,
+        )
+    }
+
+    pub(crate) fn publish_open_rechecked<Guard>(
+        &self,
+        data: &storage::OpenDirectory,
+        verify_folder: impl FnOnce() -> Result<Guard, WorkspaceError>,
+        before_replace: impl FnOnce() -> Result<(), WorkspaceError>,
+    ) -> Result<(), WorkspaceError> {
+        self.publish_with_sync(
+            data,
+            verify_folder,
+            Some(before_replace),
+            storage::OpenDirectory::sync_entries,
+        )
     }
 
     fn publish_with_sync<Guard>(
         &self,
         data: &storage::OpenDirectory,
         verify_folder: impl FnOnce() -> Result<Guard, WorkspaceError>,
+        before_replace: Option<impl FnOnce() -> Result<(), WorkspaceError>>,
         sync: impl FnOnce(&storage::OpenDirectory) -> io::Result<()>,
     ) -> Result<(), WorkspaceError> {
         let bytes = self.encoded()?;
@@ -423,29 +495,116 @@ impl Registry {
         staged.file_mut().sync_all().map_err(storage_error)?;
         // Keep verified checkout handles alive through publication and sync.
         let _verified = verify_folder()?;
-        record_initialization(data).map_err(storage_error)?;
-        staged
-            .publish(data, OsStr::new(STATE_FILE), false)
-            .map_err(storage_error)?;
+        let first_marker =
+            record_initialization(data, before_replace.is_some()).map_err(storage_error)?;
+        staged.publish_when(
+            data,
+            OsStr::new(STATE_FILE),
+            false,
+            || {
+                before_replace
+                    .map_or(Ok(()), |check| check())
+                    .map_err(|refusal| {
+                        // The callback refused before replacement ran. Only this first
+                        // attempt's marker can be rolled back.
+                        if let Some(marker) = first_marker
+                            && let Err(error) = undo_first_initialization(data, marker)
+                        {
+                            return storage_error(io::Error::other(format!(
+                                "{refusal} Could not undo the initialization marker ({error})."
+                            )));
+                        }
+                        refusal
+                    })
+            },
+            storage_error,
+        )?;
         sync(data).map_err(storage_error)
     }
 }
 
-fn record_initialization(data: &storage::OpenDirectory) -> io::Result<()> {
+struct FirstMarker {
+    file: File,
+    #[cfg(windows)]
+    parent_flush: File,
+}
+
+fn record_initialization(
+    data: &storage::OpenDirectory,
+    may_refuse_replacement: bool,
+) -> io::Result<Option<FirstMarker>> {
     data.verify_location()?;
     let name = OsStr::new(INITIALIZED_FILE);
-    match data.open_regular_file(name) {
-        Ok(_) => (),
+    let first_marker = match data.open_regular_file(name) {
+        Ok(_) => None,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let needs_rollback =
+                may_refuse_replacement && !data.has_entry(OsStr::new(STATE_FILE))?;
+            #[cfg(unix)]
+            if needs_rollback && !data.owner_controls_names()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "The first save requires an application data folder whose entries Bearforge can protect from replacement by other users.",
+                ));
+            }
             let mut marker = storage::bound_file::StagedFile::new(data)?;
             marker.file_mut().sync_all()?;
+            let retained = if needs_rollback {
+                #[cfg(windows)]
+                marker.verify_delete_access()?;
+                // Keep the new marker's handle through a deterministic refusal
+                // so it cannot be confused with a reused inode or file ID.
+                Some(FirstMarker {
+                    file: marker.file_mut().try_clone()?,
+                    #[cfg(windows)]
+                    parent_flush: data.open_flush_handle()?,
+                })
+            } else {
+                None
+            };
             marker.publish(data, name, true)?;
+            retained
         }
         Err(error) => return Err(error),
-    }
+    };
     // Make the evidence durable before publishing state. An interruption after
     // accepting a first write must never make the installation look fresh.
-    data.sync_entries()
+    data.sync_entries()?;
+    Ok(first_marker)
+}
+
+fn undo_first_initialization(
+    data: &storage::OpenDirectory,
+    original: FirstMarker,
+) -> io::Result<()> {
+    data.verify_location()?;
+    if data.has_entry(OsStr::new(STATE_FILE))? {
+        return Err(io::Error::other("a registry already exists"));
+    }
+    let name = OsStr::new(INITIALIZED_FILE);
+    let expected = storage::opened_file_identity(&original.file)?;
+    #[cfg(unix)]
+    let removed = (|| {
+        let marker = data.open_regular_file(name)?;
+        if !data.owner_controls_names()? || storage::opened_file_identity(&marker)? != expected {
+            return Err(io::Error::other("the initialization marker was replaced"));
+        }
+        data.verify_location()?;
+        data.unlink_entry(name)
+    })();
+    #[cfg(windows)]
+    let removed = storage::remove_owned_regular_file(data, name, &expected);
+    drop(original.file);
+    match removed {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    data.verify_location()?;
+    #[cfg(unix)]
+    return data.sync_entries();
+    #[cfg(windows)]
+    original.parent_flush.sync_all()
 }
 
 fn read_registry_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -511,7 +670,7 @@ fn registry_recovery_error(code: &'static str, detail: &str) -> WorkspaceError {
     )
 }
 
-fn storage_error(error: io::Error) -> WorkspaceError {
+pub(crate) fn storage_error(error: io::Error) -> WorkspaceError {
     WorkspaceError::new(
         "registry_io",
         format!("Could not access the workspace registry ({error})."),
@@ -574,6 +733,40 @@ mod tests {
     }
 
     #[test]
+    fn the_replacement_hook_cannot_move_publication_to_displaced_app_data() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap().join("data");
+        let moved = path.with_extension("original");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join(STATE_FILE), b"original registry").unwrap();
+        let data = storage::open_directory(&path).unwrap();
+
+        let error = Registry::default()
+            .publish_open_rechecked(
+                &data,
+                || Ok(()),
+                || {
+                    fs::rename(&path, &moved).unwrap();
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join(STATE_FILE), b"foreign registry").unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(error.code(), "registry_io");
+        assert_eq!(
+            fs::read(path.join(STATE_FILE)).unwrap(),
+            b"foreign registry"
+        );
+        assert_eq!(
+            fs::read(moved.join(STATE_FILE)).unwrap(),
+            b"original registry"
+        );
+        assert!(!path.join(INITIALIZED_FILE).exists());
+    }
+
+    #[test]
     fn registry_lock_releases_while_a_fork_holds_the_old_descriptor() {
         let dir = tempfile::tempdir().unwrap();
         let lock = Registry::lock(dir.path()).unwrap();
@@ -613,6 +806,122 @@ mod publication_tests {
     }
 
     #[test]
+    fn first_publication_can_retry_after_the_replacement_hook_refuses() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        let data = storage::open_directory(&path).unwrap();
+        let registry = Registry::default();
+
+        let error = registry
+            .publish_open_rechecked(
+                &data,
+                || Ok(()),
+                || {
+                    assert!(path.join(INITIALIZED_FILE).is_file());
+                    assert!(!path.join(STATE_FILE).exists());
+                    Err(invalid_state("injected replacement refusal"))
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(error.code(), "invalid_registry");
+        assert!(Registry::read_with_revision(&path).unwrap().1.is_empty());
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        registry
+            .publish_open_rechecked(&data, || Ok(()), || Ok(()))
+            .unwrap();
+        assert!(path.join(INITIALIZED_FILE).is_file());
+        assert!(path.join(STATE_FILE).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_app_data_directory_is_private_and_existing_modes_are_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().canonicalize().unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o775)).unwrap();
+        let path = parent.join("app-data");
+        storage::ensure_state_directory(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+        storage::ensure_state_directory(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_rechecked_publication_refuses_shared_app_data_before_marking_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+        let data = storage::open_directory(&path).unwrap();
+        let registry = Registry::default();
+
+        let error = registry
+            .publish_open_rechecked(
+                &data,
+                || Ok(()),
+                || panic!("the replacement hook requires a recoverable first write"),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "registry_io");
+        assert!(error.to_string().contains("The first save requires"));
+        assert!(Registry::read_with_revision(&path).unwrap().1.is_empty());
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+
+        registry.publish_open(&data, || Ok(())).unwrap();
+        let (_, revision) = Registry::read_with_revision(&path).unwrap();
+        assert!(!revision.is_empty());
+        assert!(path.join(INITIALIZED_FILE).is_file());
+    }
+
+    #[test]
+    fn refusal_does_not_remove_a_substituted_initialization_marker() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        let data = storage::open_directory(&path).unwrap();
+        let marker = path.join(INITIALIZED_FILE);
+        let retained = path.join("retained");
+
+        let error = Registry::default()
+            .publish_open_rechecked(
+                &data,
+                || Ok(()),
+                || {
+                    fs::rename(&marker, &retained).unwrap();
+                    fs::write(&marker, b"unrelated marker").unwrap();
+                    Err(invalid_state("injected replacement refusal"))
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(error.code(), "registry_io");
+        assert!(
+            error
+                .to_string()
+                .contains("Could not undo the initialization marker")
+        );
+        assert_eq!(fs::read(&marker).unwrap(), b"unrelated marker");
+        assert!(retained.is_file());
+        assert!(!path.join(STATE_FILE).exists());
+    }
+
+    #[test]
     fn registry_publication_reports_a_failed_directory_sync() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap();
@@ -621,6 +930,7 @@ mod publication_tests {
             .publish_with_sync(
                 &data,
                 || Ok(()),
+                Some(|| Ok(())),
                 |dir| {
                     assert_eq!(dir.path, path);
                     assert!(dir.path.join(STATE_FILE).is_file());

@@ -100,22 +100,7 @@ impl Git {
 
 #[cfg(windows)]
 fn leaf_case_equal(first: &OsStr, second: &OsStr) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
-
-    let first: Vec<_> = first.encode_wide().collect();
-    let second: Vec<_> = second.encode_wide().collect();
-    // Both buffers are live UTF-16 arrays of the provided lengths.
-    let result = unsafe {
-        CompareStringOrdinal(
-            first.as_ptr(),
-            first.len() as i32,
-            second.as_ptr(),
-            second.len() as i32,
-            1,
-        )
-    };
-    result == CSTR_EQUAL
+    storage::names::equivalent_child_name(first, second, false)
 }
 
 #[cfg(not(windows))]

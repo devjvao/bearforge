@@ -110,6 +110,15 @@ impl WorkspaceError {
         self.issue.as_deref()
     }
 
+    pub(crate) fn for_path_issue(code: &'static str, issue: PathIssue) -> Self {
+        Self {
+            code,
+            message: issue.message.clone(),
+            issue: Some(Box::new(issue)),
+            folder_observation: None,
+        }
+    }
+
     pub fn folder_observation(&self) -> Option<u64> {
         self.folder_observation
     }
@@ -140,6 +149,18 @@ impl WorkspaceStore {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// Give a new data directory private permissions before the Linux webview uses it.
+    #[cfg(target_os = "linux")]
+    pub fn prepare_data_directory(&self) -> io::Result<()> {
+        match fs::symlink_metadata(&self.data_dir) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                storage::ensure_state_directory(&self.data_dir)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn list_repositories(&self) -> Result<Vec<RepositoryListEntry>, WorkspaceError> {
@@ -408,7 +429,7 @@ pub(crate) fn verify_workspace_folder(
     Ok(directory)
 }
 
-fn summary(id: &str, record: &WorkspaceRecord) -> WorkspaceSummary {
+pub(crate) fn summary(id: &str, record: &WorkspaceRecord) -> WorkspaceSummary {
     let display_name = record
         .folder
         .file_name()

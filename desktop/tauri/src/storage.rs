@@ -1,9 +1,12 @@
 pub(crate) mod bound_file;
+pub(crate) mod names;
 pub(crate) mod publication;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{entry_identity, publish_directory, remove_empty_directory};
+pub(crate) use windows::{
+    entry_identity, publish_directory, remove_empty_directory, remove_owned_regular_file,
+};
 
 use std::{
     ffi::{OsStr, OsString},
@@ -149,12 +152,7 @@ pub(crate) fn open_writable_local_directory(path: &Path) -> io::Result<OpenDirec
 }
 
 fn open_checked(path: &Path, for_bare_storage: bool) -> io::Result<OpenDirectory> {
-    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "choose an absolute directory",
-        ));
-    }
+    require_absolute(path)?;
     #[cfg(windows)]
     {
         check_directory_chain(path)?;
@@ -162,36 +160,60 @@ fn open_checked(path: &Path, for_bare_storage: bool) -> io::Result<OpenDirectory
     }
     #[cfg(unix)]
     {
-        use rustix::fs::{Mode, open, openat};
-
         let clean_path: PathBuf = path.components().collect();
-        let mut names = clean_path
-            .components()
-            .filter_map(|component| match component {
-                Component::Normal(name) => Some(name),
-                _ => None,
-            })
-            .peekable();
-        let root_flags = if names.peek().is_some() {
-            unix_ancestor_flags()
-        } else {
-            unix_directory_flags()
-        };
-        let mut handle = open("/", root_flags, Mode::empty())?;
-        while let Some(name) = names.next() {
-            let flags = if names.peek().is_some() {
-                unix_ancestor_flags()
-            } else {
-                unix_directory_flags()
-            };
-            handle = openat(&handle, name, flags, Mode::empty())?;
-        }
-        let directory = OpenDirectory::from_unix_handle(clean_path, handle.into())?;
+        let handle = open_unix_path(&clean_path, unix_directory_flags())?;
+        let directory = OpenDirectory::from_unix_handle(clean_path, handle)?;
         if for_bare_storage {
             check_unix_storage(directory.handle())?;
         }
         Ok(directory)
     }
+}
+
+pub(crate) fn inspect_directory_identity(path: &Path) -> io::Result<DirectoryIdentity> {
+    #[cfg(unix)]
+    {
+        require_absolute(path)?;
+        let directory = open_unix_path(path, unix_ancestor_flags())?;
+        Ok(unix_identity(&directory.metadata()?))
+    }
+    #[cfg(windows)]
+    open_directory(path).map(|directory| directory.identity)
+}
+
+fn require_absolute(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "choose an absolute directory",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_unix_path(path: &Path, leaf_flags: rustix::fs::OFlags) -> io::Result<File> {
+    use rustix::fs::{Mode, open, openat};
+
+    let mut names = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .peekable();
+    let flags = |more| {
+        if more {
+            unix_ancestor_flags()
+        } else {
+            leaf_flags
+        }
+    };
+    let mut handle = open("/", flags(names.peek().is_some()), Mode::empty())?;
+    while let Some(name) = names.next() {
+        handle = openat(&handle, name, flags(names.peek().is_some()), Mode::empty())?;
+    }
+    Ok(handle.into())
 }
 
 #[cfg(unix)]
@@ -336,12 +358,24 @@ pub(crate) fn is_link(metadata: &Metadata) -> bool {
 }
 
 pub(crate) fn ensure_state_directory(path: &Path) -> io::Result<()> {
+    ensure_directory(path, |path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(path)
+        }
+        #[cfg(not(unix))]
+        fs::create_dir(path)
+    })
+}
+
+fn ensure_directory(path: &Path, create: fn(&Path) -> io::Result<()>) -> io::Result<()> {
     match check_directory_chain(path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let parent = path.parent().ok_or(e)?;
-            ensure_state_directory(parent)?;
-            match fs::create_dir(path) {
+            ensure_directory(parent, |path| fs::create_dir(path))?;
+            match create(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),

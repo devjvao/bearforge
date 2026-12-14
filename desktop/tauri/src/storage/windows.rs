@@ -5,7 +5,7 @@ use std::{
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
-        io::AsRawHandle,
+        io::{AsRawHandle, FromRawHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
 };
@@ -70,6 +70,10 @@ pub(super) fn open_directory(path: &Path, for_bare_storage: bool) -> io::Result<
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
+    opened_directory(handle, for_bare_storage)
+}
+
+pub(super) fn opened_directory(handle: File, for_bare_storage: bool) -> io::Result<OpenDirectory> {
     let native = handle.as_raw_handle();
     let identity = directory_identity(native)?;
     let path = final_path(native)?;
@@ -82,6 +86,68 @@ pub(super) fn open_directory(path: &Path, for_bare_storage: bool) -> io::Result<
         identity,
         _handle: handle,
     })
+}
+
+pub(super) fn create_directory(parent: &OpenDirectory, name: &OsStr) -> io::Result<File> {
+    use std::{mem::size_of, ptr};
+    use windows_sys::{
+        Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                FILE_CREATE, FILE_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+            },
+        },
+        Win32::{
+            Foundation::{
+                OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+            },
+            Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, SYNCHRONIZE},
+            System::IO::IO_STATUS_BLOCK,
+        },
+    };
+
+    let mut name = name.encode_wide().collect::<Vec<_>>();
+    let length = u16::try_from(std::mem::size_of_val(name.as_slice()))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "directory name is too long"))?;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: name.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent._handle.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityDescriptor: ptr::null(),
+        SecurityQualityOfService: ptr::null(),
+    };
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut handle = ptr::null_mut();
+    // The relative name, attributes and out parameters outlive the synchronous call.
+    // FILE_CREATE opens only a new directory and returns that directory's handle.
+    let result = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attributes,
+            &mut status,
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(result) } as i32,
+        ));
+    }
+    // Success returned a new owned handle with no delete sharing.
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 pub(super) fn open_child_file(parent: &OpenDirectory, name: &OsStr) -> io::Result<File> {
@@ -167,14 +233,46 @@ fn checked_delete_handle(path: &Path, expected: &DirectoryIdentity) -> io::Resul
 }
 
 pub(crate) fn remove_empty_directory(path: &Path, expected: &DirectoryIdentity) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo};
     let directory = checked_delete_handle(path, expected)?;
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // The kernel checks emptiness on the identity-verified, no-delete-sharing
     // directory handle. Closing it removes only that directory.
+    delete_checked_handle(&directory)
+}
+
+pub(crate) fn remove_owned_regular_file(
+    parent: &OpenDirectory,
+    name: &OsStr,
+    expected: &DirectoryIdentity,
+) -> io::Result<()> {
+    delete_checked_handle(&open_owned_regular_file_for_delete(parent, name, expected)?)
+}
+
+pub(super) fn open_owned_regular_file_for_delete(
+    parent: &OpenDirectory,
+    name: &OsStr,
+    expected: &DirectoryIdentity,
+) -> io::Result<File> {
+    super::require_leaf(name)?;
+    parent.verify_location()?;
+    let file = OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(parent.path.join(name))?;
+    super::require_regular_file(&file.metadata()?)?;
+    if &opened_file_identity(&file)? != expected {
+        return Err(io::Error::other("the verified file was replaced"));
+    }
+    parent.verify_location()?;
+    Ok(file)
+}
+
+fn delete_checked_handle(file: &File) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo};
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     if unsafe {
         SetFileInformationByHandle(
-            directory.as_raw_handle(),
+            file.as_raw_handle(),
             FileDispositionInfo,
             (&raw const disposition).cast(),
             std::mem::size_of_val(&disposition) as u32,
@@ -278,6 +376,27 @@ fn combine(high: u32, low: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusive_directory_creation_keeps_the_created_handle() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_path = temp.path().canonicalize().unwrap();
+        let root = open_directory(&root_path, true).unwrap();
+        let name = OsStr::new("Created");
+        let handle = create_directory(&root, name).unwrap();
+        let directory = opened_directory(handle, false).unwrap();
+        let path = root_path.join(name);
+        let moved = root_path.join("Moved");
+
+        assert_eq!(
+            open_directory(&path, false).unwrap().identity,
+            directory.identity
+        );
+        assert!(create_directory(&root, name).is_err());
+        assert!(std::fs::rename(&path, &moved).is_err());
+        drop(directory);
+        std::fs::rename(&path, &moved).unwrap();
+    }
 
     #[test]
     fn bare_storage_requires_an_identified_writable_drive_type() {

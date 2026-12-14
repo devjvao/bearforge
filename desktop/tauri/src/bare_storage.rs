@@ -302,6 +302,7 @@ impl WorkspaceStore {
         registry.bare_storage = Some(review.candidate.clone());
         registry.publish(&data, || {
             let checked = review.candidate.open()?;
+            crate::workspace_root::check_bare_candidate(&registry, &checked)?;
             require_empty(&checked.path)
         })?;
         Ok(BareStorageStatus::Verified {
@@ -331,6 +332,7 @@ fn check_candidate(
     directory: &OpenDirectory,
 ) -> Result<(), WorkspaceError> {
     check_app_overlap(data, &directory.path)?;
+    crate::workspace_root::check_bare_candidate(registry, directory)?;
     if registry.workspaces.values().any(|workspace| {
         workspace.identity == directory.identity || overlaps(&workspace.folder, &directory.path)
     }) {

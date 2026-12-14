@@ -11,7 +11,7 @@ import { bindRecoveryView } from './recovery-view.mjs';
 import { createOperationSession } from './operation-session.mjs';
 import { createWorktreeAddSession } from './worktree-add-session.mjs';
 import { bindWorktreeAddView } from './worktree-add-view.mjs';
-import { createStorageSession } from './storage-session.mjs';
+import { createStorageSession, createWorkspaceRootSession } from './storage-session.mjs';
 import { createAdvisorySession } from './advisory-session.mjs';
 import { bindAdvisoryView } from './advisory-view.mjs';
 import { createDriftRecoverySession } from './drift-recovery-session.mjs';
@@ -21,7 +21,7 @@ import { createWorkspaceSession, displayFolder, messageFor, needsAttention, path
 
 const elements = Object.fromEntries([...document.querySelectorAll('[id]')].map(element => [element.id, element]));
 const dialog = elements['workspace-confirmation'];
-const storageDialog = elements['storage-confirmation'];
+const namedDialog = elements['named-workspace-dialog'];
 const search = elements['workspace-search'];
 const preferences = {
   getItem: key => window.localStorage.getItem(key),
@@ -31,6 +31,18 @@ const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
 const session = createWorkspaceSession(invoke, render, preferences,
   onRow => new window.__TAURI__.core.Channel(onRow));
 const storage = createStorageSession(invoke, render);
+const workspaceRoot = createWorkspaceRootSession(invoke, render);
+const storageControls = {
+  setting: storage, choose: 'choose-storage', recheck: 'recheck-storage', dialog: 'storage-confirmation',
+  reviewPath: 'storage-review-path', confirm: 'confirm-storage', cancel: 'cancel-storage',
+  chooseLabel: 'Choose location', changeLabel: 'Change location',
+};
+const workspaceRootControls = {
+  setting: workspaceRoot, choose: 'choose-workspace-root', recheck: 'recheck-workspace-root',
+  dialog: 'workspace-root-confirmation', reviewPath: 'workspace-root-review-path',
+  confirm: 'confirm-workspace-root', cancel: 'cancel-workspace-root',
+  chooseLabel: 'Choose Workspace Root', changeLabel: 'Change Workspace Root',
+};
 const driftReview = createDriftRecoverySession(invoke, render, async review => {
   const result = await repairs.run('confirm_recovery_repair', { token: review.token }, review);
   if (result === undefined) throw new Error(repairs.state.feedback || 'Could not start the reviewed repair.');
@@ -86,7 +98,7 @@ const repairs = createOperationSession('repair', invoke, render, async (workspac
     }
     checkingWorkspace = session.refresh();
   }
-  await Promise.all([checkingWorkspace, session.loadWorkspaces(), loadRepositoryLibrary(), storage.load()]);
+  await Promise.all([checkingWorkspace, session.loadWorkspaces(), loadRepositoryLibrary(), storage.load(), workspaceRoot.load()]);
 }, () => selectionGeneration);
 const recovery = bindRecoveryView(elements, clones, additions, imports, session, repairs);
 const renderAdd = bindWorktreeAddView(elements, additions, () => navigate('repositories'));
@@ -123,6 +135,7 @@ let attentionOnly = false;
 let selectedRepositoryId;
 let preferredWorktree;
 let selectionGeneration = 0;
+let namedWorkspaceWasSaving = false;
 
 function reloadCatalogAfterMutation(_workspaceId, _repositoryId, succeeded) {
   if (succeeded) advisoryScan.invalidateScope('storage');
@@ -417,9 +430,48 @@ function renderRepositories(state) {
     : attentionOnly ? 'No worktrees need attention.' : 'This workspace has no worktrees.';
 }
 
+function storageSettingsBusy() {
+  return [storage, workspaceRoot].some(({ state }) => state.phase !== 'idle' || state.review !== null);
+}
+
+function folderReviewBusy() {
+  return storageSettingsBusy() || driftReview.state.target?.kind === 'backup';
+}
+
+async function restoreActionFocus(button) {
+  const focused = document.activeElement;
+  await button.updateComplete;
+  if (document.activeElement === focused && !button.disabled && button.getClientRects().length &&
+      !document.querySelector('dialog[open]')) button.focus();
+}
+
+function renderFolderSettingControls(controls, busy) {
+  const { status, loading, phase, readFailed, error, review } = controls.setting.state;
+  const choose = elements[controls.choose];
+  const recheck = elements[controls.recheck];
+  const reviewDialog = elements[controls.dialog];
+  if (phase === 'choosing') choose.textContent = 'Choosing…';
+  else if (status?.folder) choose.textContent = controls.changeLabel;
+  else choose.textContent = controls.chooseLabel;
+  choose.disabled = busy || loading || readFailed || !status;
+  recheck.hidden = !status?.folder && !readFailed && !error;
+  recheck.disabled = busy || loading;
+
+  if (review) {
+    elements[controls.reviewPath].textContent = displayFolder(review.folder);
+    elements[controls.confirm].textContent = phase === 'saving' ? 'Saving…' : 'Save location';
+    elements[controls.confirm].disabled = phase !== 'idle';
+    elements[controls.cancel].disabled = phase !== 'idle';
+    if (!reviewDialog.open) reviewDialog.showModal();
+  } else if (reviewDialog.open) {
+    reviewDialog.close();
+    void restoreActionFocus(choose.disabled ? recheck : choose);
+  }
+}
+
 function renderStorage() {
-  const { status, loading, phase, readFailed, error, review } = storage.state;
-  const busy = phase !== 'idle' || !!review;
+  const { status, loading, readFailed, error, readErrorCode } = storage.state;
+  const busy = folderReviewBusy();
   for (const section of settingsSections) {
     const selected = settingsSection === section;
     const tab = elements['settings-' + section];
@@ -445,26 +497,96 @@ function renderStorage() {
   elements['storage-detail'].textContent = [detail, backupGuidance(status?.issue)].filter(Boolean).join(' ');
   elements['storage-error'].hidden = !error;
   elements['storage-error'].textContent = error;
-  const choose = elements['choose-storage'];
-  choose.textContent = phase === 'choosing' ? 'Choosing…' : status?.folder ? 'Change location' : 'Choose location';
-  choose.disabled = busy || loading || readFailed || !status;
-  elements['recheck-storage'].hidden = !status?.folder && !readFailed && !error;
-  elements['recheck-storage'].disabled = busy || loading;
   elements['review-storage-backup'].hidden = readFailed || !backupGuidance(status?.issue);
   elements['review-storage-backup'].disabled = busy || loading;
-  elements['review-storage-registry-backup'].hidden = !canReviewRegistryBackup(storage.state.readErrorCode);
+  elements['review-storage-registry-backup'].hidden = !canReviewRegistryBackup(readErrorCode);
+  elements['review-storage-registry-backup'].disabled = busy || loading;
+  renderFolderSettingControls(storageControls, busy);
+}
 
-  if (review) {
-    elements['storage-review-path'].textContent = displayFolder(review.folder);
-    elements['confirm-storage'].textContent = phase === 'saving' ? 'Saving…' : 'Save location';
-    elements['confirm-storage'].disabled = phase !== 'idle';
-    elements['cancel-storage'].disabled = phase !== 'idle';
-    if (!storageDialog.open) storageDialog.showModal();
-  } else if (storageDialog.open) {
-    storageDialog.close();
-    if (choose.disabled) elements['recheck-storage'].focus();
-    else choose.focus();
+function renderWorkspaceRoot() {
+  const { status, loading, readFailed, error, errorIssue } = workspaceRoot.state;
+  const folder = status?.folder;
+  let description = 'Choose a local folder for new workspaces.';
+  if (loading) description = 'Checking Workspace Root…';
+  else if (readFailed) description = 'Could not verify the saved Workspace Root.';
+  else if (status?.kind === 'verified') description = 'Verified location';
+  else if (status?.kind === 'unavailable') {
+    description = status.issue ? pathIssueTitle(status.issue) : 'Workspace Root unavailable';
   }
+  elements['workspace-root-description'].textContent = description;
+  elements['workspace-root-folder'].hidden = !folder;
+  elements['workspace-root-folder'].textContent = folder ? displayFolder(folder) : '';
+  const detail = readFailed ? '' : (status?.issue?.message ?? status?.detail ?? '');
+  elements['workspace-root-detail'].hidden = !detail;
+  elements['workspace-root-detail'].textContent = detail;
+  elements['workspace-root-error'].hidden = !error;
+  elements['workspace-root-error-message'].textContent = error;
+  elements['workspace-root-error-path'].hidden = !errorIssue?.path;
+  elements['workspace-root-error-path'].textContent = errorIssue?.path ? displayFolder(errorIssue.path) : '';
+  renderFolderSettingControls(workspaceRootControls, folderReviewBusy());
+}
+
+function renderNamedWorkspace(named, view) {
+  if (!named) {
+    namedWorkspaceWasSaving = false;
+    if (namedDialog.open) {
+      namedDialog.close();
+      if (view === 'detail') elements['workspace-title'].focus({ preventScroll: true });
+      else if (view === 'workspaces') void restoreActionFocus(elements['add-workspace']);
+    }
+    return;
+  }
+
+  const { root, checking, saving, error, partial, canSubmit } = named;
+  const settledWithError = namedWorkspaceWasSaving && !saving && error;
+  namedWorkspaceWasSaving = saving;
+  let description = '';
+  if (checking) description = 'Checking Workspace Root…';
+  else if (root?.kind === 'unconfigured') description = 'Choose a Workspace Root in Storage settings.';
+  else if (root?.kind === 'verified') description = 'Workspace Root';
+  else if (root?.kind === 'unavailable') {
+    description = root.issue ? pathIssueSummary(root.issue, false) : (root.detail ?? 'Workspace Root unavailable.');
+  }
+  elements['named-workspace-root-description'].textContent = description;
+  elements['named-workspace-root'].hidden = !root?.folder;
+  elements['named-workspace-root'].textContent = root?.folder ? displayFolder(root.folder) : '';
+  elements['named-workspace-error'].hidden = !error;
+  const path = error?.path ?? error?.issue?.path;
+  elements['named-workspace-error'].textContent = error
+    ? [messageFor(error, 'Could not complete the workspace action.'), path ? displayFolder(path) : ''].filter(Boolean).join(' ')
+    : '';
+
+  const input = elements['workspace-name'];
+  input.disabled = saving || partial;
+  const submit = elements['create-named-workspace'];
+  submit.disabled = !canSubmit;
+  submit.hidden = partial;
+  submit.textContent = saving ? 'Creating…' : 'Create workspace';
+  elements['cancel-named-workspace'].disabled = saving;
+  elements['open-workspace-root-settings'].hidden = checking || saving || partial || root?.kind === 'verified';
+  elements['recheck-named-workspace-root'].hidden = checking || saving || partial || root?.kind === 'verified' || root?.kind === 'unconfigured';
+  const recoveryAction = elements['register-created-workspace'];
+  const refreshLibrary = elements['refresh-workspace-library'];
+  recoveryAction.hidden = error?.code !== 'workspace_folder_created';
+  refreshLibrary.hidden = error?.code !== 'workspace_creation_unconfirmed';
+
+  if (!namedDialog.open) {
+    input.value = '';
+    namedDialog.showModal();
+  } else if (settledWithError) {
+    if (partial) (recoveryAction.hidden ? refreshLibrary : recoveryAction).focus();
+    else if (canSubmit) input.focus();
+    else elements['recheck-named-workspace-root'].focus();
+  }
+}
+
+function renderCreationRecovery(state) {
+  const outcome = state.creationRecovery;
+  elements['workspace-creation-recovery'].hidden = !outcome || !!state.named;
+  elements['workspace-creation-recovery-message'].textContent = outcome ? messageFor(outcome, '') : '';
+  const path = outcome?.path ?? outcome?.issue?.path;
+  elements['workspace-creation-recovery-path'].textContent = path ? displayFolder(path) : '';
 }
 
 function renderRepositoryStorage() {
@@ -498,7 +620,7 @@ function render() {
   const state = session.state;
   const workspace = state.workspace;
   const view = workspace && page === 'workspaces' ? 'detail' : page;
-  const busy = state.choosing || state.creating || !!state.review || storage.state.phase !== 'idle' || !!storage.state.review;
+  const busy = state.workspaceActionPending || storageSettingsBusy();
   const viewChanged = visibleView !== undefined && visibleView !== view;
   visibleView = view;
   if (viewChanged && view === 'detail') search.value = '';
@@ -518,11 +640,18 @@ function render() {
   elements['show-settings'].disabled = busy;
   elements.brand.disabled = busy;
   search.disabled = busy;
+  elements['add-workspace'].disabled = busy || !!state.openingId;
   elements['choose-folder'].disabled = busy || !!state.openingId;
   elements['dismiss-notice'].hidden = elements.notice.hidden = !state.notice;
   elements.notice.textContent = state.notice;
-  if (view === 'workspaces') renderWorkspaceList(state);
-  if (view === 'settings') renderStorage();
+  if (view === 'workspaces') {
+    renderCreationRecovery(state);
+    renderWorkspaceList(state);
+  }
+  if (view === 'settings') {
+    renderStorage();
+    renderWorkspaceRoot();
+  }
   if (view === 'repositories') renderRepositoryStorage();
   recovery.render();
   renderConnections();
@@ -564,6 +693,7 @@ function render() {
     renderRepositories(state);
   }
 
+  renderNamedWorkspace(state.named, view);
   if (state.review) {
     elements['create-path'].textContent = displayFolder(state.review.folder);
     elements['create-workspace'].disabled = state.creating;
@@ -576,7 +706,7 @@ function render() {
     if ((viewChanged || (wasOpen && view === 'detail')) && document.activeElement !== search) {
       elements[views.find(([name]) => name === view)[1]].focus({preventScroll:true});
     }
-    else if (wasOpen && !elements['choose-folder'].disabled) elements['choose-folder'].focus();
+    else if (wasOpen && !elements['choose-folder'].disabled) void restoreActionFocus(elements['choose-folder']);
   }
 }
 
@@ -592,7 +722,8 @@ function navigate(nextPage, keepSearch = false) {
   if (nextPage === 'connections' || nextPage === 'repositories') void connections.load();
   if (nextPage === 'repositories') void loadRepositoryLibrary();
   if (nextPage === 'repositories' || (nextPage === 'settings' && settingsSection === 'operations')) void recovery.load();
-  if (nextPage === 'settings' || nextPage === 'repositories') void storage.load();
+  if (nextPage === 'settings' && settingsSection === 'storage') reloadStorageSettings();
+  else if (nextPage === 'settings' || nextPage === 'repositories') void storage.load();
 }
 
 async function openWorkspace(workspaceId, repositoryId) {
@@ -611,7 +742,7 @@ setRepositoryWorkspaceOpener((workspaceId, repositoryId) => {
   navigate('workspaces');
   void openWorkspace(workspaceId, repositoryId);
 });
-setRecoveryBackupOpener((scope, repositoryId) => void driftReview.backup(scope, repositoryId));
+setRecoveryBackupOpener(openBackupReview);
 
 for (const name of ['repositories', 'connections', 'settings']) {
   elements['show-' + name].addEventListener('click', () => navigate(name));
@@ -620,7 +751,7 @@ for (const section of settingsSections) {
   elements['settings-' + section].addEventListener('click', () => {
     settingsSection = section;
     elements['page-content'].scrollTop = 0;
-    if (section === 'storage') void storage.load();
+    if (section === 'storage') reloadStorageSettings();
     else void recovery.load();
   });
 }
@@ -649,23 +780,47 @@ elements['clone-repository'].addEventListener('click', () => {
   if (storage.state.status?.kind === 'verified' && !storage.state.readFailed) clones.open();
   else openSettings('storage');
 });
-elements['choose-storage'].addEventListener('click', storage.choose);
-elements['recheck-storage'].addEventListener('click', storage.load);
-elements['review-storage-backup'].addEventListener('click', () => void driftReview.backup('storage'));
+function reloadStorageSettings() {
+  void Promise.all([storage.load(), workspaceRoot.load()]);
+}
+
+function openBackupReview(scope, repositoryId) {
+  if (!folderReviewBusy()) void driftReview.backup(scope, repositoryId);
+}
+
+for (const controls of [storageControls, workspaceRootControls]) {
+  const { setting } = controls;
+  const choose = elements[controls.choose];
+  choose.addEventListener('click', async () => {
+    if (choose.disabled || folderReviewBusy()) return;
+    await setting.choose();
+    if (!setting.state.review) void restoreActionFocus(choose);
+  });
+  elements[controls.recheck].addEventListener('click', () => {
+    if (folderReviewBusy()) return;
+    if ([storage, workspaceRoot].some(({ state }) => canReviewRegistryBackup(state.readErrorCode))) {
+      reloadStorageSettings();
+    } else {
+      void setting.load();
+    }
+  });
+  elements[controls.confirm].addEventListener('click', setting.confirm);
+  elements[controls.cancel].addEventListener('click', setting.cancel);
+  elements[controls.dialog].addEventListener('cancel', event => {
+    event.preventDefault();
+    void setting.cancel();
+  });
+}
+
+elements['review-storage-backup'].addEventListener('click', () => openBackupReview('storage'));
 for (const id of ['review-workspace-registry-backup', 'review-storage-registry-backup']) {
-  elements[id].addEventListener('click', () => void driftReview.backup('registry'));
+  elements[id].addEventListener('click', () => openBackupReview('registry'));
 }
 function recheckRepositories() {
   void Promise.all([loadRepositoryLibrary(), storage.load()]);
 }
 elements['recheck-repositories'].addEventListener('click', recheckRepositories);
 elements['retry-repositories'].addEventListener('click', recheckRepositories);
-elements['confirm-storage'].addEventListener('click', storage.confirm);
-elements['cancel-storage'].addEventListener('click', storage.cancel);
-storageDialog.addEventListener('cancel', event => {
-  event.preventDefault();
-  void storage.cancel();
-});
 for (const mode of ['grid', 'list']) {
   elements['layout-' + mode].addEventListener('click', () => {
     layout = mode;
@@ -709,6 +864,43 @@ document.addEventListener('keydown', event => {
   }
 });
 elements['choose-folder'].addEventListener('click', session.choose);
+elements['add-workspace'].addEventListener('click', session.openNamedCreation);
+elements['named-workspace-form'].addEventListener('submit', event => {
+  event.preventDefault();
+  void session.createNamedWorkspace(elements['workspace-name'].value);
+});
+elements['cancel-named-workspace'].addEventListener('click', session.cancelNamedCreation);
+namedDialog.addEventListener('cancel', event => {
+  event.preventDefault();
+  session.cancelNamedCreation();
+});
+elements['recheck-named-workspace-root'].addEventListener('click', () => {
+  void session.checkNamedRoot();
+  elements['workspace-name'].focus();
+});
+elements['open-workspace-root-settings'].addEventListener('click', () => {
+  if (session.cancelNamedCreation()) {
+    openSettings('storage');
+    elements['workspace-root-title'].focus();
+  }
+});
+elements['register-created-workspace'].addEventListener('click', async () => {
+  if (!session.cancelNamedCreation()) return;
+  await session.choose();
+  if (visibleView === 'workspaces' && !session.state.review && session.state.creationRecovery) {
+    elements['workspace-creation-recovery-detail'].focus();
+  }
+});
+elements['refresh-workspace-library'].addEventListener('click', () => {
+  if (!session.cancelNamedCreation()) return;
+  search.value = '';
+  void session.loadWorkspaces();
+  elements['workspace-creation-recovery-detail'].focus();
+});
+elements['dismiss-creation-recovery'].addEventListener('click', () => {
+  session.dismissCreationRecovery();
+  elements['workspaces-title'].focus();
+});
 elements['retry-workspaces'].addEventListener('click', session.loadWorkspaces);
 for (const tab of ['worktrees-tab', 'pr-tab']) {
   elements[tab].addEventListener('click', () => {
@@ -730,7 +922,7 @@ elements['show-attention'].addEventListener('click', () => {
 });
 async function cancelReview() {
   await session.cancelCreation();
-  if (!dialog.open && !elements['choose-folder'].disabled) elements['choose-folder'].focus();
+  if (!dialog.open) void restoreActionFocus(elements['choose-folder']);
 }
 
 elements['cancel-create'].addEventListener('click', cancelReview);

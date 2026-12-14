@@ -9,6 +9,7 @@ use serde::Serialize;
 #[serde(rename_all = "snake_case")]
 pub enum PathAsset {
     Workspace,
+    WorkspaceRoot,
     Storage,
     Bare,
     Checkout,
