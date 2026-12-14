@@ -779,7 +779,8 @@ async function run() {
   click('connection-submit');
   await until(()=>!connectionDialog.open && connections[0]?.id === bitbucketId, 'retry in the same dialog saves the Bitbucket connection');
   const bitbucketRow = by('connection-rows').querySelector(`[data-connection="${bitbucketId}"]`);
-  check(bitbucketRow?.textContent.includes(bitbucketInstallation) && by('connection-result').textContent === 'Connection verified and saved.' &&
+  check(bitbucketRow?.querySelector('.connection-info > code')?.textContent === bitbucketInstallation &&
+    by('connection-result').textContent === 'Connection verified and saved.' &&
     connectionError.hidden, 'a successful retry renders the corrected connection and clears the error');
   [...bitbucketRow.querySelectorAll('button')].find(button=>button.textContent === 'Remove').click();
   click('confirm-remove-connection');
