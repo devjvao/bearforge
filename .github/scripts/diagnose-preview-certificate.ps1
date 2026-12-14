@@ -15,7 +15,8 @@ $compiler = "$env:windir/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 & $compiler /nologo /target:exe "/out:$binary" $source
 Assert-ExitCode 'Build test executable' $LASTEXITCODE
 $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
-$signTool = Get-ChildItem $sdk -Directory | Sort-Object { [version]$_.Name } -Descending |
+$signTool = Get-ChildItem $sdk -Directory | Where-Object Name -Match '\A\d+\.\d+\.\d+\.\d+\z' |
+    Sort-Object { [version]$_.Name } -Descending |
     ForEach-Object { Join-Path $_.FullName 'x64/signtool.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
 
 $identity = $null
