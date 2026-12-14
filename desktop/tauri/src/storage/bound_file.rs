@@ -249,6 +249,13 @@ impl<'a> StagedFile<'a> {
         &mut self.file
     }
 
+    #[cfg(windows)]
+    pub(crate) fn verify_delete_access(&self) -> io::Result<()> {
+        let identity = super::opened_file_identity(&self.file)?;
+        super::windows::open_owned_regular_file_for_delete(self.directory, &self.name, &identity)
+            .map(drop)
+    }
+
     pub(crate) fn publish(
         self,
         destination: &OpenDirectory,

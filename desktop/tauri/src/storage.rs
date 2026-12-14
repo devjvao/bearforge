@@ -358,12 +358,24 @@ pub(crate) fn is_link(metadata: &Metadata) -> bool {
 }
 
 pub(crate) fn ensure_state_directory(path: &Path) -> io::Result<()> {
+    ensure_directory(path, |path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(path)
+        }
+        #[cfg(not(unix))]
+        fs::create_dir(path)
+    })
+}
+
+fn ensure_directory(path: &Path, create: fn(&Path) -> io::Result<()>) -> io::Result<()> {
     match check_directory_chain(path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let parent = path.parent().ok_or(e)?;
-            ensure_state_directory(parent)?;
-            match fs::create_dir(path) {
+            ensure_directory(parent, |path| fs::create_dir(path))?;
+            match create(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),

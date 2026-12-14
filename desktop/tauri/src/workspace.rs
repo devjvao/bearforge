@@ -151,6 +151,18 @@ impl WorkspaceStore {
         &self.data_dir
     }
 
+    /// Give a new data directory private permissions before the Linux webview uses it.
+    #[cfg(target_os = "linux")]
+    pub fn prepare_data_directory(&self) -> io::Result<()> {
+        match fs::symlink_metadata(&self.data_dir) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                storage::ensure_state_directory(&self.data_dir)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn list_repositories(&self) -> Result<Vec<RepositoryListEntry>, WorkspaceError> {
         let registry = Registry::read(&self.data_dir)?;
         let storage = registry.bare_storage.as_ref().map(|saved| saved.observe());

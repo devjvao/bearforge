@@ -675,7 +675,7 @@ async fn scan_path_advisories(
 }
 
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_local_data_dir()?;
@@ -774,8 +774,15 @@ fn main() {
             desktop_pull_requests::inspect_workspace_pull_requests,
             desktop_pull_requests::open_pull_request
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("failed to start the Bearforge desktop app");
+    #[cfg(target_os = "linux")]
+    if let Ok(data_dir) = app.path().app_local_data_dir() {
+        // Webview startup otherwise creates this with the ambient umask.
+        // Keep the existing startup and diagnostic paths available on error.
+        let _ = WorkspaceStore::new(data_dir).prepare_data_directory();
+    }
+    app.run(|_, _| {});
 }
 
 #[cfg(test)]

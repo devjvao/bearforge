@@ -244,6 +244,14 @@ pub(crate) fn remove_owned_regular_file(
     name: &OsStr,
     expected: &DirectoryIdentity,
 ) -> io::Result<()> {
+    delete_checked_handle(&open_owned_regular_file_for_delete(parent, name, expected)?)
+}
+
+pub(super) fn open_owned_regular_file_for_delete(
+    parent: &OpenDirectory,
+    name: &OsStr,
+    expected: &DirectoryIdentity,
+) -> io::Result<File> {
     super::require_leaf(name)?;
     parent.verify_location()?;
     let file = OpenOptions::new()
@@ -256,7 +264,7 @@ pub(crate) fn remove_owned_regular_file(
         return Err(io::Error::other("the verified file was replaced"));
     }
     parent.verify_location()?;
-    delete_checked_handle(&file)
+    Ok(file)
 }
 
 fn delete_checked_handle(file: &File) -> io::Result<()> {

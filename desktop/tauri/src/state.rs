@@ -459,7 +459,12 @@ impl Registry {
         data: &storage::OpenDirectory,
         verify_folder: impl FnOnce() -> Result<Guard, WorkspaceError>,
     ) -> Result<(), WorkspaceError> {
-        self.publish_open_rechecked(data, verify_folder, || Ok(()))
+        self.publish_with_sync(
+            data,
+            verify_folder,
+            None::<fn() -> Result<(), WorkspaceError>>,
+            storage::OpenDirectory::sync_entries,
+        )
     }
 
     pub(crate) fn publish_open_rechecked<Guard>(
@@ -471,7 +476,7 @@ impl Registry {
         self.publish_with_sync(
             data,
             verify_folder,
-            before_replace,
+            Some(before_replace),
             storage::OpenDirectory::sync_entries,
         )
     }
@@ -480,7 +485,7 @@ impl Registry {
         &self,
         data: &storage::OpenDirectory,
         verify_folder: impl FnOnce() -> Result<Guard, WorkspaceError>,
-        before_replace: impl FnOnce() -> Result<(), WorkspaceError>,
+        before_replace: Option<impl FnOnce() -> Result<(), WorkspaceError>>,
         sync: impl FnOnce(&storage::OpenDirectory) -> io::Result<()>,
     ) -> Result<(), WorkspaceError> {
         let bytes = self.encoded()?;
@@ -490,24 +495,27 @@ impl Registry {
         staged.file_mut().sync_all().map_err(storage_error)?;
         // Keep verified checkout handles alive through publication and sync.
         let _verified = verify_folder()?;
-        let first_marker = record_initialization(data).map_err(storage_error)?;
+        let first_marker =
+            record_initialization(data, before_replace.is_some()).map_err(storage_error)?;
         staged.publish_when(
             data,
             OsStr::new(STATE_FILE),
             false,
             || {
-                before_replace().map_err(|refusal| {
-                    // The callback refused before replacement ran. Only this first
-                    // attempt's marker can be rolled back.
-                    if let Some(marker) = first_marker
-                        && let Err(error) = undo_first_initialization(data, marker)
-                    {
-                        return storage_error(io::Error::other(format!(
-                            "{refusal} Could not undo the initialization marker ({error})."
-                        )));
-                    }
-                    refusal
-                })
+                before_replace
+                    .map_or(Ok(()), |check| check())
+                    .map_err(|refusal| {
+                        // The callback refused before replacement ran. Only this first
+                        // attempt's marker can be rolled back.
+                        if let Some(marker) = first_marker
+                            && let Err(error) = undo_first_initialization(data, marker)
+                        {
+                            return storage_error(io::Error::other(format!(
+                                "{refusal} Could not undo the initialization marker ({error})."
+                            )));
+                        }
+                        refusal
+                    })
             },
             storage_error,
         )?;
@@ -515,20 +523,45 @@ impl Registry {
     }
 }
 
-fn record_initialization(data: &storage::OpenDirectory) -> io::Result<Option<File>> {
+struct FirstMarker {
+    file: File,
+    #[cfg(windows)]
+    parent_flush: File,
+}
+
+fn record_initialization(
+    data: &storage::OpenDirectory,
+    may_refuse_replacement: bool,
+) -> io::Result<Option<FirstMarker>> {
     data.verify_location()?;
     let name = OsStr::new(INITIALIZED_FILE);
     let first_marker = match data.open_regular_file(name) {
         Ok(_) => None,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let first_write = !data.has_entry(OsStr::new(STATE_FILE))?;
+            let needs_rollback =
+                may_refuse_replacement && !data.has_entry(OsStr::new(STATE_FILE))?;
+            #[cfg(unix)]
+            if needs_rollback && !data.owner_controls_names()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "The first save requires an application data folder whose entries Bearforge can protect from replacement by other users.",
+                ));
+            }
             let mut marker = storage::bound_file::StagedFile::new(data)?;
             marker.file_mut().sync_all()?;
-            // Keep the new marker's handle through a deterministic refusal so
-            // a replacement cannot be mistaken for a reused inode or file ID.
-            let retained = first_write
-                .then(|| marker.file_mut().try_clone())
-                .transpose()?;
+            let retained = if needs_rollback {
+                #[cfg(windows)]
+                marker.verify_delete_access()?;
+                // Keep the new marker's handle through a deterministic refusal
+                // so it cannot be confused with a reused inode or file ID.
+                Some(FirstMarker {
+                    file: marker.file_mut().try_clone()?,
+                    #[cfg(windows)]
+                    parent_flush: data.open_flush_handle()?,
+                })
+            } else {
+                None
+            };
             marker.publish(data, name, true)?;
             retained
         }
@@ -540,13 +573,16 @@ fn record_initialization(data: &storage::OpenDirectory) -> io::Result<Option<Fil
     Ok(first_marker)
 }
 
-fn undo_first_initialization(data: &storage::OpenDirectory, original: File) -> io::Result<()> {
+fn undo_first_initialization(
+    data: &storage::OpenDirectory,
+    original: FirstMarker,
+) -> io::Result<()> {
     data.verify_location()?;
     if data.has_entry(OsStr::new(STATE_FILE))? {
         return Err(io::Error::other("a registry already exists"));
     }
     let name = OsStr::new(INITIALIZED_FILE);
-    let expected = storage::opened_file_identity(&original)?;
+    let expected = storage::opened_file_identity(&original.file)?;
     #[cfg(unix)]
     let removed = (|| {
         let marker = data.open_regular_file(name)?;
@@ -558,7 +594,7 @@ fn undo_first_initialization(data: &storage::OpenDirectory, original: File) -> i
     })();
     #[cfg(windows)]
     let removed = storage::remove_owned_regular_file(data, name, &expected);
-    drop(original);
+    drop(original.file);
     match removed {
         Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -568,7 +604,7 @@ fn undo_first_initialization(data: &storage::OpenDirectory, original: File) -> i
     #[cfg(unix)]
     return data.sync_entries();
     #[cfg(windows)]
-    data.open_flush_handle()?.sync_all()
+    original.parent_flush.sync_all()
 }
 
 fn read_registry_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -798,6 +834,62 @@ mod publication_tests {
         assert!(path.join(STATE_FILE).is_file());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_new_app_data_directory_is_private_and_existing_modes_are_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().canonicalize().unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o775)).unwrap();
+        let path = parent.join("app-data");
+        storage::ensure_state_directory(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+        storage::ensure_state_directory(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_rechecked_publication_refuses_shared_app_data_before_marking_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+        let data = storage::open_directory(&path).unwrap();
+        let registry = Registry::default();
+
+        let error = registry
+            .publish_open_rechecked(
+                &data,
+                || Ok(()),
+                || panic!("the replacement hook requires a recoverable first write"),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "registry_io");
+        assert!(error.to_string().contains("The first save requires"));
+        assert!(Registry::read_with_revision(&path).unwrap().1.is_empty());
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+
+        registry.publish_open(&data, || Ok(())).unwrap();
+        let (_, revision) = Registry::read_with_revision(&path).unwrap();
+        assert!(!revision.is_empty());
+        assert!(path.join(INITIALIZED_FILE).is_file());
+    }
+
     #[test]
     fn refusal_does_not_remove_a_substituted_initialization_marker() {
         let fixture = tempfile::tempdir().unwrap();
@@ -838,7 +930,7 @@ mod publication_tests {
             .publish_with_sync(
                 &data,
                 || Ok(()),
-                || Ok(()),
+                Some(|| Ok(())),
                 |dir| {
                     assert_eq!(dir.path, path);
                     assert!(dir.path.join(STATE_FILE).is_file());
