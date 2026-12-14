@@ -271,8 +271,8 @@ fn an_unrepresentable_native_root_is_rejected_before_review() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let store = WorkspaceStore::new(base.join("app"));
+    // Review rejects the path before touching the filesystem, which may also reject these bytes.
     let path = base.join(OsStr::from_bytes(b"workspace-\xff"));
-    fs::create_dir(&path).unwrap();
     let error = store.review_workspace_root(&path).unwrap_err();
     assert_eq!(error.code(), "workspace_root_unrepresentable");
     assert!(error.issue().is_none());

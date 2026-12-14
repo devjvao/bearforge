@@ -878,7 +878,6 @@ mod tests {
         let base = fixture.path().canonicalize().unwrap();
         let root = base.join(OsStr::from_bytes(b"root-\xff"));
         let store = WorkspaceStore::new(base.join("app"));
-        std::fs::create_dir(&root).unwrap();
         let refused = workspace_root_error(store.review_workspace_root(&root).unwrap_err()).0;
         assert_eq!(refused["code"], "workspace_root_unrepresentable");
         assert!(!store.data_dir().exists());
