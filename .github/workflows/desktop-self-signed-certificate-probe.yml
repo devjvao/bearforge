@@ -1,0 +1,20 @@
+name: Desktop preview certificate probe
+
+on:
+  push:
+    branches: [ci/desktop-preview-cert-probe-20261214-f2caba]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Sign and verify an isolated fixture with a disposable certificate
+        shell: pwsh
+        run: ./.github/scripts/diagnose-preview-certificate.ps1
