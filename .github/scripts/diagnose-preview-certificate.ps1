@@ -38,12 +38,12 @@ try {
     Write-Host 'Reading and pinning the certificate'
     $identity = Read-DesktopSigningIdentity
     Write-Host 'Importing the certificate and trust'
-    $session = New-DesktopSigningSigningSession $identity (Join-Path $scratch 'probe.cer')
+    $session = New-DesktopSigningSession $identity (Join-Path $scratch 'probe.cer')
     Write-Host 'Signing fixture PE'
     & $signTool sign /fd SHA256 /s My /sha1 $identity.Thumbprint $binary
     Assert-ExitCode 'Sign PE' $LASTEXITCODE
     Write-Host 'Removing the private signing key'
-    Remove-DesktopSigningSigningKey $session
+    Remove-DesktopSigningKey $session
     if (Test-Path -LiteralPath "Cert:/CurrentUser/My/$($identity.Thumbprint)") { throw 'Signing key still present.' }
     Write-Host 'Verifying signature on the fixture after private key removal'
     & $signTool verify /pa /v $binary
@@ -53,7 +53,7 @@ try {
         throw 'Windows did not verify the pinned embedded signature.'
     }
 } finally {
-    if ($null -ne $session) { Remove-DesktopSigningSigningSession $session }
+    if ($null -ne $session) { Remove-DesktopSigningSession $session }
     if ($null -ne $identity) { Clear-DesktopSigningIdentity $identity }
 }
 if (Test-Path -LiteralPath "Cert:/LocalMachine/Root/$($identity.Thumbprint)") { throw 'Runner still trusts the probe certificate.' }
