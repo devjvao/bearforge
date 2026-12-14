@@ -1,6 +1,6 @@
 use super::{
     GitCredential, Provider,
-    http::{Response, Transport},
+    http::{RequestPurpose, Response, Transport},
 };
 use serde_json::Value;
 use std::{
@@ -121,6 +121,26 @@ fn cloud_number(page: &Value, key: &str, minimum: u64) -> Result<Option<u64>, St
     }
 }
 
+pub(super) fn bitbucket_page(
+    page: &Value,
+    current_start: u64,
+) -> Result<(&[Value], Option<u64>), String> {
+    let values = page["values"]
+        .as_array()
+        .ok_or("Invalid provider collection.")?;
+    let next_start = if page["isLastPage"].as_bool().ok_or(INVALID)? {
+        None
+    } else {
+        Some(
+            page["nextPageStart"]
+                .as_u64()
+                .filter(|start| *start > current_start)
+                .ok_or(INVALID)?,
+        )
+    };
+    Ok((values, next_start))
+}
+
 pub(super) fn collect_pages(
     provider: Provider,
     first: Url,
@@ -140,13 +160,28 @@ pub(super) fn collect_pages(
         if !seen.insert(url.to_string()) {
             return Err(INVALID.into());
         }
-        let Response { body, link } = io.get(&url, auth)?;
+        let Response { body, link, .. } = io.get(&url, auth, RequestPurpose::Read)?;
         let v: Value = serde_json::from_slice(&body).map_err(|_| "Invalid provider response.")?;
-        let entries = match provider {
-            Provider::Github => v.as_array(),
-            _ => v["values"].as_array(),
-        }
-        .ok_or("Invalid provider collection.")?;
+        let (entries, bitbucket_next) = match provider {
+            Provider::BitbucketServer => {
+                let start = query(&url)?
+                    .get("start")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                bitbucket_page(&v, start)?
+            }
+            Provider::Github | Provider::BitbucketCloud => {
+                let collection = if provider == Provider::Github {
+                    &v
+                } else {
+                    &v["values"]
+                };
+                let entries = collection
+                    .as_array()
+                    .ok_or("Invalid provider collection.")?;
+                (entries.as_slice(), None)
+            }
+        };
         total += entries.len();
         if total > 10000 {
             return Err(LIMIT.into());
@@ -185,27 +220,16 @@ pub(super) fn collect_pages(
                     )?),
                 }
             }
-            Provider::BitbucketServer => {
-                if v["isLastPage"].as_bool().ok_or(INVALID)? {
-                    None
-                } else {
-                    let start = v["nextPageStart"].as_u64().ok_or(INVALID)?;
-                    if start
-                        <= query(&url)?
-                            .get("start")
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(0)
-                    {
-                        return Err(INVALID.into());
-                    }
+            Provider::BitbucketServer => bitbucket_next
+                .map(|start| {
                     let mut n = first.clone();
                     let mut q = query(&first)?;
                     q.insert("start".into(), start.to_string());
                     n.set_query(None);
                     n.query_pairs_mut().extend_pairs(q);
-                    Some(n)
-                }
-            }
+                    Ok::<_, String>(n)
+                })
+                .transpose()?,
         };
         match next {
             Some(n) => url = n,

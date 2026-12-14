@@ -7,7 +7,7 @@
   --text: #faf6f1;
   --muted: #b9b3b0;
   --border: #ffffff20;
-  --control-border: #ffffff42;
+  --control-border: #ffffff66;
   --primary: #ff9466;
   --on-primary: #24150e;
   --primary-hover: #ffab86;
@@ -214,7 +214,6 @@ svg.i { flex: none; vertical-align: middle; }
 .catalog-name { font-weight: 600; min-width: 0; }
 .catalog-usage { margin-inline-start: auto; color: var(--muted); font-size: 12px; }
 .catalog-filter { display: grid; gap: 6px; padding: 10px var(--panel-padding); }
-.catalog-filter input { min-width: 0; width: 100%; }
 .catalog-workspaces { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 0; padding: 0; list-style: none; }
 .catalog-workspaces a { color: var(--text); text-underline-offset: 3px; }
 
@@ -340,6 +339,7 @@ dialog {
 .operation-fields, .operation-summary { margin: 14px 0; }
 .operation-fields label { font-weight: 600; }
 .operation-fields label:not(:first-child) { margin-top: 6px; }
+.catalog-filter input,
 .operation-fields :is(input, select) { color: var(--text); font: inherit; width: 100%; min-width: 0; padding: 7px 10px; background: var(--canvas); border: 1px solid var(--control-border); border-radius: var(--radius); }
 .operation-fields :is(input, select):disabled { opacity: .65; }
 @media (forced-colors: none) {

@@ -5,6 +5,9 @@ const connections = [];
 const calls = [];
 let layoutResponses;
 const storageLimitation = 'Saved connections require Windows Credential Manager. This platform does not support saving connections.';
+const wrongBitbucketContext = 'The Bitbucket repository API returned HTTP 404. Check the HTTPS installation URL and its context path.';
+const bitbucketInstallation = 'https://bitbucket.example/bitbucket';
+const bitbucketId = 'bitbucket-server';
 let credentialStorageLimitation = null;
 const workspaces = [{id:'alpha',name:'Alpha',folder:'D:/work/alpha',worktreeCount:1},
   {id:'beta',name:'Beta',folder:'D:/work/beta',worktreeCount:0}];
@@ -304,9 +307,21 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
     }
     case 'save_connection': {
       const {token,...record}=args.input;
-      if (token !== 'fixture-token' || document.querySelector('#connection-token').value !== '') throw Error('Credential was retained');
+      check(by('connection-token').value === '', 'The form clears the submitted token');
+      if (record.provider === 'bitbucket-server') {
+        check(record.name === 'Team' && record.username === 'fixture' && record.workspace === '', 'Server sends the connection name and username');
+        if (record.installation === 'https://bitbucket.example/wrong' && token === 'fixture-token') throw wrongBitbucketContext;
+        check(record.installation === bitbucketInstallation && token === 'bitbucket-retry-token', 'Server receives the corrected URL and re-entered token');
+        const item = {...record,id:bitbucketId,account:'fixture',gitRepositories:[]};
+        connections.push(item); return item;
+      }
+      check(token === 'fixture-token', 'The submitted token reached the expected provider');
       const item={...record,id:['auth','other','enterprise'][connections.length],account:'fixture',gitRepositories:[]};
       connections.push(item); return item;
+    }
+    case 'remove_connection': {
+      check(args.connectionId === bitbucketId && connections.length === 1 && connections[0].id === bitbucketId, 'Cleanup removes the disposable Bitbucket connection');
+      connections.pop(); return;
     }
     case 'replace_connection_token': {
       if (args.connectionId !== connections[0].id || args.token !== 'replacement-token' || by('replace-token-value').value !== '') {
@@ -729,9 +744,49 @@ async function run() {
   set('connection-name','Team'); set('connection-token','cleared');
   set('connection-provider','bitbucket-cloud','change');
   check(!by('connection-workspace-field').hidden && by('connection-token').value === '','provider form switch');
+  check(by('connection-installation-hint').hidden && by('connection-token-hint').hidden, 'Cloud excludes Server guidance');
   set('connection-provider','bitbucket-server','change');
   check(by('connection-workspace-field').hidden && !by('connection-installation-field').hidden,'server form');
-  set('connection-provider','github','change'); set('connection-token','fixture-token'); click('connection-submit');
+  check(by('connection-installation-hint').checkVisibility() && by('connection-installation-hint').textContent.includes('context path') &&
+    by('connection-installation').getAttribute('aria-describedby') === 'connection-installation-hint', 'Server installation guidance describes its input');
+  check(by('connection-username-caption').textContent === 'Bitbucket username' && by('connection-token-hint').checkVisibility() &&
+    by('connection-token-hint').textContent.includes('personal HTTP access token') &&
+    by('connection-token').getAttribute('aria-describedby') === 'connection-token-hint', 'Server account and token guidance describes the expected credentials');
+  for (const provider of ['bitbucket-cloud','github']) {
+    set('connection-provider',provider,'change');
+    check(by('connection-installation-hint').hidden && by('connection-token-hint').hidden &&
+      !by('connection-installation').hasAttribute('aria-describedby') && !by('connection-token').hasAttribute('aria-describedby'),
+    `${provider} clears the Server guidance and both input descriptions`);
+    set('connection-provider','bitbucket-server','change');
+  }
+  set('connection-installation','https://bitbucket.example/wrong'); set('connection-username','fixture'); set('connection-token','fixture-token');
+  const connectionDialog = by('connection-dialog');
+  const connectionSubmit = by('connection-submit');
+  connectionSubmit.focus();
+  check(document.activeElement === connectionSubmit && connectionSubmit.getBoundingClientRect().bottom <= innerHeight, 'Server verify remains reachable');
+  click('connection-submit');
+  const connectionError = by('connection-error');
+  await until(()=>connectionError.textContent === wrongBitbucketContext, 'Server verification diagnostic');
+  check(connectionDialog.open && by('connection-token').value === '' &&
+    document.activeElement === by('connection-token') && connections.length === 0, 'a stage diagnostic leaves the form ready to retry without the token');
+  connectionError.scrollIntoView({block:'nearest',behavior:'instant'});
+  const alertBounds = connectionError.getBoundingClientRect();
+  const alertCenterX = (alertBounds.left + alertBounds.right) / 2;
+  check(alertBounds.top >= 0 && alertBounds.bottom <= innerHeight &&
+    [alertBounds.top + 1, alertBounds.bottom - 1].every(y => connectionError.contains(document.elementFromPoint(alertCenterX, y))),
+  'the entire Server diagnostic can be scrolled into the viewport and is free of clipping');
+  set('connection-installation',bitbucketInstallation); set('connection-token','bitbucket-retry-token');
+  click('connection-submit');
+  await until(()=>!connectionDialog.open && connections[0]?.id === bitbucketId, 'retry in the same dialog saves the Bitbucket connection');
+  const bitbucketRow = by('connection-rows').querySelector(`[data-connection="${bitbucketId}"]`);
+  check(bitbucketRow?.querySelector('.connection-info > code')?.textContent === bitbucketInstallation &&
+    by('connection-result').textContent === 'Connection verified and saved.' &&
+    connectionError.hidden, 'a successful retry renders the corrected connection and clears the error');
+  [...bitbucketRow.querySelectorAll('button')].find(button=>button.textContent === 'Remove').click();
+  click('confirm-remove-connection');
+  await until(()=>!by('remove-connection-dialog').open && connections.length === 0, 'remove the disposable Bitbucket connection');
+  click('add-connection'); await until(()=>connectionDialog.open,'GitHub token entry');
+  set('connection-name','Team'); set('connection-token','fixture-token'); click('connection-submit');
   await until(()=>!by('connection-dialog').open && connections.length===1,'save connection');
   click('dismiss-connection');
   check(!by('connection-result').checkVisibility() && by('connection-rows').children.length===1,'dismiss connection notification and retain saved connection');

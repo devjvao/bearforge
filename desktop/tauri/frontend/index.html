@@ -416,10 +416,12 @@
             <label for="connection-provider">Provider</label>
             <select id="connection-provider"><option value="github">GitHub</option><option value="bitbucket-cloud">Bitbucket Cloud</option><option value="bitbucket-server">Bitbucket Server / Data Center</option></select>
             <label id="connection-installation-field">Installation URL<input id="connection-installation" type="url" value="https://github.com" spellcheck="false" required></label>
+            <p id="connection-installation-hint" class="subtle" hidden>Enter the HTTPS base URL with its context path if configured, as in <code>https://git.example.org/bitbucket</code>.</p>
             <label id="connection-workspace-field" hidden>Workspace slug<input id="connection-workspace" spellcheck="false" required disabled></label>
-            <label id="connection-username-field" hidden><span id="connection-username-caption">Git username</span><input id="connection-username" required disabled></label>
+            <label id="connection-username-field" hidden><span id="connection-username-caption">Bitbucket username</span><input id="connection-username" required disabled></label>
             <label for="connection-token" id="connection-token-caption">Personal access token</label>
             <input id="connection-token" type="password" autocomplete="new-password" spellcheck="false" required>
+            <p id="connection-token-hint" class="subtle" hidden>Use a personal HTTP access token from your Bitbucket account with repository read access.</p>
             <p class="subtle">The token is saved in your system credential store. Grant Git access separately for each repository.</p>
           </fieldset>
           <p id="connection-error" class="notice" role="alert" hidden></p>

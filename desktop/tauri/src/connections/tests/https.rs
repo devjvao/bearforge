@@ -1,9 +1,10 @@
 use super::*;
+use http::RequestPurpose;
 use rcgen::generate_simple_self_signed;
 use rustls::{ServerConfig, ServerConnection, StreamOwned, pki_types::PrivatePkcs8KeyDer};
 use std::{
     io::{BufRead, BufReader, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{
         Arc, Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -12,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+mod bitbucket_server;
+
 struct Server {
     url: Url,
     ca: reqwest::Certificate,
@@ -19,8 +22,16 @@ struct Server {
     done: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
+type TlsStream = StreamOwned<ServerConnection, TcpStream>;
+
 impl Server {
-    fn new(handler: impl Fn(&str) -> String + Send + 'static) -> Self {
+    fn new<Wire: AsRef<[u8]>>(handler: impl Fn(&str) -> Wire + Send + 'static) -> Self {
+        Self::with_stream(move |request, stream| {
+            stream.write_all(handler(request).as_ref()).unwrap();
+        })
+    }
+
+    fn with_stream(handler: impl Fn(&str, &mut TlsStream) + Send + 'static) -> Self {
         let cert = generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let ca = reqwest::Certificate::from_der(cert.cert.der()).unwrap();
         let config = ServerConfig::builder()
@@ -64,7 +75,7 @@ impl Server {
                     request.push_str(&line)
                 }
                 count.fetch_add(1, Ordering::SeqCst);
-                stream.write_all(handler(&request).as_bytes()).unwrap();
+                handler(&request, &mut stream);
                 stream.flush().unwrap();
             }
         });
@@ -76,13 +87,15 @@ impl Server {
             worker: Some(worker),
         }
     }
-    fn client(&self) -> reqwest::blocking::Client {
+    fn client_builder(&self) -> reqwest::blocking::ClientBuilder {
         http::client_builder()
             .no_proxy()
             .tls_built_in_root_certs(false)
             .add_root_certificate(self.ca.clone())
-            .build()
-            .unwrap()
+    }
+
+    fn client(&self) -> reqwest::blocking::Client {
+        self.client_builder().build().unwrap()
     }
 }
 impl Drop for Server {
@@ -119,9 +132,11 @@ fn redirect_is_reported_without_target_or_credential_and_never_followed() {
         &redirect.url,
         &github().api_credential("test-secret"),
         None,
+        RequestPurpose::Read,
     )
     .err()
-    .unwrap();
+    .unwrap()
+    .to_string();
     assert!(result.contains("redirect"));
     for sensitive in ["test-secret", "private-target", "sensitive upstream body"] {
         assert!(!result.contains(sensitive));
@@ -152,9 +167,11 @@ fn concurrent_authenticated_requests_share_secondary_rate_limit_cooldown() {
                     &server.url,
                     &github().api_credential("test-secret"),
                     None,
+                    RequestPurpose::Read,
                 )
                 .err()
                 .unwrap()
+                .to_string()
             }));
         }
         barrier.wait();
@@ -166,39 +183,15 @@ fn concurrent_authenticated_requests_share_secondary_rate_limit_cooldown() {
 }
 struct TlsClient<'a>(reqwest::blocking::Client, Option<&'a AtomicBool>);
 impl Transport for TlsClient<'_> {
-    fn get(&self, u: &Url, auth: &GitCredential) -> Result<Response, String> {
-        http::request(&self.0, u, auth, self.1)
+    fn get(
+        &self,
+        u: &Url,
+        auth: &GitCredential,
+        purpose: RequestPurpose,
+    ) -> Result<Response, http::RequestError> {
+        http::request(&self.0, u, auth, self.1, purpose)
     }
 }
-#[test]
-fn dc_requires_authenticated_named_user_before_repository_access() {
-    let server = Server::new(|request| {
-        let expected = GitCredential::basic("fixture", "fake");
-        assert!(request.to_ascii_lowercase().contains(
-            &format!("authorization: {}", expected.authorization()).to_ascii_lowercase()
-        ));
-        if request.starts_with("GET /stash/plugins/servlet/applinks/whoami ") {
-            return reply("200 OK", "", "fixture");
-        }
-        assert!(request.starts_with("GET /stash/rest/api/1.0/repos?"));
-        reply("200 OK", "", r#"{"values":[]}"#)
-    });
-    let mut c = github();
-    c.provider = Provider::BitbucketServer;
-    c.username = "fixture".into();
-    c.installation = server.url.join("stash").unwrap().to_string();
-    assert_eq!(
-        http::verify_identity(&c, "fake", &TlsClient(server.client(), None))
-            .unwrap()
-            .account,
-        "fixture"
-    );
-    assert_eq!(server.hits.load(Ordering::SeqCst), 2);
-    let io = Fixture::new(&[("anonymous", None)]);
-    assert!(http::verify_identity(&c, "fake", &io).is_err());
-    assert_eq!(io.seen.lock().unwrap().len(), 1);
-}
-
 #[test]
 fn cancelled_pr_inspection_does_not_send_a_second_page() {
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -240,9 +233,10 @@ fn http_date_retry_after_holds_future_requests() {
     });
     let client = server.client();
     let auth = github().api_credential("fixture");
-    let error = http::request(&client, &server.url, &auth, None)
+    let error = http::request(&client, &server.url, &auth, None, RequestPurpose::Read)
         .err()
-        .unwrap();
+        .unwrap()
+        .to_string();
     let delay: u64 = error
         .split("Retry in ")
         .nth(1)
@@ -253,7 +247,7 @@ fn http_date_retry_after_holds_future_requests() {
         .parse()
         .unwrap();
     assert!((540..=600).contains(&delay), "{error}");
-    assert!(http::request(&client, &server.url, &auth, None).is_err());
+    assert!(http::request(&client, &server.url, &auth, None, RequestPurpose::Read).is_err());
     assert_eq!(server.hits.load(Ordering::SeqCst), 1);
 }
 
@@ -274,12 +268,18 @@ fn successful_last_quota_request_returns_its_data_and_stops_the_next_request() {
     let client = server.client();
     let auth = github().api_credential("fixture");
     assert_eq!(
-        http::request(&client, &server.url, &auth, None)
+        http::request(&client, &server.url, &auth, None, RequestPurpose::Read)
             .unwrap()
             .body,
         b"[]"
     );
-    let next = http::request(&client, &server.url.join("another").unwrap(), &auth, None);
+    let next = http::request(
+        &client,
+        &server.url.join("another").unwrap(),
+        &auth,
+        None,
+        RequestPurpose::Read,
+    );
     assert!(
         next.is_err(),
         "another request was sent after exhausting the quota"

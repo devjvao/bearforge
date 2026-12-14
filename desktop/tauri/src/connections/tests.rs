@@ -24,7 +24,12 @@ impl Fixture {
     }
 }
 impl Transport for Fixture {
-    fn get(&self, u: &Url, _: &GitCredential) -> Result<Response, String> {
+    fn get(
+        &self,
+        u: &Url,
+        _: &GitCredential,
+        _: http::RequestPurpose,
+    ) -> Result<Response, http::RequestError> {
         self.seen.lock().unwrap().push(u.to_string());
         let (body, link) = self
             .responses
@@ -32,7 +37,11 @@ impl Transport for Fixture {
             .unwrap()
             .pop_front()
             .expect("unexpected request");
-        Ok(Response { body, link })
+        Ok(Response {
+            body,
+            link,
+            account_headers: Vec::new(),
+        })
     }
 }
 fn input(provider: Provider, installation: &str) -> NewConnection {
