@@ -1,3 +1,21 @@
+function rgbChannels(color) {
+  return color.match(/[\d.]+/g).map(Number);
+}
+
+function relativeLuminance(channels) {
+  const [red, green, blue] = channels.map(channel => {
+    const srgb = channel / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+}
+
+function contrastRatio(first, second) {
+  const firstLuminance = relativeLuminance(first);
+  const secondLuminance = relativeLuminance(second);
+  return (Math.max(firstLuminance, secondLuminance) + 0.05) / (Math.min(firstLuminance, secondLuminance) + 0.05);
+}
+
 // Exercise the rendered layouts with enough real application rows to require scrolling.
 export async function checkDesktopLayout({by, click, until, check, useResponses}) {
   const ids = Array.from({length:81}, (_, i) => 'repository-' + String(i).padStart(2,'0'));
@@ -75,6 +93,15 @@ export async function checkDesktopLayout({by, click, until, check, useResponses}
   for (const property of ['background-color', 'border-top', 'border-top-left-radius', 'padding-top', 'padding-inline-start']) {
     check(filterStyle.getPropertyValue(property) === searchStyle.getPropertyValue(property),
       'the repository filter uses the shared input ' + property);
+  }
+  const panelFill = rgbChannels(getComputedStyle(filter.closest('.panel')).backgroundColor);
+  const filterFill = rgbChannels(filterStyle.backgroundColor);
+  const [red, green, blue, alpha = 1] = rgbChannels(filterStyle.borderTopColor);
+  const borderBackground = filterStyle.backgroundClip === 'border-box' ? filterFill : panelFill;
+  const paintedBorder = [red, green, blue].map((channel, index) => channel * alpha + borderBackground[index] * (1 - alpha));
+  for (const [surface, color] of [['catalog panel', panelFill], ['filter fill', filterFill]]) {
+    const ratio = contrastRatio(paintedBorder, color);
+    check(ratio >= 3, 'the repository filter border has at least 3:1 contrast against the ' + surface + ' (' + ratio.toFixed(2) + ':1)');
   }
   check(filter.type === 'search' && filter.labels[0]?.textContent === 'Filter repositories',
     'the repository filter retains its search type and accessible label');
