@@ -1,49 +1,60 @@
-name: Release
+name: CLI Release
 on:
   push:
-    tags: ['v[0-9]*']
+    tags: ['v*']
 permissions:
   contents: read
+env:
+  RELEASE_KIND: cli
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  verify:
-    uses: ./.github/workflows/ci.yml
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+      tag: ${{ steps.tag.outputs.tag }}
+      desktop-version: ${{ steps.tag.outputs.desktop-version }}
+      make-latest: ${{ steps.tag.outputs.make-latest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate the release tag and its ancestry
+        id: tag
+        run: bash .github/scripts/release-preflight.sh
+
+  verify:
+    needs: preflight
+    uses: ./.github/workflows/ci.yml
+    with:
+      product: cli
+    permissions:
+      contents: read
+
   release:
-    needs: verify
+    needs: [preflight, verify]
     runs-on: macos-latest
     timeout-minutes: 30
     permissions:
       contents: write
       id-token: write
       attestations: write
-      artifact-metadata: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.preflight.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
           cache: true
-      - name: Require a merged, immutable version tag
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-          RELEASE_COMMIT: ${{ github.sha }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          git merge-base --is-ancestor "$RELEASE_COMMIT" origin/main
-          test "$(git rev-parse "$RELEASE_TAG^{commit}")" = "$(git rev-parse "$RELEASE_COMMIT^{commit}")"
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo 'An existing release is never overwritten.' >&2
-            exit 1
-          fi
       - name: Verify source and modules
         run: |
           go mod download
@@ -57,75 +68,38 @@ jobs:
           xcrun --sdk macosx --show-sdk-path
       - name: Build reproducible archives, SBOMs and checksums
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
         run: go run ./cmd/release --version "$RELEASE_TAG" --out dist
+      - name: Attest CLI build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-checksums: dist/checksums.txt
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
           cosign-release: 'v3.1.4'
-      - name: Sign and verify the exact checksums with GitHub OIDC
+      - name: Verify CLI release inputs and sign the checksums
         id: verified
         env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           SIGNING_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
-        run: |
-          set -euo pipefail
-          verified="$RUNNER_TEMP/bearforge-verified"
-          mkdir "$verified"
-          cp dist/checksums.txt "$verified/checksums.txt"
-          cosign sign-blob --yes --bundle "$verified/checksums.txt.sigstore.json" "$verified/checksums.txt"
-          cosign verify-blob --bundle "$verified/checksums.txt.sigstore.json" \
-            --certificate-identity "$SIGNING_IDENTITY" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            "$verified/checksums.txt"
-          # Snapshot only authenticated filenames. Paths are also literal inputs
-          # to upload-artifact, which otherwise interprets glob characters.
-          paths="$RUNNER_TEMP/bearforge-release-paths"
-          while read -r digest name; do
-            [[ "$digest" =~ ^[0-9a-f]{64}$ && "$name" =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]*$ ]]
-            [[ ! -e "$verified/$name" ]]
-            cp "dist/$name" "$verified/$name"
-            printf '%s\n' "$verified/$name"
-          done < "$verified/checksums.txt" > "$paths"
-          test -s "$paths"
-          (cd "$verified" && shasum -a 256 -c checksums.txt)
-          printf '%s\n' "$verified/checksums.txt" "$verified/checksums.txt.sigstore.json" >> "$paths"
-          {
-            echo 'paths<<EOF'
-            cat "$paths"
-            echo 'EOF'
-          } >> "$GITHUB_OUTPUT"
-      - name: Attest build provenance for the checksummed artifacts
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
-        with:
-          subject-checksums: ${{ runner.temp }}/bearforge-verified/checksums.txt
+        run: bash .github/scripts/stage-release.sh
       - name: Retain signed release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: signed-release
           path: ${{ steps.verified.outputs.paths }}
           if-no-files-found: error
+          overwrite: true
       - name: Publish verified artifacts
         env:
           RELEASE_PATHS: ${{ steps.verified.outputs.paths }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
+          RELEASE_MAKE_LATEST: ${{ needs.preflight.outputs.make-latest }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
           SIGNING_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
-        run: |
-          set -euo pipefail
-          assets=()
-          while IFS= read -r path; do assets+=("$path"); done <<< "$RELEASE_PATHS"
-          notes="$RUNNER_TEMP/release-notes.md"
-          printf 'Download your platform archive, checksums.txt and checksums.txt.sigstore.json.\n\n' > "$notes"
-          printf 'Verify the workflow signature before checking your archive hash:\n\n```sh\n' >> "$notes"
-          printf "archive='bearforge_%s_linux_amd64.tar.gz'  # Set this to your downloaded archive.\n" "${RELEASE_TAG#v}" >> "$notes"
-          printf 'cosign verify-blob --bundle checksums.txt.sigstore.json --certificate-identity "%s" --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt &&\n' "$SIGNING_IDENTITY" >> "$notes"
-          cat >> "$notes" <<'VERIFY'
-          entry=$(awk -v file="$archive" '$2 == file { line=$0; n++ } END { if (n != 1) exit 1; print line }' checksums.txt) &&
-          printf '%s\n' "$entry" | sha256sum --check -
-          ```
-
-          On macOS, select the Darwin archive and replace `sha256sum --check -` with `shasum -a 256 -c -`.
-
-          VERIFY
-          printf 'Archives include onboarding, release verification, license and a binary-derived CycloneDX SBOM. See docs/releases.md for Windows verification and recovery guidance.\n' >> "$notes"
-          gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --generate-notes --notes-file "$notes" --title "Bearforge $RELEASE_TAG"
+        run: bash .github/scripts/publish-release.sh
