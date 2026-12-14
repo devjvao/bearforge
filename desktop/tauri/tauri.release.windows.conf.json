@@ -1,0 +1,22 @@
+{
+  "mainBinaryName": "bearforge-tauri",
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "Bearforge",
+    "licenseFile": "../../LICENSE",
+    "resources": {
+      "../../LICENSE": "LICENSE",
+      "frontend/vendor/web-awesome.LICENSES.txt": "web-awesome.LICENSES.txt"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

@@ -1,0 +1,31 @@
+name: Self-signed desktop preview rehearsal
+
+on:
+  push:
+    branches: [ci/desktop-self-signed-preview-20261214-297b4f]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop-self-signed-preview:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Rehearse with a disposable signing key
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'desktop-self-signed-preview-rehearsal'
+          ./.github/scripts/rehearse-personal-signing.ps1 -OutputDirectory $output
+      - name: Upload signed rehearsal artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: desktop-windows-amd64-self-signed-rehearsal
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/desktop-self-signed-preview-rehearsal/bearforge-desktop_0.0.1_windows_amd64_setup.exe
+            ${{ runner.temp }}/desktop-self-signed-preview-rehearsal/bearforge-desktop_0.0.1_windows_amd64.sbom.cdx.json
+            ${{ runner.temp }}/desktop-self-signed-preview-rehearsal/bearforge-desktop_0.0.1_windows_amd64.cer
