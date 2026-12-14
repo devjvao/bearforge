@@ -115,24 +115,42 @@ function Clear-DesktopPreviewIdentity {
     }
 }
 
+function Remove-DesktopPreviewSigningKey {
+    param($Session)
+    try {
+        if ($Session.KeyInStore) {
+            $entry = "Cert:\CurrentUser\My\$($Session.Thumbprint)"
+            if (Test-Path -LiteralPath $entry) {
+                Remove-Item -LiteralPath $entry -DeleteKey
+            }
+            $Session.KeyInStore = $false
+        }
+    } finally {
+        if ($null -ne $Session.Certificate) {
+            $Session.Certificate.Dispose()
+            $Session.Certificate = $null
+        }
+    }
+}
+
 function Remove-DesktopPreviewSigningSession {
     param($Session)
     $failures = @()
-    foreach ($store in $Session.Stores) {
+    try {
+        Remove-DesktopPreviewSigningKey $Session
+    } catch {
+        $failures += 'My'
+    }
+    foreach ($store in $Session.TrustStores) {
         try {
-            $entry = "Cert:\CurrentUser\$store\$($Session.Certificate.Thumbprint)"
+            $entry = "Cert:\CurrentUser\$store\$($Session.Thumbprint)"
             if (Test-Path -LiteralPath $entry) {
-                $options = @{}
-                if ($store -eq 'My') {
-                    $options.DeleteKey = $true
-                }
-                Remove-Item -LiteralPath $entry @options
+                Remove-Item -LiteralPath $entry
             }
         } catch {
             $failures += $store
         }
     }
-    $Session.Certificate.Dispose()
     if ($failures.Count -ne 0) {
         throw "Could not clean up the temporary preview signing identity in CurrentUser $($failures -join ', ')."
     }
@@ -156,12 +174,17 @@ function New-DesktopPreviewSigningSession {
         Clear-DesktopPreviewIdentity $Identity
     }
 
-    $session = [pscustomobject]@{ Certificate = $certificate; Stores = @() }
+    $session = [pscustomobject]@{
+        Certificate = $certificate
+        Thumbprint = $Identity.Thumbprint
+        KeyInStore = $false
+        TrustStores = @()
+    }
     try {
         $my = [X509Store]::new([StoreName]::My, [StoreLocation]::CurrentUser)
         try {
             $my.Open([OpenFlags]::ReadWrite)
-            $session.Stores += 'My'
+            $session.KeyInStore = $true
             $my.Add($certificate)
         } finally {
             $my.Dispose()
@@ -169,7 +192,7 @@ function New-DesktopPreviewSigningSession {
 
         [IO.File]::WriteAllBytes($PublicCertificatePath, $Identity.Der)
         foreach ($store in @('Root', 'TrustedPublisher')) {
-            $session.Stores = @($store) + $session.Stores
+            $session.TrustStores += $store
             # Use certutil's noninteractive import for the public certificate only.
             & "$env:SystemRoot\System32\certutil.exe" -f -user -addstore $store $PublicCertificatePath | Write-Host
             Assert-ExitCode "Preview certificate import into CurrentUser $store" $LASTEXITCODE

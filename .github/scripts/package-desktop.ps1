@@ -371,6 +371,7 @@ try {
         [IO.File]::WriteAllText($overlayPath, ($overlay | ConvertTo-Json -Depth 8))
         & cargo tauri bundle @tauriOptions --bundles nsis
         Assert-ExitCode 'Tauri Windows bundling' $LASTEXITCODE
+        Remove-DesktopPreviewSigningKey $previewSession
     } else {
         & cargo tauri build @tauriOptions --bundles nsis @flags -- --locked
         Assert-ExitCode 'Tauri Windows build' $LASTEXITCODE
@@ -399,7 +400,7 @@ try {
     [IO.File]::Copy($installer, (Join-Path $outputPath (Split-Path -Leaf $installer)))
     [IO.File]::Copy($sbom, (Join-Path $outputPath (Split-Path -Leaf $sbom)))
     if ($Mode -eq 'SelfSigned') {
-        [IO.File]::Copy($publicCertificate, (Join-Path $outputPath (Split-Path -Leaf $publicCertificate)))
+        [IO.File]::WriteAllBytes((Join-Path $outputPath (Split-Path -Leaf $publicCertificate)), $previewIdentity.Der)
     }
     Write-Host "Verified Windows $Mode assets for $productName $Version in $outputPath."
 } finally {

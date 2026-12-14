@@ -56,7 +56,20 @@ try {
         $env:DESKTOP_PREVIEW_PFX_BASE64 = $secretPfx
         $env:DESKTOP_PREVIEW_PFX_PASSWORD = $password
         $env:DESKTOP_PREVIEW_CERT_SHA256 = $certificatePin
+        $script:installerLaunches = 0
+        function Start-Process {
+            [CmdletBinding()]
+            param([string]$FilePath, [string[]]$ArgumentList, [string]$WindowStyle, [switch]$PassThru)
+            if (Test-Path -LiteralPath $storePaths[0]) {
+                throw 'A smoke test process would have access to the private signing key.'
+            }
+            $script:installerLaunches++
+            Microsoft.PowerShell.Management\Start-Process @PSBoundParameters
+        }
         ./.github/scripts/package-desktop.ps1 -Version '0.0.1' -OutputDirectory $OutputDirectory -Mode SelfSigned
+        if ($script:installerLaunches -ne 3) {
+            throw 'Expected install, launch, and uninstall to run without the private key present.'
+        }
         $public = Join-Path $OutputDirectory 'bearforge-desktop_0.0.1_windows_amd64.cer'
         if ((Get-FileHash -LiteralPath $public -Algorithm SHA256).Hash -cne $certificatePin) {
             throw 'Published public certificate differs from the pinned signer.'
