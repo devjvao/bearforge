@@ -12,11 +12,13 @@ use crate::{
     path_issue::PathIssue,
     state::{Registry, WorkspaceRecord, storage_error as registry_io},
     storage::{self, DirectoryIdentity, OpenDirectory},
-    workspace::{overlaps, summary},
+    workspace::summary,
 };
 
+use super::claims::check_saved_claims;
 use super::{check_location, verify_root};
 
+mod staging;
 #[cfg(test)]
 mod tests;
 
@@ -73,14 +75,21 @@ impl WorkspaceStore {
         name: &str,
         expected_binding: &str,
     ) -> Result<WorkspaceSummary, NamedWorkspaceError> {
-        self.create_named_workspace_with(name, expected_binding, |_| {}, publish_workspace)
+        self.create_named_workspace_with(
+            name,
+            expected_binding,
+            |_| {},
+            |sync| sync(),
+            publish_workspace,
+        )
     }
 
     fn create_named_workspace_with(
         &self,
         name: &str,
         expected_binding: &str,
-        before_move: impl FnOnce(&Path),
+        before_destination: impl FnOnce(&Path),
+        sync_parent: impl FnOnce(&dyn Fn() -> io::Result<()>) -> io::Result<()>,
         publish: impl FnOnce(
             &Registry,
             &OpenDirectory,
@@ -116,7 +125,7 @@ impl WorkspaceStore {
         if child_exists(&root, name)? {
             return Err(destination_exists().into());
         }
-        check_saved_claims(&registry, &destination, None)?;
+        check_saved_claims(&registry, &root, &destination, None)?;
         let id = Uuid::new_v4().to_string();
         check_capacity(&registry, &id, &destination)?;
         data.verify_location().map_err(registry_io)?;
@@ -126,45 +135,19 @@ impl WorkspaceStore {
             .open_flush_handle()
             .map_err(|error| super::root_io(&root.path, error))?;
 
-        let stage_name = format!(".bearforge-workspace-{id}");
-        let stage_name = OsStr::new(&stage_name);
-        let stage_path = root.path.join(stage_name);
-        let reserved = root.create_child_exclusive(stage_name);
-        verify_root(&root).map_err(|error| NamedWorkspaceError::at(error, stage_path.clone()))?;
-        reserved.map_err(creation_error)?;
-        let stage = open_child(&root, stage_name)
-            .map_err(|error| NamedWorkspaceError::at(error, stage_path.clone()))?;
-        let identity = stage.identity.clone();
-        drop(stage);
-
-        before_move(&destination);
-        let moved = storage::publication::publish_child(&root, stage_name, name, &identity);
-        if let Err(error) = moved {
-            let refusal = match child_exists(&root, name) {
-                Ok(occupied) if occupied || error.kind() == io::ErrorKind::AlreadyExists => {
-                    destination_exists()
-                }
-                Ok(_) => creation_error(error),
-                Err(root_error) => root_error,
-            };
-            #[cfg(windows)]
-            if root.is_current() && storage::remove_empty_directory(&stage_path, &identity).is_ok()
-            {
-                return Err(refusal.into());
-            }
-            return Err(NamedWorkspaceError::at(refusal, stage_path));
-        }
-
+        // Preserve the originating handle through final verification. On Unix
+        // this prevents an unlinked staging inode from being reused mid-operation.
+        let created = staging::create_folder(&data, &root, name, &id, before_destination)?;
         let folder = PublishedFolder {
             root: &root,
             name,
             path: destination,
-            identity,
+            identity: created.identity.clone(),
         };
         let checked = folder
             .verify()
             .map_err(|error| unconfirmed(&folder.path, error))?;
-        check_saved_claims(&registry, &folder.path, Some(&checked.identity))
+        check_saved_claims(&registry, &root, &folder.path, Some(&checked.identity))
             .map_err(|error| unconfirmed(&folder.path, error))?;
         let record = WorkspaceRecord {
             folder: checked.path.clone(),
@@ -173,16 +156,20 @@ impl WorkspaceStore {
         };
         let result = summary(&id, &record);
         registry.workspaces.insert(id.clone(), record);
-        #[cfg(unix)]
-        let synced = root.sync_entries();
-        #[cfg(windows)]
-        let synced = flush.sync_all();
-        let published = verify_root(&root)
-            .and_then(|()| synced.map_err(creation_error))
-            .and_then(|()| publish(&registry, &data, &folder));
-        if let Err(error) = published {
+        let synced = sync_parent(&|| {
+            #[cfg(unix)]
+            return created.sync_entries().and_then(|()| root.sync_entries());
+            #[cfg(windows)]
+            flush.sync_all()
+        });
+        verify_root(&root)
+            .and_then(|()| synced.map_err(sync_error))
+            .map_err(|error| unconfirmed(&folder.path, error))?;
+        if let Err(error) = publish(&registry, &data, &folder) {
             return Err(reconcile(&data, &folder, &id, error));
         }
+        data.verify_location()
+            .map_err(|error| unconfirmed(&folder.path, registry_io(error)))?;
         folder
             .verify_identity()
             .map_err(|error| unconfirmed(&folder.path, error))?;
@@ -293,37 +280,6 @@ fn check_capacity(registry: &Registry, id: &str, folder: &Path) -> Result<(), Wo
     projected.encoded().map(drop)
 }
 
-fn check_saved_claims(
-    registry: &Registry,
-    destination: &Path,
-    observed: Option<&DirectoryIdentity>,
-) -> Result<(), WorkspaceError> {
-    let claims_destination = |claim: &Path| {
-        overlaps(claim, destination)
-            || observed.is_some_and(|identity| {
-                claim.ancestors().any(|ancestor| {
-                    storage::open_directory(ancestor)
-                        .is_ok_and(|directory| &directory.identity == identity)
-                })
-            })
-    };
-    for workspace in registry.workspaces.values() {
-        if observed == Some(&workspace.identity)
-            || claims_destination(&workspace.folder)
-            || workspace
-                .members
-                .keys()
-                .any(|repository| claims_destination(&workspace.folder.join(repository)))
-        {
-            return Err(WorkspaceError::new(
-                "workspace_destination_claimed",
-                "A saved workspace or managed checkout already claims this location.",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn publish_workspace(
     registry: &Registry,
     data: &OpenDirectory,
@@ -342,7 +298,13 @@ fn reconcile(
     if let Ok((registry, _)) = read_back {
         match registry.workspaces.get(id) {
             None if folder.verify().is_ok()
-                && check_saved_claims(&registry, &folder.path, Some(&folder.identity)).is_ok() =>
+                && check_saved_claims(
+                    &registry,
+                    folder.root,
+                    &folder.path,
+                    Some(&folder.identity),
+                )
+                .is_ok() =>
             {
                 return NamedWorkspaceError::at(
                     WorkspaceError::new(
@@ -404,6 +366,13 @@ fn creation_error(error: io::Error) -> WorkspaceError {
     WorkspaceError::new(
         "workspace_creation_failed",
         format!("Could not create the workspace folder ({error})."),
+    )
+}
+
+fn sync_error(error: io::Error) -> WorkspaceError {
+    WorkspaceError::new(
+        "workspace_folder_sync",
+        format!("Could not confirm the new folder was saved to disk ({error})."),
     )
 }
 

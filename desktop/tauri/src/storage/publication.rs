@@ -1,50 +1,43 @@
-use crate::storage::{self, DirectoryIdentity, OpenDirectory, require_leaf};
-use std::{ffi::OsStr, io, path::Path};
+use crate::storage::{self, DirectoryIdentity};
+use std::{io, path::Path};
 
-pub(crate) fn publish_child(
-    parent: &OpenDirectory,
-    source: &OsStr,
-    destination: &OsStr,
-    expected: &DirectoryIdentity,
+#[cfg(unix)]
+pub(crate) fn publish_private_child(
+    source_parent: &storage::OpenDirectory,
+    source: &std::ffi::OsStr,
+    stage: &storage::OpenDirectory,
+    destination_parent: &storage::OpenDirectory,
+    destination: &std::ffi::OsStr,
 ) -> io::Result<()> {
-    require_leaf(source)?;
-    require_leaf(destination)?;
-    let stage = parent.open_child(source);
-    parent.verify_location()?;
-    let stage = stage?;
-    if &stage.identity != expected {
+    storage::require_leaf(source)?;
+    storage::require_leaf(destination)?;
+    source_parent.verify_location()?;
+    if !source_parent.has_owner_only_access()?
+        || source_parent.open_child(source)?.identity != stage.identity
+    {
         return Err(io::Error::other(
-            "The staged directory was replaced before publication.",
+            "The private staging directory changed before publication.",
         ));
     }
     if stage.entry_names()?.next().transpose()?.is_some() {
         return Err(io::Error::other("The staged directory is no longer empty."));
     }
     stage.verify_location()?;
-    parent.verify_location()?;
+    destination_parent.verify_location()?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use rustix::fs::{RenameFlags, renameat_with};
-        stage.verify_location()?;
+        // The held source parent is private to this account. POSIX name-based
+        // rename cannot exclude a privileged process or another process of this UID.
         Ok(renameat_with(
-            parent.handle(),
+            source_parent.handle(),
             source,
-            parent.handle(),
+            destination_parent.handle(),
             destination,
             RenameFlags::NOREPLACE,
         )?)
     }
-    #[cfg(windows)]
-    {
-        // The native rename acquires its own DELETE handle and verifies the identity.
-        drop(stage);
-        publish(
-            &parent.path.join(source),
-            &parent.path.join(destination),
-            expected,
-        )
-    }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Atomic directory publication is unavailable on this platform.",

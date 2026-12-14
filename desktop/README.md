@@ -31,6 +31,8 @@ Bearforge registers workspaces in Windows app-local data under `com.bearforge.de
 
 Open **Settings → Storage → Workspace Root** to choose and confirm a writable folder on a local drive. It can contain existing workspace folders. Changing the root applies to future named workspaces. Existing workspaces keep their registered paths. If the root is missing, replaced, or inaccessible, restore access to the saved folder and recheck, or choose another root. **Add Existing Workspace** is available while the root is unset or unavailable.
 
+On Linux and macOS, named creation needs protected staging on the same filesystem. If other users can replace entries in the Workspace Root, Bearforge uses protected app-local storage on that filesystem when available. Choose a different root if neither location can protect the staging folder.
+
 If Bearforge reports that it created a folder but could not register it, use **Add Existing Workspace** to register the reported folder if it is still empty. If registration is unconfirmed, refresh **Workspaces** and check for the new entry before retrying.
 
 Under **Bare repository location**, choose and confirm a dedicated empty folder on a local drive. Bearforge checks its saved identity when reading worktree status. You can create or reopen a workspace before setting this location. If the bare repository folder moves or is replaced, Settings shows the saved path and affected worktrees remain visible as unavailable. Restore the original folder at that path and recheck storage. The app allows switching to another empty folder while the store has no managed repositories or pending operations.

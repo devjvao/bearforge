@@ -68,6 +68,13 @@
                 <wa-button id="choose-folder" appearance="outlined">Add Existing Workspace</wa-button>
               </div>
             </header>
+            <div id="workspace-creation-recovery" class="notification-line notice" hidden>
+              <div role="status" tabindex="-1" id="workspace-creation-recovery-detail">
+                <p id="workspace-creation-recovery-message"></p>
+                <p id="workspace-creation-recovery-path" class="path mono"></p>
+              </div>
+              <button type="button" class="notice-dismiss" id="dismiss-creation-recovery" aria-label="Dismiss workspace creation outcome" title="Dismiss workspace creation outcome">×</button>
+            </div>
             <div class="feature-grid" id="workspace-feature" hidden>
               <section class="hero" id="last-opened" aria-labelledby="last-opened-name" hidden>
                 <span class="hero-tag"><svg class="i" width="15" height="15" aria-hidden="true"><use href="#icon-clock"></use></svg> Last opened</span>
@@ -314,11 +321,14 @@
                       <p id="workspace-root-folder" class="path mono" hidden></p>
                       <p id="workspace-root-detail" hidden></p>
                     </div>
-                    <p id="workspace-root-error" class="notice" role="alert" hidden></p>
+                    <div id="workspace-root-error" class="notice" role="alert" hidden>
+                      <p id="workspace-root-error-message"></p>
+                      <p id="workspace-root-error-path" class="path mono" hidden></p>
+                    </div>
                   </div>
                   <div class="page-actions">
-                    <wa-button id="choose-workspace-root" class="btn primary" appearance="filled" disabled>Choose location</wa-button>
-                    <wa-button id="recheck-workspace-root" appearance="outlined" hidden>Check again</wa-button>
+                    <wa-button id="choose-workspace-root" class="btn primary" appearance="filled" disabled>Choose Workspace Root</wa-button>
+                    <wa-button id="recheck-workspace-root" appearance="outlined" hidden>Check Workspace Root again</wa-button>
                   </div>
                 </div>
               </section>

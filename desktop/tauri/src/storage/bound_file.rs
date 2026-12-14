@@ -49,21 +49,73 @@ impl OpenDirectory {
     }
 
     pub(crate) fn ensure_child(&self, name: &OsStr) -> io::Result<OpenDirectory> {
-        match self.create_child_exclusive(name) {
-            Ok(()) => (),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(error),
+        #[cfg(unix)]
+        let created = self
+            .create_child_exclusive(name, Mode::from_bits_truncate(0o777))
+            .and_then(|()| self.open_child(name));
+        #[cfg(windows)]
+        let created = self
+            .create_child_handle(name)
+            .and_then(Self::from_created_handle);
+        match created {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => self.open_child(name),
+            result => result,
         }
-        self.open_child(name)
     }
 
-    pub(crate) fn create_child_exclusive(&self, name: &OsStr) -> io::Result<()> {
+    #[cfg(unix)]
+    pub(crate) fn create_child_exclusive(&self, name: &OsStr, mode: Mode) -> io::Result<()> {
         require_leaf(name)?;
-        #[cfg(unix)]
-        return fs::mkdirat(self.handle(), name, Mode::from_bits_truncate(0o777))
-            .map_err(io::Error::from);
-        #[cfg(windows)]
-        return fs::create_dir(self.path.join(name));
+        fs::mkdirat(self.handle(), name, mode).map_err(io::Error::from)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn create_child_handle(&self, name: &OsStr) -> io::Result<File> {
+        require_leaf(name)?;
+        super::windows::create_directory(self, name)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn from_created_handle(handle: File) -> io::Result<Self> {
+        super::windows::opened_directory(handle, false)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn owner_controls_names(&self) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = self.handle().metadata()?;
+        // geteuid takes no arguments and has no memory requirements.
+        let owner = unsafe { libc::geteuid() };
+        // A sticky directory owned by root also prevents other unprivileged
+        // users from renaming an entry owned by this process's user.
+        Ok((metadata.uid() == owner || metadata.uid() == 0)
+            && (metadata.mode() & 0o022 == 0 || metadata.mode() & 0o1000 != 0)
+            && no_extended_acl(self.handle())?)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn has_owner_only_access(&self) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = self.handle().metadata()?;
+        // geteuid takes no arguments and has no memory requirements.
+        let owner = unsafe { libc::geteuid() };
+        Ok(metadata.uid() == owner
+            && metadata.mode() & 0o077 == 0
+            && no_extended_acl(self.handle())?)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn remove_owned_empty_child(&self, name: &OsStr, child: &Self) -> io::Result<()> {
+        require_leaf(name)?;
+        self.verify_location()?;
+        if !self.owner_controls_names()? || self.open_child(name)?.identity != child.identity {
+            return Err(io::Error::other(
+                "The directory can no longer be removed safely.",
+            ));
+        }
+        fs::unlinkat(self.handle(), name, AtFlags::REMOVEDIR).map_err(io::Error::from)
     }
 
     pub(crate) fn has_entry(&self, name: &OsStr) -> io::Result<bool> {
@@ -132,6 +184,38 @@ impl OpenDirectory {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn no_extended_acl(directory: &File) -> io::Result<bool> {
+    use std::{ffi::c_void, os::fd::AsRawFd};
+
+    unsafe extern "C" {
+        fn acl_get_fd(fd: libc::c_int) -> *mut c_void;
+        fn acl_free(acl: *mut c_void) -> libc::c_int;
+    }
+
+    // macOS ACLs can allow access beyond the mode bits. A held descriptor
+    // identifies the directory whose extended ACL is being checked.
+    let acl = unsafe { acl_get_fd(directory.as_raw_fd()) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(true),
+            Some(libc::ENOTSUP) => Ok(false),
+            _ => Err(error),
+        };
+    }
+    // A non-null ACL is allocated by acl_get_fd and must be released with acl_free.
+    unsafe { acl_free(acl) };
+    Ok(false)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn no_extended_acl(_: &File) -> io::Result<bool> {
+    // Linux POSIX ACLs cannot grant a named account access beyond the mode's
+    // group mask. The ownership and mode check already rejects those grants.
+    Ok(true)
+}
+
 pub(crate) struct StagedFile<'a> {
     directory: &'a OpenDirectory,
     name: OsString,
@@ -183,12 +267,16 @@ impl<'a> StagedFile<'a> {
         io_error: impl Fn(io::Error) -> E,
     ) -> Result<(), E> {
         require_leaf(name).map_err(&io_error)?;
-        self.directory.verify_location().map_err(&io_error)?;
-        destination.verify_location().map_err(&io_error)?;
-        if !self.still_owns_name() {
-            return Err(io_error(io::Error::other("the staged file name changed")));
-        }
+        let verify_locations = || {
+            if !self.still_owns_name() {
+                return Err(io_error(io::Error::other("the staged file name changed")));
+            }
+            self.directory.verify_location().map_err(&io_error)?;
+            destination.verify_location().map_err(&io_error)
+        };
+        verify_locations()?;
         verify()?;
+        verify_locations()?;
         self.publish_verified(destination, name, exclusive)
             .map_err(io_error)
     }
@@ -283,5 +371,41 @@ impl Drop for StagedFile<'_> {
         if self.still_owns_name() {
             let _ = self.directory.unlink_entry(&self.name);
         }
+    }
+}
+
+#[cfg(test)]
+mod staged_publication_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn the_publish_hook_cannot_substitute_the_staged_file() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        let directory = crate::storage::open_directory(&path).unwrap();
+        let staged = StagedFile::new(&directory).unwrap();
+        let stage_name = path.join(&staged.name);
+        let retained = path.join("retained");
+        let target = OsStr::new("registry");
+        fs::write(path.join(target), b"current registry").unwrap();
+
+        let error = staged
+            .publish_when(
+                &directory,
+                target,
+                false,
+                || {
+                    fs::rename(&stage_name, &retained)?;
+                    fs::write(&stage_name, b"unrelated file")
+                },
+                |error| error,
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("staged file name changed"));
+        assert_eq!(fs::read(path.join(target)).unwrap(), b"current registry");
+        assert_eq!(fs::read(stage_name).unwrap(), b"unrelated file");
+        assert!(retained.is_file());
     }
 }

@@ -200,6 +200,7 @@ fn publication_preserves_a_destination_that_appears_after_preflight() {
             "Team",
             &fixture.binding,
             |destination| fs::write(destination, b"concurrent file").unwrap(),
+            |sync| sync(),
             publish_workspace,
         )
         .unwrap_err();
@@ -209,8 +210,212 @@ fn publication_preserves_a_destination_that_appears_after_preflight() {
         b"concurrent file"
     );
     assert!(fixture.store.list_workspaces().unwrap().is_empty());
-    #[cfg(unix)]
-    assert!(error.path().is_some_and(Path::is_dir));
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
+}
+
+#[test]
+fn publication_keeps_the_identity_of_a_late_empty_destination() {
+    let fixture = Fixture::new();
+    let mut original = None;
+    let error = fixture
+        .store
+        .create_named_workspace_with(
+            "Team",
+            &fixture.binding,
+            |destination| {
+                fs::create_dir(destination).unwrap();
+                original = Some(storage::open_directory(destination).unwrap().identity);
+            },
+            |sync| sync(),
+            publish_workspace,
+        )
+        .unwrap_err();
+    let destination = fixture.root.join("Team");
+    assert_eq!(error.code(), "workspace_destination_exists");
+    assert_eq!(
+        Some(storage::open_directory(&destination).unwrap().identity),
+        original
+    );
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
+    assert!(fixture.store.list_workspaces().unwrap().is_empty());
+}
+
+#[test]
+fn failed_workspace_root_sync_keeps_the_folder_without_activating_registry_publication() {
+    let fixture = Fixture::new();
+    let error = fixture
+        .store
+        .create_named_workspace_with(
+            "Team",
+            &fixture.binding,
+            |_| {},
+            |_| Err(io::Error::other("injected workspace root sync failure")),
+            |_, _, _| panic!("publication must wait for the workspace root sync"),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "workspace_creation_unconfirmed");
+    assert_eq!(error.path().unwrap(), fixture.root.join("Team"));
+    assert!(
+        error
+            .to_string()
+            .contains("injected workspace root sync failure")
+    );
+    assert!(!error.to_string().contains("Add Existing Workspace"));
+    assert_eq!(fs::read_dir(error.path().unwrap()).unwrap().count(), 0);
+    assert!(fixture.store.list_workspaces().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_or_populated_stage_is_preserved_in_its_private_namespace() {
+    for replacement in [false, true] {
+        let fixture = Fixture::new();
+        let error = fixture
+            .store
+            .create_named_workspace_with(
+                "Team",
+                &fixture.binding,
+                |_| {
+                    let namespace = stage_namespace(&fixture.root);
+                    assert!(
+                        storage::open_directory(&namespace)
+                            .unwrap()
+                            .has_owner_only_access()
+                            .unwrap()
+                    );
+                    let stage = namespace.join("workspace");
+                    if replacement {
+                        fs::rename(&stage, namespace.join("original")).unwrap();
+                        fs::create_dir(&stage).unwrap();
+                    }
+                    fs::write(stage.join("keep"), b"concurrent data").unwrap();
+                },
+                |sync| sync(),
+                publish_workspace,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "workspace_creation_failed");
+        assert!(!fixture.root.join("Team").exists());
+        assert_eq!(
+            fs::read(error.path().unwrap().join("workspace/keep")).unwrap(),
+            b"concurrent data"
+        );
+        assert!(fixture.store.list_workspaces().unwrap().is_empty());
+    }
+}
+
+#[cfg(unix)]
+fn stage_namespace(parent: &Path) -> PathBuf {
+    fs::read_dir(parent)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".bearforge-workspace-")
+        })
+        .expect("the workspace creation should have reserved its stage")
+        .path()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shared_workspace_root_uses_same_volume_protected_app_data_for_staging() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fs::set_permissions(&fixture.root, fs::Permissions::from_mode(0o777)).unwrap();
+    let mut namespace = None;
+    let workspace = fixture
+        .store
+        .create_named_workspace_with(
+            "Team",
+            &fixture.binding,
+            |destination| {
+                assert!(!destination.exists());
+                assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
+                namespace = Some(stage_namespace(fixture.store.data_dir()));
+            },
+            |sync| sync(),
+            publish_workspace,
+        )
+        .unwrap();
+    assert!(!namespace.unwrap().exists());
+    assert_eq!(workspace.folder, fixture.root.join("Team"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_moved_app_data_directory_after_publication_reports_uncertainty() {
+    let fixture = Fixture::new();
+    let data_path = fixture.store.data_dir();
+    let moved = data_path.with_file_name("Original app data");
+    let original_state = fs::read(data_path.join("state.json")).unwrap();
+    let error = fixture
+        .store
+        .create_named_workspace_with(
+            "Team",
+            &fixture.binding,
+            |_| {},
+            |sync| sync(),
+            |registry, data, folder| {
+                publish_workspace(registry, data, folder)?;
+                fs::rename(data_path, &moved).unwrap();
+                fs::create_dir(data_path).unwrap();
+                fs::write(data_path.join("state.json"), &original_state).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "workspace_creation_unconfirmed");
+    assert_eq!(error.path().unwrap(), fixture.root.join("Team"));
+    assert_eq!(fs::read_dir(error.path().unwrap()).unwrap().count(), 0);
+    assert_eq!(
+        fs::read(data_path.join("state.json")).unwrap(),
+        original_state
+    );
+    assert!(fixture.store.list_workspaces().unwrap().is_empty());
+    assert_eq!(
+        WorkspaceStore::new(moved).list_workspaces().unwrap().len(),
+        1
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_extended_acl_prevents_a_mode_protected_root_from_supplying_a_stage() {
+    let fixture = Fixture::new();
+    let chmod = std::process::Command::new("/bin/chmod")
+        .args([
+            "+a",
+            "everyone allow add_file,add_subdirectory,delete_child",
+        ])
+        .arg(&fixture.root)
+        .output()
+        .unwrap();
+    assert!(
+        chmod.status.success(),
+        "{}",
+        String::from_utf8_lossy(&chmod.stderr)
+    );
+    let root = storage::open_directory(&fixture.root).unwrap();
+    assert!(!root.owner_controls_names().unwrap());
+    let workspace = fixture
+        .store
+        .create_named_workspace_with(
+            "Team",
+            &fixture.binding,
+            |_| {
+                assert!(stage_namespace(fixture.store.data_dir()).is_dir());
+                assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
+            },
+            |sync| sync(),
+            publish_workspace,
+        )
+        .unwrap();
+    assert_eq!(workspace.folder, fixture.root.join("Team"));
 }
 
 #[cfg(unix)]
@@ -228,6 +433,7 @@ fn a_root_replacement_during_creation_preserves_the_new_root_and_old_stage() {
                 fs::create_dir(&fixture.root).unwrap();
                 fs::write(destination, b"unrelated").unwrap();
             },
+            |sync| sync(),
             publish_workspace,
         )
         .unwrap_err();
@@ -250,6 +456,7 @@ fn root_drift_after_the_move_keeps_the_root_issue_and_destination_path() {
             "Team",
             &fixture.binding,
             |_| {},
+            |sync| sync(),
             |registry, data, folder| {
                 fs::rename(&fixture.root, &moved).unwrap();
                 fs::create_dir(&fixture.root).unwrap();
@@ -279,6 +486,7 @@ fn a_child_replacement_at_registry_publication_is_preserved() {
             "Team",
             &fixture.binding,
             |_| {},
+            |sync| sync(),
             |registry, data, folder| {
                 fs::rename(&folder.path, &moved).unwrap();
                 fs::create_dir(&folder.path).unwrap();
@@ -307,6 +515,7 @@ fn replacement_after_registry_publication_preserves_the_record_and_reports_uncer
             "Team",
             &fixture.binding,
             |_| {},
+            |sync| sync(),
             |registry, data, folder| {
                 publish_workspace(registry, data, folder)?;
                 fs::rename(&folder.path, &moved).unwrap();
@@ -340,6 +549,7 @@ fn creation_distinguishes_failed_and_visible_registry_publication() {
             "Detached",
             &fixture.binding,
             |_| {},
+            |sync| sync(),
             |_, _, _| Err(injected()),
         )
         .unwrap_err();
@@ -364,6 +574,7 @@ fn creation_distinguishes_failed_and_visible_registry_publication() {
             "Visible",
             &fixture.binding,
             |_| {},
+            |sync| sync(),
             |registry, data, folder| {
                 publish_workspace(registry, data, folder)?;
                 Err(injected())

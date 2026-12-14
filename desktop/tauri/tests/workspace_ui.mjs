@@ -806,6 +806,9 @@ test('partial named outcomes retain their native path and block another submit',
       calls.push(command);
       if (command === 'get_workspace_root') return namedRoot;
       if (command === 'list_workspaces') return [namedWorkspace];
+      if (command === 'choose_workspace_folder') return { kind: 'cancelled' };
+      if (command === 'open_workspace') return namedWorkspace;
+      if (command === 'workspace_status') return emptyStatus;
       assert.equal(command, 'create_named_workspace');
       throw issue;
     });
@@ -820,6 +823,38 @@ test('partial named outcomes retain their native path and block another submit',
     assert.deepEqual(calls, code === 'workspace_creation_unconfirmed'
       ? ['get_workspace_root', 'create_named_workspace', 'list_workspaces']
       : ['get_workspace_root', 'create_named_workspace']);
+
+    assert.equal(session.cancelNamedCreation(), true);
+    if (code === 'workspace_folder_created') await session.choose();
+    else await session.loadWorkspaces();
+    assert.equal(session.state.creationRecovery, issue);
+    assert.equal(session.state.creationRecovery.path, namedWorkspace.folder);
+    await session.openRegistered(namedWorkspace.id);
+    assert.equal(session.state.creationRecovery, null);
+  }
+});
+
+test('registry loss during submission invalidates the displayed binding until rechecked', async () => {
+  for (const code of ['registry_missing', 'invalid_registry', 'registry_io']) {
+    const rejection = { code, message: 'The workspace registry could not be read.' };
+    const calls = [];
+    const session = createWorkspaceSession(async command => {
+      calls.push(command);
+      if (command === 'get_workspace_root') return namedRoot;
+      assert.equal(command, 'create_named_workspace');
+      throw rejection;
+    });
+
+    await session.openNamedCreation();
+    await session.createNamedWorkspace('Release Notes');
+    assert.equal(session.state.named.root, null);
+    assert.equal(session.state.named.error, rejection);
+    await session.createNamedWorkspace('Release Notes');
+    assert.deepEqual(calls, ['get_workspace_root', 'create_named_workspace']);
+
+    await session.checkNamedRoot();
+    assert.equal(session.state.named.root, namedRoot);
+    assert.equal(session.state.named.canSubmit, true);
   }
 });
 
@@ -936,6 +971,32 @@ test('the Workspace Root setting uses independent commands and reloads after a f
     ['confirm_workspace_root', { token: rootReview.token }],
     ['get_workspace_root', undefined],
   ]);
+});
+
+test('a failed Workspace Root change preserves the rejected folder alongside the saved location', async () => {
+  const issue = { asset: 'workspace_root', kind: 'missing', path: 'E:\\Proposed', message: 'Proposed folder vanished.' };
+  let rejectedPick = true;
+  const root = createWorkspaceRootSession(async command => {
+    if (command === 'get_workspace_root') return namedRoot;
+    if (command === 'choose_workspace_root' && rejectedPick) throw { message: 'Unable to choose folder.', issue };
+    if (command === 'choose_workspace_root') return { token: 'proposed', folder: issue.path };
+    assert.equal(command, 'confirm_workspace_root');
+    throw { message: 'Unable to save folder.', issue };
+  });
+
+  await root.load();
+  await root.choose();
+  assert.equal(root.state.errorIssue, issue);
+  assert.equal(root.state.status, namedRoot);
+
+  rejectedPick = false;
+  await root.choose();
+  assert.equal(root.state.errorIssue, null);
+  await root.confirm();
+  assert.equal(root.state.errorIssue, issue);
+  assert.equal(root.state.status, namedRoot);
+  await root.load();
+  assert.equal(root.state.errorIssue, null);
 });
 
 test('a folder selection needs explicit confirmation before it becomes the saved storage setting', async () => {

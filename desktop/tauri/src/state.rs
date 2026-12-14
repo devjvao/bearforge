@@ -490,33 +490,85 @@ impl Registry {
         staged.file_mut().sync_all().map_err(storage_error)?;
         // Keep verified checkout handles alive through publication and sync.
         let _verified = verify_folder()?;
-        record_initialization(data).map_err(storage_error)?;
+        let first_marker = record_initialization(data).map_err(storage_error)?;
         staged.publish_when(
             data,
             OsStr::new(STATE_FILE),
             false,
-            before_replace,
+            || {
+                before_replace().map_err(|refusal| {
+                    // The callback refused before replacement ran. Only this first
+                    // attempt's marker can be rolled back.
+                    if let Some(marker) = first_marker
+                        && let Err(error) = undo_first_initialization(data, marker)
+                    {
+                        return storage_error(io::Error::other(format!(
+                            "{refusal} Could not undo the initialization marker ({error})."
+                        )));
+                    }
+                    refusal
+                })
+            },
             storage_error,
         )?;
         sync(data).map_err(storage_error)
     }
 }
 
-fn record_initialization(data: &storage::OpenDirectory) -> io::Result<()> {
+fn record_initialization(data: &storage::OpenDirectory) -> io::Result<Option<File>> {
     data.verify_location()?;
     let name = OsStr::new(INITIALIZED_FILE);
-    match data.open_regular_file(name) {
-        Ok(_) => (),
+    let first_marker = match data.open_regular_file(name) {
+        Ok(_) => None,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let first_write = !data.has_entry(OsStr::new(STATE_FILE))?;
             let mut marker = storage::bound_file::StagedFile::new(data)?;
             marker.file_mut().sync_all()?;
+            // Keep the new marker's handle through a deterministic refusal so
+            // a replacement cannot be mistaken for a reused inode or file ID.
+            let retained = first_write
+                .then(|| marker.file_mut().try_clone())
+                .transpose()?;
             marker.publish(data, name, true)?;
+            retained
         }
         Err(error) => return Err(error),
-    }
+    };
     // Make the evidence durable before publishing state. An interruption after
     // accepting a first write must never make the installation look fresh.
-    data.sync_entries()
+    data.sync_entries()?;
+    Ok(first_marker)
+}
+
+fn undo_first_initialization(data: &storage::OpenDirectory, original: File) -> io::Result<()> {
+    data.verify_location()?;
+    if data.has_entry(OsStr::new(STATE_FILE))? {
+        return Err(io::Error::other("a registry already exists"));
+    }
+    let name = OsStr::new(INITIALIZED_FILE);
+    let expected = storage::opened_file_identity(&original)?;
+    #[cfg(unix)]
+    let removed = (|| {
+        let marker = data.open_regular_file(name)?;
+        if !data.owner_controls_names()? || storage::opened_file_identity(&marker)? != expected {
+            return Err(io::Error::other("the initialization marker was replaced"));
+        }
+        data.verify_location()?;
+        data.unlink_entry(name)
+    })();
+    #[cfg(windows)]
+    let removed = storage::remove_owned_regular_file(data, name, &expected);
+    drop(original);
+    match removed {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    data.verify_location()?;
+    #[cfg(unix)]
+    return data.sync_entries();
+    #[cfg(windows)]
+    data.open_flush_handle()?.sync_all()
 }
 
 fn read_registry_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -645,6 +697,40 @@ mod tests {
     }
 
     #[test]
+    fn the_replacement_hook_cannot_move_publication_to_displaced_app_data() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap().join("data");
+        let moved = path.with_extension("original");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join(STATE_FILE), b"original registry").unwrap();
+        let data = storage::open_directory(&path).unwrap();
+
+        let error = Registry::default()
+            .publish_open_rechecked(
+                &data,
+                || Ok(()),
+                || {
+                    fs::rename(&path, &moved).unwrap();
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join(STATE_FILE), b"foreign registry").unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(error.code(), "registry_io");
+        assert_eq!(
+            fs::read(path.join(STATE_FILE)).unwrap(),
+            b"foreign registry"
+        );
+        assert_eq!(
+            fs::read(moved.join(STATE_FILE)).unwrap(),
+            b"original registry"
+        );
+        assert!(!path.join(INITIALIZED_FILE).exists());
+    }
+
+    #[test]
     fn registry_lock_releases_while_a_fork_holds_the_old_descriptor() {
         let dir = tempfile::tempdir().unwrap();
         let lock = Registry::lock(dir.path()).unwrap();
@@ -681,6 +767,66 @@ mod publication_tests {
         let (_, revision) = Registry::read_with_revision(&data).unwrap();
         assert!(revision.is_empty());
         assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn first_publication_can_retry_after_the_replacement_hook_refuses() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        let data = storage::open_directory(&path).unwrap();
+        let registry = Registry::default();
+
+        let error = registry
+            .publish_open_rechecked(
+                &data,
+                || Ok(()),
+                || {
+                    assert!(path.join(INITIALIZED_FILE).is_file());
+                    assert!(!path.join(STATE_FILE).exists());
+                    Err(invalid_state("injected replacement refusal"))
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(error.code(), "invalid_registry");
+        assert!(Registry::read_with_revision(&path).unwrap().1.is_empty());
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        registry
+            .publish_open_rechecked(&data, || Ok(()), || Ok(()))
+            .unwrap();
+        assert!(path.join(INITIALIZED_FILE).is_file());
+        assert!(path.join(STATE_FILE).is_file());
+    }
+
+    #[test]
+    fn refusal_does_not_remove_a_substituted_initialization_marker() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        let data = storage::open_directory(&path).unwrap();
+        let marker = path.join(INITIALIZED_FILE);
+        let retained = path.join("retained");
+
+        let error = Registry::default()
+            .publish_open_rechecked(
+                &data,
+                || Ok(()),
+                || {
+                    fs::rename(&marker, &retained).unwrap();
+                    fs::write(&marker, b"unrelated marker").unwrap();
+                    Err(invalid_state("injected replacement refusal"))
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(error.code(), "registry_io");
+        assert!(
+            error
+                .to_string()
+                .contains("Could not undo the initialization marker")
+        );
+        assert_eq!(fs::read(&marker).unwrap(), b"unrelated marker");
+        assert!(retained.is_file());
+        assert!(!path.join(STATE_FILE).exists());
     }
 
     #[test]

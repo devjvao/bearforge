@@ -1,8 +1,8 @@
+mod claims;
 mod creation;
 pub use creation::NamedWorkspaceError;
 
 use std::{
-    collections::BTreeSet,
     io,
     path::{Path, PathBuf},
 };
@@ -16,8 +16,10 @@ use crate::{
     path_issue::{PathAsset, PathIssue, PathIssueKind},
     state::{Registry, storage_error as registry_io},
     storage::{self, DirectoryIdentity, OpenDirectory},
-    workspace::{overlaps, physical_location},
+    workspace::physical_location,
 };
+
+use claims::Claims;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -54,10 +56,10 @@ impl WorkspaceRootBinding {
 
     pub(crate) fn open(&self) -> Result<OpenDirectory, WorkspaceError> {
         let _original = self.open_saved()?;
-        let writable = storage::open_writable_local_directory(&self.folder);
+        let writable = open_workspace_root_candidate(&self.folder);
         // Prefer evidence of a changed root over a failure from the writable probe.
         self.open_saved()?;
-        let directory = writable.map_err(|error| root_io(&self.folder, error))?;
+        let directory = writable?;
         if !self.matches(&directory) {
             return Err(root_issue(&self.folder, PathIssueKind::Replaced, None));
         }
@@ -126,8 +128,7 @@ impl WorkspaceStore {
         &self,
         folder: &Path,
     ) -> Result<WorkspaceRootReview, WorkspaceError> {
-        let directory = storage::open_writable_local_directory(folder)
-            .map_err(|error| root_io(folder, error))?;
+        let directory = open_workspace_root_candidate(folder)?;
         let data = physical_location(self.data_dir()).map_err(registry_io)?;
         let registry = Registry::read(self.data_dir())?;
         check_location(&data, &registry, &directory)?;
@@ -147,7 +148,9 @@ impl WorkspaceStore {
     ) -> Result<WorkspaceRootStatus, WorkspaceError> {
         let directory = review.candidate.open()?;
         let app_path = physical_location(self.data_dir()).map_err(registry_io)?;
-        check_app_overlap(&app_path, &directory)?;
+        let mut claims =
+            Claims::read(&directory).map_err(|error| root_io(&directory.path, error))?;
+        check_app_overlap(&app_path, &directory, &mut claims)?;
         storage::ensure_state_directory(&app_path).map_err(registry_io)?;
         let data = storage::open_directory(&app_path).map_err(registry_io)?;
         let _lock = Registry::lock_open(&data)?;
@@ -161,11 +164,14 @@ impl WorkspaceStore {
         check_pending_operations(&data.path)?;
         check_location(&data.path, &registry, &directory)?;
         registry.workspace_root = Some(review.candidate.clone());
-        registry.publish_open(&data, || {
+        let verify = || {
             let current = review.candidate.open()?;
             check_location(&data.path, &registry, &current)?;
             Ok(current)
-        })?;
+        };
+        registry.publish_open_rechecked(&data, verify, || verify().map(drop))?;
+        data.verify_location().map_err(registry_io)?;
+        verify_root(&directory)?;
         Ok(WorkspaceRootStatus::verified(review.candidate))
     }
 }
@@ -175,24 +181,24 @@ pub(crate) fn check_location(
     registry: &Registry,
     root: &OpenDirectory,
 ) -> Result<(), WorkspaceError> {
-    check_app_overlap(data, root)?;
+    let location_error = |error| root_io(&root.path, error);
+    let mut claims = Claims::read(root).map_err(location_error)?;
+    check_app_overlap(data, root, &mut claims)?;
     if let Some(bare) = &registry.bare_storage
-        && overlaps_claim(root, &bare.folder, Some(&bare.identity))
+        && claims
+            .overlaps(root, &bare.folder, Some(&bare.identity))
+            .map_err(location_error)?
     {
         return Err(WorkspaceError::new(
             "workspace_root_conflict",
             "Choose a Workspace Root separate from bare repository storage.",
         ));
     }
-    if !registry.workspaces.is_empty() {
-        // The root can contain registered workspaces. It cannot be contained by one.
-        let ancestors = ancestry(&root.path).collect::<BTreeSet<_>>();
-        if registry.workspaces.values().any(|saved| {
-            root.path
-                .ancestors()
-                .any(|part| storage::paths_equal(part, &saved.folder))
-                || ancestors.contains(&saved.identity)
-        }) {
+    for saved in registry.workspaces.values() {
+        if claims
+            .contains(&saved.folder, Some(&saved.identity), &root.path)
+            .map_err(location_error)?
+        {
             return Err(WorkspaceError::new(
                 "workspace_root_conflict",
                 "Choose a Workspace Root outside registered workspace folders.",
@@ -215,22 +221,34 @@ pub(crate) fn check_bare_candidate(
     registry: &Registry,
     candidate: &OpenDirectory,
 ) -> Result<(), WorkspaceError> {
-    if let Some(root) = &registry.workspace_root
-        && overlaps_claim(candidate, &root.folder, Some(&root.identity))
-    {
-        return Err(WorkspaceError::new(
-            "storage_overlap",
-            "Choose bare repository storage separate from Workspace Root.",
-        ));
+    if let Some(root) = &registry.workspace_root {
+        let overlap = Claims::read(candidate)
+            .and_then(|mut claims| claims.overlaps(candidate, &root.folder, Some(&root.identity)))
+            .map_err(|error| {
+                WorkspaceError::new(
+                    "storage_unavailable",
+                    format!("Could not verify separation from Workspace Root ({error})."),
+                )
+            })?;
+        if overlap {
+            return Err(WorkspaceError::new(
+                "storage_overlap",
+                "Choose bare repository storage separate from Workspace Root.",
+            ));
+        }
     }
     Ok(())
 }
 
-fn check_app_overlap(data: &Path, root: &OpenDirectory) -> Result<(), WorkspaceError> {
-    let data_identity = storage::open_directory(data)
-        .ok()
-        .map(|directory| directory.identity);
-    if overlaps_claim(root, data, data_identity.as_ref()) {
+fn check_app_overlap(
+    data: &Path,
+    root: &OpenDirectory,
+    claims: &mut Claims,
+) -> Result<(), WorkspaceError> {
+    if claims
+        .overlaps(root, data, None)
+        .map_err(|error| root_io(&root.path, error))?
+    {
         return Err(WorkspaceError::new(
             "workspace_root_conflict",
             "Choose a Workspace Root separate from Bearforge application data.",
@@ -239,23 +257,26 @@ fn check_app_overlap(data: &Path, root: &OpenDirectory) -> Result<(), WorkspaceE
     Ok(())
 }
 
-fn overlaps_claim(
-    directory: &OpenDirectory,
-    folder: &Path,
-    identity: Option<&DirectoryIdentity>,
-) -> bool {
-    overlaps(&directory.path, folder)
-        || identity
-            .is_some_and(|identity| ancestry(&directory.path).any(|ancestor| &ancestor == identity))
-        || ancestry(folder).any(|ancestor| ancestor == directory.identity)
+fn open_workspace_root_candidate(folder: &Path) -> Result<OpenDirectory, WorkspaceError> {
+    require_representable_root(folder)?;
+    let directory =
+        storage::open_writable_local_directory(folder).map_err(|error| root_io(folder, error))?;
+    require_representable_root(&directory.path)?;
+    #[cfg(windows)]
+    directory
+        .open_flush_handle()
+        .map_err(|error| root_io(&directory.path, error))?;
+    Ok(directory)
 }
 
-fn ancestry(path: &Path) -> impl Iterator<Item = DirectoryIdentity> {
-    path.ancestors().filter_map(|path| {
-        storage::open_directory(path)
-            .ok()
-            .map(|opened| opened.identity)
-    })
+fn require_representable_root(path: &Path) -> Result<(), WorkspaceError> {
+    if path.to_str().is_none() {
+        return Err(WorkspaceError::new(
+            "workspace_root_unrepresentable",
+            "Choose a Workspace Root whose full path contains valid Unicode.",
+        ));
+    }
+    Ok(())
 }
 
 fn root_io(folder: &Path, error: io::Error) -> WorkspaceError {

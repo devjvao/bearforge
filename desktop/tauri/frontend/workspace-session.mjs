@@ -69,6 +69,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     workspace: null,
     review: null,
     named: null,
+    creationRecovery: null,
     notice: '',
     choosing: false,
     creating: false,
@@ -299,6 +300,10 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     const latest = latestFolders.get(workspace.id);
     if (latest.issue) return;
     state.workspace = latest.workspace ?? summary;
+    const recoveryPath = state.creationRecovery?.path ?? state.creationRecovery?.issue?.path;
+    if (recoveryPath && displayFolder(recoveryPath) === displayFolder(state.workspace.folder)) {
+      state.creationRecovery = null;
+    }
     state.lastOpenedId = workspace.id;
     state.recentAttention = [];
     state.workspaceIssue = latest.issue;
@@ -470,10 +475,12 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
       workspace = await invoke('create_named_workspace', { name, expectedBinding });
     } catch (error) {
       named.error = error;
-      if (['stale_workspace_root', 'workspace_root_unconfigured', 'workspace_root_conflict'].includes(error?.code) ||
+      if (['stale_workspace_root', 'workspace_root_unconfigured', 'workspace_root_conflict',
+        'registry_missing', 'invalid_registry', 'registry_io'].includes(error?.code) ||
           error?.issue?.asset === 'workspace_root') {
         named.root = null;
       }
+      if (named.partial) state.creationRecovery = error;
     } finally {
       named.saving = false;
     }
@@ -492,8 +499,13 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     onChange();
   }
 
+  function dismissCreationRecovery() {
+    state.creationRecovery = null;
+    onChange();
+  }
+
   return {
-    state, dismissNotice, loadWorkspaces, openRegistered, closeWorkspace, choose, confirmCreation, cancelCreation,
+    state, dismissNotice, dismissCreationRecovery, loadWorkspaces, openRegistered, closeWorkspace, choose, confirmCreation, cancelCreation,
     openNamedCreation, cancelNamedCreation, checkNamedRoot, createNamedWorkspace, refresh,
   };
 }

@@ -147,9 +147,12 @@ fn root_and_bare_setting_refuse_overlaps_in_both_directions() {
 #[test]
 fn registering_the_root_through_the_existing_flow_blocks_future_named_creation() {
     let temp = tempfile::tempdir().unwrap();
-    let store = WorkspaceStore::new(temp.path().join("app"));
-    let root = directory(temp.path(), "root");
-    save(&store, &root);
+    let base = temp.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(base.join("app"));
+    let root = directory(&base, "root");
+    let WorkspaceRootStatus::Verified { binding, .. } = save(&store, &root) else {
+        panic!("expected a verified root");
+    };
     let FolderInspection::Empty(review) = store.inspect_folder(&root).unwrap() else {
         panic!("expected empty folder");
     };
@@ -160,6 +163,120 @@ fn registering_the_root_through_the_existing_flow_blocks_future_named_creation()
         WorkspaceRootStatus::Unavailable { issue: None, .. }
     ));
     assert!(store.review_workspace_root(&root).is_err());
+    assert_eq!(
+        store
+            .create_named_workspace("Child", &binding)
+            .unwrap_err()
+            .code(),
+        "workspace_root_conflict"
+    );
+    assert!(!root.join("Child").exists());
+    let saved = store.list_workspaces().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].workspace.id, existing.id);
+}
+
+#[test]
+fn a_missing_workspace_keeps_its_filesystem_equivalent_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    for (index, (saved_name, alias)) in [
+        ("TÉAM", "téam"),
+        ("Café", "Cafe\u{301}"),
+        ("STRAẞE", "strasse"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let store = WorkspaceStore::new(base.join(format!("app-{index}")));
+        let root = directory(&base, &format!("root-{index}"));
+        let WorkspaceRootStatus::Verified { binding, .. } = save(&store, &root) else {
+            panic!("expected a verified root");
+        };
+        let saved = directory(&root, saved_name);
+        if !root.join(alias).is_dir() {
+            continue;
+        }
+        let requested = if saved.file_name().and_then(|name| name.to_str()) == Some(alias) {
+            saved_name
+        } else {
+            alias
+        };
+        let FolderInspection::Empty(review) = store.inspect_folder(&saved).unwrap() else {
+            panic!("expected empty folder");
+        };
+        store.create_workspace(review).unwrap();
+        fs::remove_dir(saved).unwrap();
+        assert_eq!(
+            store
+                .create_named_workspace(requested, &binding)
+                .unwrap_err()
+                .code(),
+            "workspace_destination_claimed"
+        );
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        assert_eq!(store.list_workspaces().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a_replaced_workspace_keeps_its_claim_through_a_case_alias() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(base.join("app"));
+    let original = directory(&base, "TÉAM");
+    let alias = base.join("téam");
+    if !alias.is_dir() {
+        return;
+    }
+    let FolderInspection::Empty(review) = store.inspect_folder(&original).unwrap() else {
+        panic!("expected empty folder");
+    };
+    store.create_workspace(review).unwrap();
+    fs::rename(original, base.join("retained")).unwrap();
+    let candidate = directory(&alias, "Child");
+    assert_eq!(
+        store.review_workspace_root(&candidate).unwrap_err().code(),
+        "workspace_root_conflict"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_traversable_but_unlistable_root_still_claims_its_case_alias() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(base.join("app"));
+    let root = directory(&base, "Workspaces");
+    let alias = base.join("workspaces");
+    if !alias.is_dir() {
+        return;
+    }
+    save(&store, &root);
+    directory(&root, "Bare");
+    let original = fs::metadata(&root).unwrap().permissions();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o111)).unwrap();
+    let result = store.review_bare_storage(&alias.join("Bare"));
+    fs::set_permissions(&root, original).unwrap();
+    assert_eq!(result.unwrap_err().code(), "storage_overlap");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unrepresentable_native_root_is_rejected_before_review() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let store = WorkspaceStore::new(base.join("app"));
+    let path = base.join(OsStr::from_bytes(b"workspace-\xff"));
+    fs::create_dir(&path).unwrap();
+    let error = store.review_workspace_root(&path).unwrap_err();
+    assert_eq!(error.code(), "workspace_root_unrepresentable");
+    assert!(error.issue().is_none());
+    assert!(!store.data_dir().exists());
 }
 
 #[cfg(unix)]

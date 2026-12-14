@@ -42,6 +42,8 @@ let delayedRepairCatalog, delayedRepairStorage, delayedRepairStatus;
 let nextCatalogRead;
 let workspaceRoot = {kind:'unconfigured'};
 let workspaceRootReview;
+let workspaceRootPick, workspaceRootSaveError, namedWorkspaceResponse, backupPick;
+let bareStorageReadError;
 let existingFolderChoice;
 let existingSelection;
 const addedWorkspaces = [];
@@ -50,8 +52,9 @@ const rootBinding = 'team-projects-binding';
 const existingWorkspace = {id:'picked',name:'Existing folder',folder:'D:/elsewhere/Existing folder'};
 function observedWorkspaces() {
   const [alpha,beta] = workspaces;
-  const first = recoveredAlpha ? relocatedAlpha
-    : driftRecoveryFixture === 'paths' ? {...alpha,issue:workspaceMissing} : alpha;
+  let first = alpha;
+  if (recoveredAlpha) first = relocatedAlpha;
+  else if (driftRecoveryFixture === 'paths') first = {...alpha,issue:workspaceMissing};
   return [first,beta,...addedWorkspaces.map(workspace=>({...workspace,worktreeCount:0}))];
 }
 function checkoutStatus(branch, checkoutObservationStarted) {
@@ -117,6 +120,7 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
     case 'cancel_recovery_backup_review': return;
     case 'choose_recovery_backup':
       if (args.scope !== 'registry' || args.requestId !== 'registry-backup-review') throw Error('Expected the registry backup review');
+      if (backupPick) return backupPick.promise;
       return {scope:'registry',savedPath:'D:/data/state.json',observedPath:'D:/backup/state.json',
         members:[],blockers:['Review the operation journal before restoring this backup.']};
     case 'choose_workspace_folder':
@@ -181,6 +185,7 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
     }
     case 'get_bare_storage':
       if (delayedRepairStorage) return delayedRepairStorage.promise;
+      if (bareStorageReadError) throw bareStorageReadError;
       if (driftRecoveryFixture === 'registry') throw registryMissing;
       if (driftRecoveryFixture === 'empty-storage') {
         return {kind:'unavailable',folder:storageMissing.path,detail:storageMissing.message,issue:storageMissing};
@@ -190,6 +195,7 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
       if (driftRecoveryFixture === 'registry') throw registryMissing;
       return workspaceRoot;
     case 'choose_workspace_root':
+      if (workspaceRootPick) return workspaceRootPick.promise;
       workspaceRootReview = {token:String(calls.length),folder:rootFolder};
       return workspaceRootReview;
     case 'confirm_workspace_root':
@@ -197,10 +203,12 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
       if (!workspaceRootReview || args.token !== workspaceRootReview.token) throw Error('Expected the active Workspace Root review');
       workspaceRootReview = undefined;
       if (command === 'cancel_workspace_root') return;
+      if (workspaceRootSaveError) throw workspaceRootSaveError;
       workspaceRoot = {kind:'verified',folder:rootFolder,binding:rootBinding};
       return workspaceRoot;
     case 'create_named_workspace': {
       if (workspaceRoot.kind !== 'verified' || args.expectedBinding !== rootBinding) throw Error('Expected the displayed Workspace Root binding');
+      if (namedWorkspaceResponse) return namedWorkspaceResponse.promise;
       if (args.name === '../Outside') throw {code:'invalid_workspace_name',message:'Enter one folder name without path separators.'};
       if (args.name !== 'Release Notes') throw Error('Unexpected name submitted to named creation');
       const folder = rootFolder + '/' + args.name;
@@ -405,8 +413,10 @@ async function checkWorkspaceRootFlows() {
   check(by('create-named-workspace').disabled && count('choose_workspace_folder') === pickerCount,
     'unset Workspace Root blocks named creation without opening the folder picker');
   reachable('cancel-named-workspace');
+  Object.defineProperty(by('add-workspace'), 'checkVisibility', { configurable: true, value: undefined });
   click('cancel-named-workspace');
   await until(()=>!namedDialog.open && document.activeElement === by('add-workspace'), 'cancel focuses Add Workspace');
+  delete by('add-workspace').checkVisibility;
 
   existingFolderChoice = 'cancelled';
   click('choose-folder');
@@ -453,6 +463,70 @@ async function checkWorkspaceRootFlows() {
   click('confirm-workspace-root');
   await until(()=>!rootDialog.open && by('workspace-root-folder').textContent === rootFolder, 'saved Workspace Root');
   check(by('storage-folder').textContent === 'D:/bare', 'saving Workspace Root leaves bare repository location intact');
+  check(by('choose-workspace-root').textContent === 'Change Workspace Root' &&
+    by('recheck-workspace-root').textContent === 'Check Workspace Root again', 'saved Workspace Root controls identify their target');
+
+  bareStorageReadError = registryMissing;
+  click('recheck-storage');
+  const backupButton = by('review-storage-registry-backup');
+  await until(()=>backupButton.checkVisibility() && !backupButton.disabled, 'bare storage registry warning alongside a usable Workspace Root');
+  workspaceRootPick = Promise.withResolvers();
+  by('choose-workspace-root').focus();
+  click('choose-workspace-root');
+  await until(()=>backupButton.disabled, 'Workspace Root picking disables registry backup');
+  const backupCalls = count('begin_recovery_backup_review');
+  backupButton.dispatchEvent(new Event('click'));
+  workspaceRootPick.resolve(null);
+  workspaceRootPick = null;
+  await until(()=>document.activeElement === by('choose-workspace-root') && !backupButton.disabled,
+    'native Workspace Root picker cancellation returns focus without a review');
+  check(backupCalls === count('begin_recovery_backup_review'), 'blocked registry backup did not reserve a picker');
+
+  backupPick = Promise.withResolvers();
+  click('review-storage-registry-backup');
+  await until(()=>by('choose-workspace-root').disabled && count('begin_recovery_backup_review') === backupCalls + 1,
+    'registry backup picking disables Workspace Root choice');
+  const rootPicks = count('choose_workspace_root');
+  by('choose-workspace-root').dispatchEvent(new Event('click'));
+  backupPick.resolve(null);
+  backupPick = null;
+  await until(()=>!by('drift-recovery-dialog').open && !by('choose-workspace-root').disabled, 'registry backup picker canceled');
+  check(rootPicks === count('choose_workspace_root'), 'blocked Workspace Root choice did not open a picker');
+  bareStorageReadError = undefined;
+
+  const proposedFolder = 'E:\\Proposed Workspace Root';
+  const proposedIssue = {asset:'workspace_root',kind:'missing',path:'\\\\?\\' + proposedFolder,message:'Proposed folder went missing.'};
+  const proposedError = {code:'workspace_root_missing',message:proposedIssue.message,issue:proposedIssue};
+  workspaceRootPick = Promise.withResolvers();
+  click('choose-workspace-root');
+  workspaceRootPick.reject(proposedError);
+  workspaceRootPick = null;
+  await until(()=>by('workspace-root-error-path').textContent === proposedFolder &&
+    document.activeElement === by('choose-workspace-root'), 'rejected Workspace Root picker shows the proposed path and restores focus');
+  check(by('workspace-root-folder').textContent === rootFolder, 'picker failure preserves the saved root display');
+
+  workspaceRootReview = {token:'proposed-review',folder:proposedIssue.path};
+  workspaceRootPick = {promise:Promise.resolve(workspaceRootReview)};
+  click('choose-workspace-root');
+  await until(()=>rootDialog.open, 'proposed Workspace Root review');
+  workspaceRootPick = null;
+  workspaceRootSaveError = proposedError;
+  click('confirm-workspace-root');
+  await until(()=>!rootDialog.open && by('workspace-root-error-path').textContent === proposedFolder &&
+    by('workspace-root-folder').textContent === rootFolder, 'rejected Workspace Root save shows proposed and saved paths separately');
+  workspaceRootSaveError = undefined;
+
+  for (const retry of ['recheck-workspace-root','recheck-storage']) {
+    driftRecoveryFixture = 'registry';
+    click('settings-storage');
+    await until(()=>by('storage-error').textContent === registryMissing.message &&
+      by('workspace-root-error-message').textContent === registryMissing.message, 'both Storage reads report registry loss');
+    driftRecoveryFixture = undefined;
+    click(retry);
+    await until(()=>by('workspace-root-error').hidden && by('storage-error').hidden &&
+      !by('choose-workspace-root').disabled && !by('choose-storage').disabled && backupButton.hidden,
+      retry + ' clears both panels after registry recovery');
+  }
 
   click('show-workspaces');
   pickerCount = count('choose_workspace_folder');
@@ -464,12 +538,29 @@ async function checkWorkspaceRootFlows() {
   reachable('workspace-name');
   set('workspace-name','../Outside');
   reachable('create-named-workspace');
-  click('create-named-workspace');
-  await until(()=>by('named-workspace-error').textContent.includes('without path separators'), 'inline native name refusal');
+  namedWorkspaceResponse = Promise.withResolvers();
+  by('workspace-name').focus();
+  by('named-workspace-form').requestSubmit(by('create-named-workspace'));
+  await until(()=>by('workspace-name').disabled, 'name input is disabled during submitted creation');
+  namedWorkspaceResponse.reject({code:'invalid_workspace_name',message:'Enter one folder name without path separators.'});
+  namedWorkspaceResponse = null;
+  await until(()=>by('named-workspace-error').textContent.includes('without path separators') &&
+    document.activeElement === by('workspace-name'), 'inline delayed name refusal restores input focus');
   check(by('workspace-name').value === '../Outside' && namedDialog.open, 'invalid name remains editable');
   reachable('named-workspace-error');
 
   set('workspace-name','Release Notes');
+  namedWorkspaceResponse = Promise.withResolvers();
+  by('named-workspace-form').requestSubmit(by('create-named-workspace'));
+  await until(()=>by('workspace-name').disabled, 'binding revalidation is pending');
+  namedWorkspaceResponse.reject({code:'stale_workspace_root',message:'Check the current Workspace Root.'});
+  namedWorkspaceResponse = null;
+  await until(()=>document.activeElement === by('recheck-named-workspace-root') &&
+    by('open-workspace-root-settings').checkVisibility() && by('create-named-workspace').disabled,
+    'stale binding refuses creation and focuses the recheck action');
+  click('recheck-named-workspace-root');
+  await until(()=>!by('create-named-workspace').disabled && by('workspace-name').value === 'Release Notes',
+    'checking the new binding keeps the typed workspace name');
   reachable('create-named-workspace');
   click('create-named-workspace');
   await until(()=>!namedDialog.open && by('workspace-title').textContent === 'Release Notes' &&
@@ -488,6 +579,40 @@ async function checkWorkspaceRootFlows() {
   reachable('cancel-named-workspace');
   click('cancel-named-workspace');
   await until(()=>!namedDialog.open && document.activeElement === by('add-workspace'), 'cancel after collision returns focus');
+
+  click('add-workspace');
+  await until(()=>namedDialog.open && !by('create-named-workspace').disabled, 'ready to check partial folder creation');
+  set('workspace-name','Detached');
+  namedWorkspaceResponse = Promise.withResolvers();
+  click('create-named-workspace');
+  const detachedPath = rootFolder + '/Detached';
+  namedWorkspaceResponse.reject({code:'workspace_folder_created',message:'The folder was created. Use Add Existing Workspace.',path:detachedPath});
+  namedWorkspaceResponse = null;
+  await until(()=>by('register-created-workspace').checkVisibility(), 'detached folder action is available');
+  existingFolderChoice = 'cancelled';
+  click('register-created-workspace');
+  await until(()=>!namedDialog.open && by('workspace-creation-recovery').checkVisibility() &&
+    by('workspace-creation-recovery-path').textContent === detachedPath &&
+    document.activeElement === by('workspace-creation-recovery-detail'), 'canceling the recovery picker preserves the detached path');
+  click('dismiss-creation-recovery');
+
+  set('workspace-search','hidden by the active search');
+  click('add-workspace');
+  await until(()=>namedDialog.open && !by('create-named-workspace').disabled, 'ready to check uncertain registration');
+  set('workspace-name','Check status');
+  namedWorkspaceResponse = Promise.withResolvers();
+  click('create-named-workspace');
+  const unconfirmed = {id:'unconfirmed',name:'Check status',folder:rootFolder + '/Check status'};
+  addedWorkspaces.push(unconfirmed);
+  namedWorkspaceResponse.reject({code:'workspace_creation_unconfirmed',message:'Refresh Workspaces before retrying.',path:unconfirmed.folder});
+  namedWorkspaceResponse = null;
+  await until(()=>by('refresh-workspace-library').checkVisibility(), 'uncertain registry publication offers a refresh');
+  click('refresh-workspace-library');
+  await until(()=>!namedDialog.open && by('workspace-search').value === '' &&
+    by('workspace-list').querySelector('[data-workspace=unconfirmed]') &&
+    by('workspace-creation-recovery-path').textContent === unconfirmed.folder,
+    'refresh clears the active filter and keeps the uncertain path visible');
+  click('dismiss-creation-recovery');
 
   const issue = {asset:'workspace_root',kind:'missing',path:rootFolder,message:'Choose an available Workspace Root.'};
   workspaceRoot = {kind:'unavailable',folder:rootFolder,detail:issue.message,issue};

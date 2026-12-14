@@ -13,11 +13,15 @@ export function createStorageSession(invoke, onChange) {
 }
 
 function createFolderSettingSession(invoke, onChange = () => {}, resource, labels) {
-  const state = { status: null, review: null, phase: 'idle', loading: false, readFailed: false, readErrorCode: '', error: '' };
+  const state = {
+    status: null, review: null, phase: 'idle', loading: false,
+    readFailed: false, readErrorCode: '', error: '', errorIssue: null,
+  };
   let request = 0;
 
   function load() {
     if (state.phase !== 'idle' || state.review) return;
+    state.errorIssue = null;
     return readStatus('');
   }
 
@@ -52,11 +56,13 @@ function createFolderSettingSession(invoke, onChange = () => {}, resource, label
     if (state.phase !== 'idle' || state.loading || state.review || state.readFailed || !state.status) return;
     state.phase = 'choosing';
     state.error = '';
+    state.errorIssue = null;
     onChange();
     try {
       state.review = await invoke(`choose_${resource}`) ?? null;
     } catch (error) {
       state.error = messageFor(error, `Could not select a ${labels.folder}.`);
+      state.errorIssue = error?.issue ?? null;
     } finally {
       state.phase = 'idle';
       onChange();
@@ -73,6 +79,7 @@ function createFolderSettingSession(invoke, onChange = () => {}, resource, label
       else await invoke(`cancel_${resource}`, { token });
     } catch (error) {
       state.error = messageFor(error, save ? `Could not save this ${labels.location}.` : `Could not cancel the ${labels.review}.`);
+      state.errorIssue = error?.issue ?? null;
       if (save) await readStatus(state.error);
     } finally {
       state.phase = 'idle';

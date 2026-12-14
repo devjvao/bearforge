@@ -312,12 +312,26 @@ async fn choose_workspace_root(
             .transpose()
     })
     .await
-    .map_err(workspace_task_error)??;
+    .map_err(workspace_task_error)
+    .and_then(std::convert::identity);
     let mut selection =
         selection(&state.workspace_root_selection).map_err(workspace_root_selection_error)?;
-    Ok(reviewed.and_then(|review| {
-        selection.location_choice(generation, review, WorkspaceRootReview::folder)
-    }))
+    selection.resolve_workspace_root(generation, reviewed)
+}
+
+impl FolderSelection<WorkspaceRootReview> {
+    fn resolve_workspace_root(
+        &mut self,
+        generation: u64,
+        reviewed: Result<Option<WorkspaceRootReview>, InvokeError>,
+    ) -> Result<Option<StorageChoice>, InvokeError> {
+        if generation != self.generation {
+            return Ok(None);
+        }
+        Ok(reviewed?.and_then(|review| {
+            self.location_choice(generation, review, WorkspaceRootReview::folder)
+        }))
+    }
 }
 
 #[tauri::command]
@@ -397,68 +411,17 @@ fn workspace_command_error(
 ) -> InvokeError {
     let mut response = serde_json::json!({ "code": code, "message": message });
     if let Some(issue) = issue {
-        response["issue"] = serde_json::json!(issue);
+        response["issue"] = serde_json::json!({
+            "asset": issue.asset,
+            "kind": issue.kind,
+            "path": issue.path.to_string_lossy(),
+            "message": &issue.message,
+        });
     }
     if let Some(path) = path {
-        response["path"] = serde_json::json!(path);
+        response["path"] = serde_json::json!(path.to_string_lossy());
     }
     response.into()
-}
-
-#[cfg(test)]
-mod workspace_root_command_tests {
-    use super::*;
-
-    #[test]
-    fn root_review_can_only_be_taken_once_for_the_current_picker() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap().join("root");
-        std::fs::create_dir(&root).unwrap();
-        let store = WorkspaceStore::new(fixture.path().join("app"));
-        let mut slot = FolderSelection::default();
-        let obsolete = slot.begin();
-        let current = slot.begin();
-        let review = || store.review_workspace_root(&root).unwrap();
-        assert!(
-            slot.location_choice(obsolete, review(), WorkspaceRootReview::folder)
-                .is_none()
-        );
-        let choice = slot
-            .location_choice(current, review(), WorkspaceRootReview::folder)
-            .unwrap();
-        assert_eq!(choice.folder, root);
-        slot.cancel(&obsolete.to_string());
-        assert!(slot.take_review(&choice.token).is_some());
-        assert!(slot.take_review(&choice.token).is_none());
-
-        let canceled = slot.begin();
-        let choice = slot
-            .location_choice(canceled, review(), WorkspaceRootReview::folder)
-            .unwrap();
-        slot.cancel(&choice.token);
-        assert!(slot.take_review(&choice.token).is_none());
-        assert!(!store.data_dir().exists());
-    }
-
-    #[test]
-    fn missing_root_and_partial_registration_keep_structured_ipc_details() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap().join("missing");
-        let store = WorkspaceStore::new(fixture.path().join("app"));
-        let missing = workspace_root_error(store.review_workspace_root(&root).unwrap_err()).0;
-        assert_eq!(missing["code"], "workspace_root_missing");
-        assert_eq!(missing["issue"]["asset"], "workspace_root");
-        assert_eq!(missing["issue"]["path"], serde_json::json!(root));
-        let partial = workspace_command_error(
-            "workspace_folder_created",
-            "Folder created. Register it with Add Existing Workspace.".into(),
-            None,
-            Some(&root),
-        )
-        .0;
-        assert_eq!(partial["code"], "workspace_folder_created");
-        assert_eq!(partial["path"], serde_json::json!(root));
-    }
 }
 
 #[derive(Serialize)]
@@ -818,6 +781,124 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_review_can_only_be_taken_once_for_the_current_picker() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let store = WorkspaceStore::new(base.join("app"));
+        let mut slot = FolderSelection::default();
+        let obsolete = slot.begin();
+        let current = slot.begin();
+        let review = || {
+            store
+                .review_workspace_root(&root)
+                .map(Some)
+                .map_err(workspace_root_error)
+        };
+        assert!(
+            slot.resolve_workspace_root(obsolete, review())
+                .unwrap()
+                .is_none()
+        );
+        let choice = slot
+            .resolve_workspace_root(current, review())
+            .unwrap()
+            .unwrap();
+        assert_eq!(choice.folder, root);
+        slot.cancel(&obsolete.to_string());
+        assert!(slot.take_review(&choice.token).is_some());
+        assert!(slot.take_review(&choice.token).is_none());
+
+        let canceled = slot.begin();
+        let choice = slot
+            .resolve_workspace_root(canceled, review())
+            .unwrap()
+            .unwrap();
+        slot.cancel(&choice.token);
+        assert!(slot.take_review(&choice.token).is_none());
+        assert!(!store.data_dir().exists());
+    }
+
+    #[test]
+    fn superseded_workspace_root_picker_failures_are_discarded() {
+        let mut slot = FolderSelection::default();
+        let obsolete = slot.begin();
+        let current = slot.begin();
+        let failure = || {
+            Err(workspace_root_selection_error(
+                "injected picker error".into(),
+            ))
+        };
+        assert!(
+            slot.resolve_workspace_root(obsolete, failure())
+                .unwrap()
+                .is_none()
+        );
+        let error = slot
+            .resolve_workspace_root(current, failure())
+            .err()
+            .unwrap()
+            .0;
+        assert_eq!(error["code"], "workspace_root_selection");
+        assert_eq!(error["message"], "injected picker error");
+    }
+
+    #[test]
+    fn missing_root_and_partial_registration_keep_structured_ipc_details() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let root = base.join("missing");
+        let store = WorkspaceStore::new(base.join("app"));
+        let missing = workspace_root_error(store.review_workspace_root(&root).unwrap_err()).0;
+        assert_eq!(missing["code"], "workspace_root_missing");
+        assert_eq!(missing["issue"]["asset"], "workspace_root");
+        assert_eq!(missing["issue"]["path"], serde_json::json!(root));
+        let partial = workspace_command_error(
+            "workspace_folder_created",
+            "Folder created. Register it with Add Existing Workspace.".into(),
+            None,
+            Some(&root),
+        )
+        .0;
+        assert_eq!(partial["code"], "workspace_folder_created");
+        assert_eq!(partial["path"], serde_json::json!(root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_root_command_errors_display_unrepresentable_paths() {
+        use bearforge_tauri::{PathAsset, PathIssueKind};
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let root = base.join(OsStr::from_bytes(b"root-\xff"));
+        let store = WorkspaceStore::new(base.join("app"));
+        std::fs::create_dir(&root).unwrap();
+        let refused = workspace_root_error(store.review_workspace_root(&root).unwrap_err()).0;
+        assert_eq!(refused["code"], "workspace_root_unrepresentable");
+        assert!(!store.data_dir().exists());
+
+        let issue = PathIssue {
+            asset: PathAsset::WorkspaceRoot,
+            kind: PathIssueKind::Missing,
+            path: root.clone(),
+            message: "Workspace Root is missing.".into(),
+        };
+        let error = workspace_command_error(
+            "test_error",
+            issue.message.clone(),
+            Some(&issue),
+            Some(&root),
+        )
+        .0;
+        assert_eq!(error["issue"]["path"], root.to_string_lossy().as_ref());
+        assert_eq!(error["path"], root.to_string_lossy().as_ref());
+    }
 
     #[test]
     fn registry_io_keeps_its_code_for_read_only_backup_review() {
