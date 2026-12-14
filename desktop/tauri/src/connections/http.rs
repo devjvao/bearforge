@@ -1,10 +1,13 @@
 use super::*;
 use reqwest::{
     blocking::{Client, ClientBuilder},
-    header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, LINK, RETRY_AFTER},
+    header::{
+        ACCEPT, AGE, AUTHORIZATION, CACHE_CONTROL, HeaderMap, HeaderValue, LINK, RETRY_AFTER,
+    },
     redirect::Policy,
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
     error::Error,
     fmt,
@@ -17,20 +20,32 @@ use std::{
 };
 use url::Url;
 
-#[derive(Debug)]
 pub(super) struct Response {
     pub body: Vec<u8>,
     pub link: Option<String>,
-    pub account_headers: Vec<String>,
+    pub account_headers: Vec<HeaderValue>,
 }
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum RequestPurpose {
+    Read,
+    BitbucketVerification,
+}
+
 pub(super) trait Transport: Send + Sync {
-    fn get(&self, url: &Url, auth: &GitCredential) -> Result<Response, RequestError>;
+    fn get(
+        &self,
+        url: &Url,
+        auth: &GitCredential,
+        purpose: RequestPurpose,
+    ) -> Result<Response, RequestError>;
 }
 
 #[derive(Debug)]
 pub(super) enum RequestError {
     Message(String),
     Status(u16),
+    RateLimited { status: u16, retry: u64 },
     Timeout,
     Certificate,
     Unreachable,
@@ -61,9 +76,16 @@ impl RequestError {
     }
 
     fn bitbucket_verification(self) -> String {
+        const FORBIDDEN: &str = "The Bitbucket repository API returned HTTP 403. Check repository read permissions for the account and token, and the server's access policy.";
         match self {
             Self::Status(401) => "The Bitbucket repository API returned HTTP 401. Check your Bitbucket username, user HTTP access token, expiry, and the server's sign-in policy.".into(),
-            Self::Status(403) => "The Bitbucket repository API returned HTTP 403. Check repository read permissions for the account and token, and the server's access policy.".into(),
+            Self::Status(403) => FORBIDDEN.into(),
+            Self::RateLimited { status: 403, retry } => format!(
+                "{FORBIDDEN} The response also signalled a rate limit. Retry in {retry} seconds."
+            ),
+            Self::RateLimited { status, retry } => format!(
+                "The Bitbucket repository API reached its rate limit (HTTP {status}). Retry in {retry} seconds."
+            ),
             Self::Status(404) => "The Bitbucket repository API returned HTTP 404. Check the HTTPS installation URL and its context path.".into(),
             Self::Status(status @ 300..=399) => format!(
                 "The Bitbucket repository API redirected the request (HTTP {status}). Check the final installation URL and any sign-in or reverse proxy settings."
@@ -85,7 +107,9 @@ impl fmt::Display for RequestError {
             Self::Status(403) => "The token has insufficient provider permissions.",
             Self::Status(404) => "The provider resource is unavailable to this connection.",
             Self::Status(status) => return write!(f, "The provider request failed (HTTP {status})."),
-            Self::Timeout | Self::Certificate | Self::Unreachable => "The provider could not be reached over HTTPS. Check the installation and its TLS certificate.",
+            Self::RateLimited { retry, .. } => return write!(f, "The provider rate limit was reached. Retry in {retry} seconds."),
+            Self::Timeout => "The provider request timed out.",
+            Self::Certificate | Self::Unreachable => "The provider could not be reached over HTTPS. Check the installation and its TLS certificate.",
         })
     }
 }
@@ -150,7 +174,12 @@ pub(super) fn client_builder() -> ClientBuilder {
         .user_agent("Bearforge-Desktop")
 }
 impl Transport for Https<'_> {
-    fn get(&self, url: &Url, auth: &GitCredential) -> Result<Response, RequestError> {
+    fn get(
+        &self,
+        url: &Url,
+        auth: &GitCredential,
+        purpose: RequestPurpose,
+    ) -> Result<Response, RequestError> {
         static CLIENT: OnceLock<Result<Client, &'static str>> = OnceLock::new();
         let client = CLIENT
             .get_or_init(|| {
@@ -160,7 +189,7 @@ impl Transport for Https<'_> {
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        request(client, url, auth, self.cancelled)
+        request(client, url, auth, self.cancelled, purpose)
     }
 }
 pub(super) fn request(
@@ -168,6 +197,7 @@ pub(super) fn request(
     url: &Url,
     auth: &GitCredential,
     cancelled: Option<&AtomicBool>,
+    purpose: RequestPurpose,
 ) -> Result<Response, RequestError> {
     static GATES: OnceLock<GateMap> = OnceLock::new();
     let gate = GATES
@@ -187,12 +217,15 @@ pub(super) fn request(
     let mut credential =
         HeaderValue::from_str(auth.authorization()).map_err(|_| "Invalid provider credential.")?;
     credential.set_sensitive(true);
-    let mut response = client
+    let verification = purpose == RequestPurpose::BitbucketVerification;
+    let mut request = client
         .get(url.clone())
         .header(ACCEPT, "application/json")
-        .header(AUTHORIZATION, credential)
-        .send()
-        .map_err(RequestError::from_send)?;
+        .header(AUTHORIZATION, credential);
+    if verification {
+        request = request.header(CACHE_CONTROL, "no-cache, no-store");
+    }
+    let mut response = request.send().map_err(RequestError::from_send)?;
     let status = response.status().as_u16();
     let headers = response.headers();
     let exhausted = headers
@@ -207,13 +240,16 @@ pub(super) fn request(
             delay: Duration::from_secs(retry),
         });
         if refused {
-            return Err(RequestError::Message(format!(
-                "The provider rate limit was reached. Retry in {retry} seconds."
-            )));
+            return Err(RequestError::RateLimited { status, retry });
         }
     }
     if status != 200 {
         return Err(RequestError::Status(status));
+    }
+    // Age indicates the origin did not generate or validate this response for
+    // this request (RFC 9111, section 5.1), even if the reported age is zero.
+    if verification && headers.contains_key(AGE) {
+        return Err("The repository API returned a cached response. Check the reverse proxy cache settings.".into());
     }
     let link_headers = response
         .headers()
@@ -226,16 +262,16 @@ pub(super) fn request(
         .collect::<Result<Vec<_>, _>>()?;
     let link = (!link_headers.is_empty()).then(|| link_headers.join(", "));
     // A second field makes the identity ambiguous. Two values are enough to detect it.
-    let account_headers = headers
-        .get_all("x-ausername")
-        .iter()
-        .take(2)
-        .map(|header| {
-            std::str::from_utf8(header.as_bytes())
-                .unwrap_or_default()
-                .to_owned()
-        })
-        .collect();
+    let account_headers = if verification {
+        headers
+            .get_all("x-ausername")
+            .iter()
+            .take(2)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut body = Vec::new();
     response
         .by_ref()
@@ -288,22 +324,29 @@ fn verify_bitbucket_server(
     const NO_PAGE: &str = "The Bitbucket API did not return a repository page. Check the installation URL and any sign-in or reverse proxy settings.";
     const NO_IDENTITY: &str = "The Bitbucket repository API did not return a verified account identity. Check your username and whether the reverse proxy preserves the X-AUSERNAME response header.";
     let mut api = api_endpoint(c, &["repos"])?;
+    // Give every credential check a distinct cache key, including token replacement.
     api.query_pairs_mut()
         .append_pair("limit", "1")
-        .append_pair("permission", "REPO_READ");
+        .append_pair("permission", "REPO_READ")
+        .append_pair("bearforge_verify", &Uuid::new_v4().to_string());
     let response = http
-        .get(&api, auth)
+        .get(&api, auth, RequestPurpose::BitbucketVerification)
         .map_err(RequestError::bitbucket_verification)?;
     let page: serde_json::Value = serde_json::from_slice(&response.body).map_err(|_| NO_PAGE)?;
-    if !page["values"].is_array() {
-        return Err(NO_PAGE.into());
-    }
+    pages::bitbucket_page(&page, 0).map_err(|_| NO_PAGE)?;
     // The repository page is also available anonymously. Require the server's
     // authenticated identity even when the page contains visible repositories.
     let [account] = response.account_headers.as_slice() else {
         return Err(NO_IDENTITY.into());
     };
-    if !super::label(account, 250)
+    let bytes = account.as_bytes();
+    // Servlet connectors may send Latin-1. Do not reinterpret valid UTF-8 as a
+    // second candidate identity when it differs from the submitted username.
+    let account: Cow<'_, str> = match std::str::from_utf8(bytes) {
+        Ok(value) => Cow::Borrowed(value),
+        Err(_) => Cow::Owned(bytes.iter().copied().map(char::from).collect()),
+    };
+    if !super::label(&account, 250)
         || !account.eq_ignore_ascii_case(&c.username)
         || account.contains([',', ':'])
         || account.contains(char::is_whitespace)
@@ -314,7 +357,7 @@ fn verify_bitbucket_server(
         return Err(NO_IDENTITY.into());
     }
     Ok(VerifiedIdentity {
-        account: account.to_owned(),
+        account: account.into_owned(),
         github_user_id: None,
     })
 }
@@ -329,9 +372,8 @@ pub(super) fn verify_identity(
     if c.provider == Provider::BitbucketServer {
         return verify_bitbucket_server(c, &auth, http);
     }
-    let data: serde_json::Value =
-        serde_json::from_slice(&http.get(&api_endpoint(c, &["user"])?, &auth)?.body)
-            .map_err(|_| invalid)?;
+    let response = http.get(&api_endpoint(c, &["user"])?, &auth, RequestPurpose::Read)?;
+    let data: serde_json::Value = serde_json::from_slice(&response.body).map_err(|_| invalid)?;
     let (account, github_user_id) = match c.provider {
         Provider::Github => {
             let id = data["id"]

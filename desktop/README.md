@@ -51,6 +51,8 @@ Open **Connections → Add connection** and give the connection a name that dist
 
 For Bitbucket Server / Data Center, use the installation base URL as seen in your browser, such as `https://git.example.org/bitbucket`. Include the configured context path and port. Use your Bitbucket login for HTTPS Git and a personal token from **Manage account → HTTP access tokens** (called **Personal access tokens** on older versions). The account and token need read access to the repositories you want to use. [Atlassian HTTP access token documentation](https://confluence.atlassian.com/bitbucketserver/http-access-tokens-939515499.html)
 
+If your installation uses a reverse proxy, configure it to forward verification requests to Bitbucket with their authorization and query parameters intact. Keep the authenticated `X-AUSERNAME` response header and bypass the cache for authenticated REST requests.
+
 Choose **Verify and save**. Bearforge checks the provider identity before saving the connection. **Verify API** repeats the check. On Windows the token lives in Windows Credential Manager and the connection metadata lives in the desktop app’s local data. On macOS and Linux, Connections and Clone explain that native credential storage is unavailable before asking for a token.
 
 For GitHub, **Verify API** recognizes the same account after a username change and updates its displayed login. Older connections stored only the login. Verify an older connection while its original login still matches to record the account ID. If the login has already changed, use **Add connection** to verify the renamed account.

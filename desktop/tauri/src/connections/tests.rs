@@ -24,7 +24,12 @@ impl Fixture {
     }
 }
 impl Transport for Fixture {
-    fn get(&self, u: &Url, _: &GitCredential) -> Result<Response, http::RequestError> {
+    fn get(
+        &self,
+        u: &Url,
+        _: &GitCredential,
+        _: http::RequestPurpose,
+    ) -> Result<Response, http::RequestError> {
         self.seen.lock().unwrap().push(u.to_string());
         let (body, link) = self
             .responses
