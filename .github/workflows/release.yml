@@ -1,9 +1,11 @@
-name: Release
+name: CLI Release
 on:
   push:
-    tags: ['v[0-9]*']
+    tags: ['v*']
 permissions:
   contents: read
+env:
+  RELEASE_KIND: cli
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -16,8 +18,8 @@ jobs:
     outputs:
       commit: ${{ steps.tag.outputs.commit }}
       tag: ${{ steps.tag.outputs.tag }}
-      tag-class: ${{ steps.tag.outputs.tag-class }}
       desktop-version: ${{ steps.tag.outputs.desktop-version }}
+      make-latest: ${{ steps.tag.outputs.make-latest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,61 +32,13 @@ jobs:
   verify:
     needs: preflight
     uses: ./.github/workflows/ci.yml
+    with:
+      product: cli
     permissions:
       contents: read
-
-  desktop-windows:
-    needs: [preflight, verify]
-    if: needs.preflight.outputs.tag-class == 'stable'
-    runs-on: windows-2025
-    timeout-minutes: 60
-    environment: desktop-signing
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.preflight.outputs.commit }}
-          persist-credentials: false
-      - name: Package, self-sign, and smoke-test Windows x64 installer
-        shell: pwsh
-        env:
-          DESKTOP_VERSION: ${{ needs.preflight.outputs.desktop-version }}
-          DESKTOP_SIGNING_PFX_BASE64: ${{ secrets.DESKTOP_SIGNING_PFX_BASE64 }}
-          DESKTOP_SIGNING_PFX_PASSWORD: ${{ secrets.DESKTOP_SIGNING_PFX_PASSWORD }}
-          DESKTOP_SIGNING_CERT_SHA256: ${{ vars.DESKTOP_SIGNING_CERT_SHA256 }}
-        run: |
-          ./.github/scripts/package-desktop.ps1 -Version $env:DESKTOP_VERSION -OutputDirectory (Join-Path $env:RUNNER_TEMP 'bearforge-desktop') -Mode SelfSigned
-      - name: Attest Windows release artifacts
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
-        with:
-          subject-path: |
-            ${{ runner.temp }}/bearforge-desktop/bearforge-desktop_${{ needs.preflight.outputs.desktop-version }}_windows_amd64_setup.exe
-            ${{ runner.temp }}/bearforge-desktop/bearforge-desktop_${{ needs.preflight.outputs.desktop-version }}_windows_amd64.sbom.cdx.json
-            ${{ runner.temp }}/bearforge-desktop/bearforge-desktop_${{ needs.preflight.outputs.desktop-version }}_windows_amd64.cer
-      - name: Upload the attested Windows assets
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: desktop-windows-amd64
-          path: |
-            ${{ runner.temp }}/bearforge-desktop/bearforge-desktop_${{ needs.preflight.outputs.desktop-version }}_windows_amd64_setup.exe
-            ${{ runner.temp }}/bearforge-desktop/bearforge-desktop_${{ needs.preflight.outputs.desktop-version }}_windows_amd64.sbom.cdx.json
-            ${{ runner.temp }}/bearforge-desktop/bearforge-desktop_${{ needs.preflight.outputs.desktop-version }}_windows_amd64.cer
-          if-no-files-found: error
-          overwrite: true
 
   release:
-    needs: [preflight, verify, desktop-windows]
-    if: >-
-      ${{
-        !cancelled() &&
-        needs.preflight.result == 'success' &&
-        needs.verify.result == 'success' &&
-        ((needs.preflight.outputs.tag-class == 'stable' && needs.desktop-windows.result == 'success') ||
-         (needs.preflight.outputs.tag-class == 'cli-only' && needs.desktop-windows.result == 'skipped'))
-      }}
+    needs: [preflight, verify]
     runs-on: macos-latest
     timeout-minutes: 30
     permissions:
@@ -120,25 +74,14 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-checksums: dist/checksums.txt
-      - name: Create a fresh Windows artifact input directory
-        if: needs.preflight.outputs.tag-class == 'stable'
-        run: mkdir "$RUNNER_TEMP/bearforge-desktop-download"
-      - name: Download the same-run Windows assets
-        if: needs.preflight.outputs.tag-class == 'stable'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: desktop-windows-amd64
-          path: ${{ runner.temp }}/bearforge-desktop-download
-          digest-mismatch: error
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
           cosign-release: 'v3.1.4'
-      - name: Verify release inputs and sign the combined checksums
+      - name: Verify CLI release inputs and sign the checksums
         id: verified
         env:
           RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
           RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
-          DESKTOP_VERSION: ${{ needs.preflight.outputs.desktop-version }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SIGNING_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
@@ -155,7 +98,7 @@ jobs:
           RELEASE_PATHS: ${{ steps.verified.outputs.paths }}
           RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
           RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
-          DESKTOP_VERSION: ${{ needs.preflight.outputs.desktop-version }}
+          RELEASE_MAKE_LATEST: ${{ needs.preflight.outputs.make-latest }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SIGNING_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}

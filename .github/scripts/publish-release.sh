@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "${BASH_SOURCE[0]%/*}/release-files.sh"
+release_validate_inputs
+[[ "${RELEASE_MAKE_LATEST:-}" == "$release_make_latest" ]] || release_error 'Invalid Latest setting for this release tag.'
 
 check_tag() {
   local tag_ref="refs/tags/$RELEASE_TAG" refs digest ref tag_commit= peeled_commit=
@@ -42,8 +44,12 @@ releases=$(matching_releases)
 
 notes="$RUNNER_TEMP/release-notes.md"
 bash "${BASH_SOURCE[0]%/*}/release-notes.sh" > "$notes"
+case "$RELEASE_KIND" in
+  cli) title="Bearforge CLI $RELEASE_TAG" ;;
+  desktop) title="Bearforge Desktop ${RELEASE_TAG#desktop-}" ;;
+esac
 gh release create "$RELEASE_TAG" "${assets[@]}" --draft --verify-tag --generate-notes \
-  --notes-file "$notes" --title "Bearforge $RELEASE_TAG"
+  --notes-file "$notes" --title "$title"
 
 releases=$(matching_releases)
 draft_id=$(jq -e -r 'select(length == 1) | .[0] | select(.draft == true) | .id | numbers' <<< "$releases")
@@ -55,6 +61,7 @@ cmp -s "$remote" "$current" || release_error 'Draft asset inventory differs from
 check_tag
 # Publish by the ID whose assets were verified, even if another draft appears
 # for the same tag between the inventory check and the update.
-gh api --method PATCH "repos/$GH_REPO/releases/$draft_id" --field draft=false --raw-field "tag_name=$RELEASE_TAG" |
+gh api --method PATCH "repos/$GH_REPO/releases/$draft_id" --field draft=false \
+  --raw-field "tag_name=$RELEASE_TAG" --raw-field "make_latest=$RELEASE_MAKE_LATEST" |
   jq -e -r --arg tag "$RELEASE_TAG" --argjson id "$draft_id" '
     select(.id == $id and .tag_name == $tag and .draft == false) | .html_url | strings'

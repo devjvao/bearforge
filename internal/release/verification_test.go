@@ -19,30 +19,145 @@ func TestWorkflowPublishesOnlyAuthenticatedFiles(t *testing.T) {
 		ID, Name, Uses, Run string
 		Env, With           map[string]string
 	}
-	var workflow struct {
-		Jobs struct{ Release struct{ Steps []step } }
+	const list = "${{ steps.verified.outputs.paths }}"
+	for _, tc := range []struct {
+		file, product, pattern string
+	}{
+		{file: "release.yml", product: "cli", pattern: "v*"},
+		{file: "desktop-release.yml", product: "desktop", pattern: "desktop-v*"},
+	} {
+		t.Run(tc.product, func(t *testing.T) {
+			var workflow struct {
+				On struct {
+					Push struct{ Tags []string }
+				}
+				Env  map[string]string
+				Jobs map[string]struct {
+					Uses  string
+					With  map[string]string
+					Steps []step
+				}
+			}
+			raw, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", tc.file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := yaml.Unmarshal(raw, &workflow); err != nil {
+				t.Fatal(err)
+			}
+			tags := workflow.On.Push.Tags
+			if len(tags) != 1 || tags[0] != tc.pattern || workflow.Env["RELEASE_KIND"] != tc.product {
+				t.Fatalf("unexpected release trigger or kind: %v %q", tags, workflow.Env["RELEASE_KIND"])
+			}
+			checks := workflow.Jobs["verify"]
+			if checks.Uses != "./.github/workflows/ci.yml" || checks.With["product"] != tc.product {
+				t.Fatal("the workflow must require its own product checks")
+			}
+			var buildsCLI, packagesDesktop bool
+			for _, job := range workflow.Jobs {
+				for _, s := range job.Steps {
+					buildsCLI = buildsCLI || strings.Contains(s.Run, "go run ./cmd/release")
+					packagesDesktop = packagesDesktop || strings.Contains(s.Run, "package-desktop.ps1")
+				}
+			}
+			if buildsCLI != (tc.product == "cli") || packagesDesktop != (tc.product == "desktop") {
+				t.Fatal("workflow can only build its own product")
+			}
+			var verify, retain, publish step
+			for _, s := range workflow.Jobs["release"].Steps {
+				switch {
+				case s.ID == "verified":
+					verify = s
+				case strings.HasPrefix(s.Uses, "actions/upload-artifact@"):
+					retain = s
+				case s.Name == "Publish verified artifacts":
+					publish = s
+				}
+			}
+			if verify.Run != "bash .github/scripts/stage-release.sh" || publish.Run != "bash .github/scripts/publish-release.sh" || retain.With["path"] != list || publish.Env["RELEASE_PATHS"] != list {
+				t.Fatal("retained and published releases must consume the verified file list")
+			}
+			if publish.Env["RELEASE_MAKE_LATEST"] != "${{ needs.preflight.outputs.make-latest }}" {
+				t.Fatal("publication must use the preflight latest designation")
+			}
+			identity := "https://github.com/${{ github.repository }}/.github/workflows/" + tc.file + "@${{ github.ref }}"
+			if verify.Env["SIGNING_IDENTITY"] != identity || publish.Env["SIGNING_IDENTITY"] != identity {
+				t.Fatalf("release must use the Cosign identity for %s", tc.file)
+			}
+		})
 	}
-	raw, err := os.ReadFile("../../.github/workflows/release.yml")
+}
+
+func TestReleasePreflight(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("release preflight runs in Bash on Linux")
+	}
+	script, err := filepath.Abs("../../.github/scripts/release-preflight.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := yaml.Unmarshal(raw, &workflow); err != nil {
-		t.Fatal(err)
-	}
-	var verify, retain, publish step
-	for _, s := range workflow.Jobs.Release.Steps {
-		switch {
-		case s.ID == "verified":
-			verify = s
-		case strings.HasPrefix(s.Uses, "actions/upload-artifact@"):
-			retain = s
-		case s.Name == "Publish verified artifacts":
-			publish = s
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
+		return strings.TrimSpace(string(out))
 	}
-	const list = "${{ steps.verified.outputs.paths }}"
-	if verify.Run != "bash .github/scripts/stage-release.sh" || publish.Run != "bash .github/scripts/publish-release.sh" || retain.With["path"] != list || publish.Env["RELEASE_PATHS"] != list {
-		t.Fatal("retained and published releases must consume the verified file list")
+	git("init", "--object-format=sha1", "--quiet")
+	git("-c", "user.name=Release Test", "-c", "user.email=release@example.org",
+		"-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "test release commit")
+	commit := git("rev-parse", "HEAD")
+	git("update-ref", "refs/remotes/origin/main", commit)
+
+	for _, tc := range []struct {
+		kind, tag, version, latest string
+	}{
+		{kind: "cli", tag: "v1.1.0", latest: "true"},
+		{kind: "desktop", tag: "desktop-v0.1.0", version: "0.1.0", latest: "false"},
+		{kind: "cli", tag: "v65536.0.0", latest: "true"},
+		{kind: "cli", tag: "v1.1.0-rc.1+test", latest: "false"},
+		{kind: "desktop", tag: "desktop-v65535.65535.65535", version: "65535.65535.65535", latest: "false"},
+		{kind: "desktop", tag: "v1.1.0"},
+		{kind: "cli", tag: "desktop-v0.1.0"},
+		{kind: "cli", tag: "v01.1.0"},
+		{kind: "cli", tag: "v1.1"},
+		{kind: "cli", tag: "v1.1.0-rc.01"},
+		{kind: "desktop", tag: "desktop-v0.1"},
+		{kind: "desktop", tag: "desktop-v0.01.0"},
+		{kind: "desktop", tag: "desktop-v0.1.0-rc.1"},
+		{kind: "desktop", tag: "desktop-v0.1.0+test"},
+		{kind: "desktop", tag: "desktop-v0.1.65536"},
+	} {
+		t.Run(tc.kind+"/"+tc.tag, func(t *testing.T) {
+			ref := "refs/tags/" + tc.tag
+			git("update-ref", ref, commit)
+			output := filepath.Join(t.TempDir(), "output")
+			cmd := exec.CommandContext(t.Context(), "bash", script)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "RELEASE_KIND="+tc.kind, "GITHUB_REF="+ref, "GITHUB_REF_NAME="+tc.tag,
+				"GITHUB_SHA="+commit, "GITHUB_OUTPUT="+output)
+			result, err := cmd.CombinedOutput()
+			if tc.latest == "" {
+				if err == nil {
+					t.Fatalf("preflight accepted an invalid tag: %s", result)
+				}
+				if _, err := os.Stat(output); !os.IsNotExist(err) {
+					t.Fatalf("preflight emitted outputs for a rejected tag: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("preflight: %v\n%s", err, result)
+			}
+			want := "commit=" + commit + "\ntag=" + tc.tag + "\ndesktop-version=" + tc.version + "\nmake-latest=" + tc.latest + "\n"
+			if got, err := os.ReadFile(output); err != nil || string(got) != want {
+				t.Fatalf("unexpected preflight outputs: %q (%v), want %q", got, err, want)
+			}
+		})
 	}
 }
 
@@ -56,9 +171,9 @@ func TestReleaseScripts(t *testing.T) {
 		}
 		t.Skip("release workflow tests require jq")
 	}
-	const installer = "bearforge-desktop_1.2.3_windows_amd64_setup.exe"
-	const sbom = "bearforge-desktop_1.2.3_windows_amd64.sbom.cdx.json"
-	const certificate = "bearforge-desktop_1.2.3_windows_amd64.cer"
+	const installer = "bearforge-desktop_0.1.0_windows_amd64_setup.exe"
+	const sbom = "bearforge-desktop_0.1.0_windows_amd64.sbom.cdx.json"
+	const certificate = "bearforge-desktop_0.1.0_windows_amd64.cer"
 	const commit = "1234567890123456789012345678901234567890"
 	scripts, err := filepath.Abs("../../.github/scripts")
 	if err != nil {
@@ -66,22 +181,23 @@ func TestReleaseScripts(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, stageFailure, publishFailure string
-		cliOnly                            bool
+		desktop, prerelease                bool
 	}{
-		{name: "combined release"},
-		{name: "CLI-only release", cliOnly: true},
-		{name: "missing installer", stageFailure: "missing"},
-		{name: "missing certificate", stageFailure: "missing certificate"},
-		{name: "unexpected desktop asset", stageFailure: "extra"},
-		{name: "extra certificate", stageFailure: "extra certificate"},
-		{name: "changed installer", stageFailure: "altered"},
-		{name: "changed certificate", stageFailure: "altered certificate"},
-		{name: "attested digest under a different filename", stageFailure: "misnamed"},
+		{name: "CLI release"},
+		{name: "CLI prerelease", prerelease: true},
+		{name: "desktop release", desktop: true},
+		{name: "missing installer", desktop: true, stageFailure: "missing"},
+		{name: "missing certificate", desktop: true, stageFailure: "missing certificate"},
+		{name: "unexpected desktop asset", desktop: true, stageFailure: "extra"},
+		{name: "extra certificate", desktop: true, stageFailure: "extra certificate"},
+		{name: "changed installer", desktop: true, stageFailure: "altered"},
+		{name: "changed certificate", desktop: true, stageFailure: "altered certificate"},
+		{name: "attested digest under a different filename", desktop: true, stageFailure: "misnamed"},
 		{name: "duplicate CLI checksum entry", stageFailure: "duplicate"},
 		{name: "changed staged file", publishFailure: "changed"},
-		{name: "incomplete draft", publishFailure: "incomplete"},
+		{name: "incomplete draft", desktop: true, publishFailure: "incomplete"},
 		{name: "existing draft", publishFailure: "existing"},
-		{name: "tag moved after upload", publishFailure: "tag"},
+		{name: "tag moved after upload", desktop: true, publishFailure: "tag"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -89,10 +205,8 @@ func TestReleaseScripts(t *testing.T) {
 			runner := filepath.Join(dir, "runner temp")
 			desktop := filepath.Join(runner, "bearforge-desktop-download")
 			verified := filepath.Join(runner, "bearforge-verified")
-			for _, path := range []string{dist, desktop} {
-				if err := os.MkdirAll(path, 0700); err != nil {
-					t.Fatal(err)
-				}
+			if err := os.Mkdir(runner, 0700); err != nil {
+				t.Fatal(err)
 			}
 			write := func(path, body string) {
 				t.Helper()
@@ -108,18 +222,17 @@ func TestReleaseScripts(t *testing.T) {
 				}
 				return string(body)
 			}
-			version, tag := "1.2.3", "v1.2.3"
-			if tc.cliOnly {
-				version, tag = "", "v1.2.3-rc.1"
+			version, kind, tag, latest := "", "cli", "v1.1.0", "true"
+			if tc.prerelease {
+				tag, latest = "v1.1.0-rc.1", "false"
 			}
-			checksums := fmt.Sprintf("%x  archive.zip\n", sha256.Sum256([]byte("original")))
-			if tc.stageFailure == "duplicate" {
-				checksums += checksums
-			}
-			write(filepath.Join(dist, "checksums.txt"), checksums)
-			write(filepath.Join(dist, "archive.zip"), "original")
-			write(filepath.Join(dist, "foreign.zip"), "outside signed set")
-			if !tc.cliOnly {
+			names := []string{"archive.zip", "binary.sbom.cdx.json", "manifest.json"}
+			if tc.desktop {
+				version, kind, tag, latest = "0.1.0", "desktop", "desktop-v0.1.0", "false"
+				names = []string{certificate, sbom, installer}
+				if err := os.Mkdir(desktop, 0700); err != nil {
+					t.Fatal(err)
+				}
 				if tc.stageFailure != "missing" {
 					contents := "installer"
 					if tc.stageFailure == "altered" {
@@ -141,6 +254,21 @@ func TestReleaseScripts(t *testing.T) {
 				if tc.stageFailure == "extra certificate" {
 					write(filepath.Join(desktop, "other.cer"), "unexpected certificate")
 				}
+			} else {
+				if err := os.Mkdir(dist, 0700); err != nil {
+					t.Fatal(err)
+				}
+				var checksums strings.Builder
+				for _, name := range names {
+					content := "fixture " + name
+					write(filepath.Join(dist, name), content)
+					fmt.Fprintf(&checksums, "%x  %s\n", sha256.Sum256([]byte(content)), name)
+				}
+				if tc.stageFailure == "duplicate" {
+					checksums.WriteString(checksums.String())
+				}
+				write(filepath.Join(dist, "checksums.txt"), checksums.String())
+				write(filepath.Join(dist, "foreign.zip"), "outside signed set")
 			}
 			output := filepath.Join(runner, "output")
 			draft := filepath.Join(runner, "draft")
@@ -153,6 +281,7 @@ func TestReleaseScripts(t *testing.T) {
 				cmd.Dir = dir
 				cmd.Env = append(os.Environ(), "RUNNER_TEMP="+runner, "GITHUB_OUTPUT="+output,
 					"RELEASE_TAG="+tag, "GITHUB_REF=refs/tags/"+tag, "RELEASE_COMMIT="+commit, "DESKTOP_VERSION="+version,
+					"RELEASE_KIND="+kind, "RELEASE_MAKE_LATEST="+latest,
 					"GH_REPO=owner/repo", "SIGNING_IDENTITY=expected-signer", "DRAFT="+draft, "PUBLISHED="+published,
 					"REMOTE_ASSETS="+remoteAssets, "CAPTURE_ARGS="+captured, "PUBLISH_FAILURE="+tc.publishFailure)
 				cmd.Env = append(cmd.Env, "STAGE_FAILURE="+tc.stageFailure)
@@ -182,10 +311,6 @@ func TestReleaseScripts(t *testing.T) {
 			if err != nil {
 				t.Fatalf("stage: %v\n%s", err, result)
 			}
-			names := []string{"archive.zip"}
-			if !tc.cliOnly {
-				names = append(names, certificate, sbom, installer)
-			}
 			var checksumList strings.Builder
 			for _, name := range names {
 				fmt.Fprintf(&checksumList, "%x  %s\n", sha256.Sum256([]byte(read(filepath.Join(verified, name)))), name)
@@ -208,8 +333,13 @@ func TestReleaseScripts(t *testing.T) {
 				t.Fatalf("incorrect retained asset list: %q", got)
 			}
 			write(filepath.Join(verified, "late.zip"), "appeared after verification")
-			write(filepath.Join(dist, "archive.zip"), "changed outside the verified copy")
-			if read(paths[0]) != "original" {
+			inputPath := filepath.Join(dist, names[0])
+			if tc.desktop {
+				inputPath = filepath.Join(desktop, names[0])
+			}
+			original := read(inputPath)
+			write(inputPath, "changed outside the verified copy")
+			if read(paths[0]) != original {
 				t.Fatal("verified snapshot changed with the build directory")
 			}
 			switch tc.publishFailure {
@@ -273,7 +403,7 @@ git() {
 gh() {
   case "$1/$2" in
     attestation/verify)
-      [[ "$*" == *"--signer-workflow owner/repo/.github/workflows/release.yml"* && "$*" == *"--source-ref $GITHUB_REF"* && "$*" == *"--source-digest $RELEASE_COMMIT"* ]] || return 1
+      [[ "$*" == *"--signer-workflow owner/repo/.github/workflows/desktop-release.yml"* && "$*" == *"--source-ref $GITHUB_REF"* && "$*" == *"--source-digest $RELEASE_COMMIT"* ]] || return 1
       case "$3" in
         *_setup.exe) test "$(cat "$3")" = installer || return 1 ;;
         *.sbom.cdx.json) test "$(cat "$3")" = SBOM || return 1 ;;
@@ -298,7 +428,8 @@ gh() {
       touch "$DRAFT" ;;
     api/--method)
       [[ "$3" == PATCH && "$4" == repos/owner/repo/releases/42 && "$5" == --field && "$6" == draft=false &&
-         "$7" == --raw-field && "$8" == "tag_name=$RELEASE_TAG" ]] || return 1
+         "$7" == --raw-field && "$8" == "tag_name=$RELEASE_TAG" &&
+         "$9" == --raw-field && "${10}" == "make_latest=$RELEASE_MAKE_LATEST" ]] || return 1
       printf '%s\n' "$RELEASE_TAG" > "$PUBLISHED"
       printf '{"tag_name":"%s","draft":false,"id":42,"html_url":"https://example.org/released"}\n' "$RELEASE_TAG" ;;
     api/--paginate)
@@ -347,19 +478,23 @@ func TestPublishedVerificationCommands(t *testing.T) {
 	}
 	guide := fenced(read("docs/releases.md"))
 	generate := exec.Command(shell, "../../.github/scripts/release-notes.sh")
-	generate.Env = append(os.Environ(), "RELEASE_TAG=v0.2.0", "DESKTOP_VERSION=0.2.0", "SIGNING_IDENTITY=expected-signer")
+	const desktopIdentity = "https://github.com/devjvao/bearforge/.github/workflows/desktop-release.yml@refs/tags/desktop-v0.1.0"
+	generate.Env = append(os.Environ(), "RELEASE_KIND=desktop", "RELEASE_TAG=desktop-v0.1.0", "DESKTOP_VERSION=0.1.0", "SIGNING_IDENTITY="+desktopIdentity)
 	notes, err := generate.Output()
 	if err != nil {
 		t.Fatalf("generate notes: %v", err)
 	}
-	if !strings.Contains(string(notes), "bearforge-desktop_0.2.0_windows_amd64_setup.exe") {
+	if !strings.Contains(string(notes), "bearforge-desktop_0.1.0_windows_amd64_setup.exe") {
 		t.Fatal("release notes omit the desktop installer filename")
 	}
-	if !strings.Contains(string(notes), "bearforge-desktop_0.2.0_windows_amd64.cer") || !strings.Contains(string(notes), "self-signed") {
+	if !strings.Contains(string(notes), "bearforge-desktop_0.1.0_windows_amd64.cer") || !strings.Contains(string(notes), "self-signed") {
 		t.Fatal("release notes omit the self-signed desktop certificate")
 	}
+	if !strings.Contains(string(notes), desktopIdentity) || strings.Contains(string(notes), "Download a CLI archive") {
+		t.Fatal("desktop notes must use the desktop identity and describe only desktop assets")
+	}
 	generate = exec.Command(shell, "../../.github/scripts/release-notes.sh")
-	generate.Env = append(os.Environ(), "RELEASE_TAG=v0.2.0-rc.1", "DESKTOP_VERSION=", "SIGNING_IDENTITY=expected-signer")
+	generate.Env = append(os.Environ(), "RELEASE_KIND=cli", "RELEASE_TAG=v0.2.0", "DESKTOP_VERSION=", "SIGNING_IDENTITY=expected-signer")
 	cliOnlyNotes, err := generate.Output()
 	if err != nil {
 		t.Fatalf("generate CLI-only notes: %v", err)
@@ -368,7 +503,7 @@ func TestPublishedVerificationCommands(t *testing.T) {
 		t.Fatal("CLI-only release notes advertise desktop assets")
 	}
 	blocks := make(map[string]string)
-	for source, snippet := range map[string]string{"guide": guide, "notes": fenced(string(notes))} {
+	for source, snippet := range map[string]string{"guide": guide, "notes": fenced(string(cliOnlyNotes))} {
 		for _, checker := range []string{"sha256sum --check -", "shasum -a 256 -c -"} {
 			utility := strings.Fields(checker)[0]
 			if _, err := exec.LookPath(utility); err == nil {

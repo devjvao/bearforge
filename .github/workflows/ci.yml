@@ -4,10 +4,16 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+    inputs:
+      product:
+        description: Product to verify (all, cli, or desktop)
+        type: string
+        default: all
 permissions:
   contents: read
 jobs:
   test:
+    if: inputs.product != 'desktop'
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +35,7 @@ jobs:
         run: go test -race ./...
       - run: go build ./cmd/bearforge
   scale:
+    if: inputs.product != 'desktop'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -44,6 +51,7 @@ jobs:
 
   desktop-native:
     name: Desktop native (${{ matrix.os }})
+    if: inputs.product != 'cli'
     strategy:
       fail-fast: false
       matrix:
@@ -86,6 +94,7 @@ jobs:
 
   desktop-frontend:
     name: Desktop frontend
+    if: inputs.product != 'cli'
     runs-on: windows-latest
     timeout-minutes: 10
     defaults:
