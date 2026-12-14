@@ -69,10 +69,29 @@ export async function checkDesktopLayout({by, click, until, check, useResponses}
   click('show-repositories');
   const catalog = by('catalog-rows');
   await until(() => catalog.children.length === ids.length && !by('import-repositories').disabled, 'large repository catalog');
+  const filter = by('repository-filter');
+  const filterStyle = getComputedStyle(filter);
+  const searchStyle = getComputedStyle(by('import-query'));
+  for (const property of ['background-color', 'border-top', 'border-top-left-radius', 'padding-top', 'padding-inline-start']) {
+    check(filterStyle.getPropertyValue(property) === searchStyle.getPropertyValue(property),
+      'the repository filter uses the shared input ' + property);
+  }
+  check(filter.type === 'search' && filter.labels[0]?.textContent === 'Filter repositories',
+    'the repository filter retains its search type and accessible label');
+  filter.focus({preventScroll:true});
+  check(document.activeElement === filter && filter.tabIndex === 0, 'the repository filter can receive keyboard focus');
+  filter.value = ids.at(-1);
+  filter.dispatchEvent(new Event('input', {bubbles:true}));
+  check(catalog.children.length === 1 && catalog.firstElementChild.querySelector('strong').textContent === ids.at(-1),
+    'the repository filter finds the last repository by ID');
+  filter.value = '';
+  filter.dispatchEvent(new Event('input', {bubbles:true}));
+  check(catalog.children.length === ids.length && document.activeElement === filter,
+    'clearing the filter restores the catalog and preserves focus');
   catalog.focus();
   check(document.activeElement === catalog, 'repository catalog can receive keyboard scrolling');
   verifyScroll(catalog, catalog.lastElementChild.querySelector('strong'), [
-    ...shellControls, by('repositories-title'), by('import-repositories'), by('clone-repository'), by('repository-library-heading'), by('repository-filter'),
+    ...shellControls, by('repositories-title'), by('import-repositories'), by('clone-repository'), by('repository-library-heading'), filter,
   ]);
   check(page.scrollTop === 0, 'scrolling repository rows leaves the page at the top');
 
