@@ -388,11 +388,8 @@ try {
     [IO.File]::Copy($setups[0].FullName, $installer)
     Test-Installer $installer $scratch
     if ($null -ne $previewSession) {
-        try {
-            Remove-DesktopPreviewSigningSession $previewSession
-        } finally {
-            $previewSession = $null
-        }
+        Remove-DesktopPreviewSigningSession $previewSession
+        $previewSession = $null
     }
     New-DesktopSbom $scratch $sbom
     Assert-EmptyOutputDirectory $outputPath
