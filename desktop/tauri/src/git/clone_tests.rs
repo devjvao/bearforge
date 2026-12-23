@@ -303,7 +303,7 @@ fn local_upload_pack_trust_is_scoped_to_one_checkout() {
     }
     let git = Git::find().unwrap();
     let trusted = git
-        .upload_trust_file(&source, b"global\0*\0")
+        .upload_trust_file(&source, b"global\0*\0", &AtomicBool::new(false))
         .unwrap()
         .unwrap();
     let command_with_trust = |trusted: &tempfile::TempPath| {
@@ -324,18 +324,20 @@ fn local_upload_pack_trust_is_scoped_to_one_checkout() {
             "--get-all",
             "safe.directory",
         ]);
-        String::from_utf8(Git::read_command(command, "config").unwrap())
-            .unwrap()
-            .split_terminator('\0')
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+        String::from_utf8(
+            Git::read_command_cancellable(command, "config", &AtomicBool::new(false)).unwrap(),
+        )
+        .unwrap()
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
     };
     let upload = |path: &Path, trusted: &tempfile::TempPath| {
         let mut command = command_with_trust(trusted);
         command
             .args(["ls-remote", "--refs", "--"])
             .arg(local_clone::git_path(path).unwrap());
-        Git::read_command(command, "ls-remote")
+        Git::read_command_cancellable(command, "ls-remote", &AtomicBool::new(false))
     };
     let common_path = local_clone::git_path(&source.join(".git")).unwrap();
     assert_eq!(
@@ -384,7 +386,7 @@ fn local_upload_pack_trust_is_scoped_to_one_checkout() {
         ],
     );
     let linked_trust = git
-        .upload_trust_file(&linked, b"global\0*\0")
+        .upload_trust_file(&linked, b"global\0*\0", &AtomicBool::new(false))
         .unwrap()
         .unwrap();
     let linked_path = local_clone::git_path(&linked).unwrap();
@@ -399,7 +401,7 @@ fn local_upload_pack_trust_is_scoped_to_one_checkout() {
     assert!(upload(&linked, &linked_trust).is_ok());
     let only_root = format!("global\0{linked_path}\0");
     let limited = git
-        .upload_trust_file(&linked, only_root.as_bytes())
+        .upload_trust_file(&linked, only_root.as_bytes(), &AtomicBool::new(false))
         .unwrap()
         .unwrap();
     assert_eq!(trusted_paths(&limited), [linked_path]);

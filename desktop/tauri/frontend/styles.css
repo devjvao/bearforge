@@ -213,6 +213,8 @@ svg.i { flex: none; vertical-align: middle; }
 .catalog-storage-backup { align-self: flex-start; margin: 0 var(--panel-padding) 10px; }
 .catalog-name { font-weight: 600; min-width: 0; }
 .catalog-usage { margin-inline-start: auto; color: var(--muted); font-size: 12px; }
+.catalog-health-status { flex: none; margin: 0; padding: 6px var(--panel-padding); }
+.catalog-health-status:empty { padding-block: 0; }
 .catalog-filter { display: grid; gap: 6px; padding: 10px var(--panel-padding); }
 .catalog-workspaces { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 0; padding: 0; list-style: none; }
 .catalog-workspaces a { color: var(--text); text-underline-offset: 3px; }
@@ -277,7 +279,7 @@ tbody tr.selected th { box-shadow: inset 2px 0 var(--selected-edge); }
 #storage-description, #storage-detail, #workspace-root-description, #workspace-root-detail { color: var(--muted); }
 #storage-detail, #workspace-root-detail { margin-top: 6px; }
 .storage-content .notice { margin: 0; }
-#add-pointer-warning { white-space: pre-wrap; font: inherit; max-height: 30vh; overflow: auto; }
+#add-pointer-warning { white-space: pre-wrap; font: inherit; }
 
 wa-button::part(button), .button {
   min-height: var(--control-height);
@@ -323,6 +325,24 @@ dialog {
   border-radius: var(--panel-radius);
   box-shadow: 0 24px 80px #0005;
 }
+#add-dialog { width: min(37rem, calc(100% - 24px)); overflow-wrap: anywhere; }
+#add-dialog[open], #add-form { display: flex; flex-direction: column; }
+#add-form { min-height: 0; }
+#add-body { min-height: 0; overflow: auto; padding-inline: 5px; margin-inline: -5px; }
+#add-body:focus-visible { outline-offset: -2px; }
+#add-form > :not(#add-body) { flex-shrink: 0; }
+.add-repository-list { margin: 0; padding: 0 5px; min-inline-size: 0; max-height: 10rem; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+.add-repository-list label { display: flex; align-items: center; gap: 8px; padding: 6px 4px; }
+.operation-fields .add-repository-list label:not(:first-child) { margin-top: 0; border-top: 1px solid var(--border); }
+.add-repository-list input[type="checkbox"] { flex: none; width: 1rem; height: 1rem; }
+.add-branches { display: grid; gap: 8px; }
+.add-branches label { display: grid; gap: 4px; }
+#add-batch-summary { margin-block: 14px; }
+#add-review-rows article { padding-block: 10px; border-bottom: 1px solid var(--border); }
+#add-review-rows .operation-summary { margin-block: 8px; }
+#add-review-rows pre { white-space: pre-wrap; font: inherit; }
+.add-result-rows { margin: 8px 0 0; padding-inline-start: 20px; overflow-wrap: anywhere; }
+.add-result-rows li + li { margin-top: 4px; }
 #drift-recovery-dialog { width: min(560px, calc(100% - 24px)); overflow-wrap: anywhere; }
 #drift-recovery-dialog[open] { display: flex; flex-direction: column; overflow: auto; }
 #drift-recovery-dialog > :is(p, div) { margin-top: 12px; }
@@ -482,6 +502,7 @@ wa-button.primary:not([disabled]):hover::part(button), .button.button-primary:no
 #import-dialog { width: min(39rem, calc(100% - 2rem)); }
 #import-picker, #import-selection { margin-block: 1rem; }
 .import-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
+.import-match-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 .import-list { display: grid; max-height: 16rem; overflow-y: auto; }
 .import-option, .import-list > .import-item { padding: .65rem .4rem; border-bottom: 1px solid var(--border); }
 .import-option { display: grid; grid-template-columns: 1rem minmax(0, 1fr); gap: .7rem; align-items: start; }
@@ -529,13 +550,25 @@ wa-button.primary:not([disabled]):hover::part(button), .button.button-primary:no
 
 @media (max-height: 560px) {
   #repositories-view > #storage-advisories { flex: none; }
-  .content.catalog-page:has(#storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)) {
+  .content.catalog-page:has(
+    #repositories-view > .operation-result:not([hidden]),
+    #catalog-health-status:not(:empty),
+    #storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)
+  ) {
     overflow-y: auto;
   }
-  #repositories-view:has(#storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)) {
+  #repositories-view:has(
+    > .operation-result:not([hidden]),
+    #catalog-health-status:not(:empty),
+    #storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)
+  ) {
     flex: none;
   }
-  #repositories-view:has(#storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)) #catalog-rows {
+  #repositories-view:has(
+    > .operation-result:not([hidden]),
+    #catalog-health-status:not(:empty),
+    #storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)
+  ) #catalog-rows {
     max-height: min(34vh, 170px);
   }
 }

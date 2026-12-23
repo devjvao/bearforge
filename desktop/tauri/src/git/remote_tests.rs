@@ -109,8 +109,12 @@ fn https_is_anonymous_and_ssh_requires_a_trusted_host_and_key() {
     let git = Git::find().unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let command = |value| {
-        git.remote_command(&RemoteUrl::parse(value).unwrap(), scratch.path())
-            .unwrap()
+        git.remote_command(
+            &RemoteUrl::parse(value).unwrap(),
+            scratch.path(),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
     };
     let https = command("https://example.test/team/repo");
     let config: Vec<_> = https.get_args().collect();
@@ -164,7 +168,9 @@ fn git_matches_the_ephemeral_header_only_to_the_reviewed_https_repository() {
         ("https://example.test:8443/org/api.git", false),
         ("https://another.test/org/api.git", false),
     ] {
-        let mut cmd = git.remote_command(&url, home.path()).unwrap();
+        let mut cmd = git
+            .remote_command(&url, home.path(), &AtomicBool::new(false))
+            .unwrap();
         set_authorization(&mut cmd, &url, header).unwrap();
         assert!(
             cmd.get_args()

@@ -165,11 +165,16 @@ fn valid_path(path: &str) -> bool {
 const OPENSSH: &str = "ssh -oBatchMode=yes -oStrictHostKeyChecking=yes -oUpdateHostKeys=no -oPreferredAuthentications=publickey -oClearAllForwardings=yes -oForwardAgent=no -oPermitLocalCommand=no";
 
 impl Git {
-    fn remote_command(&self, url: &RemoteUrl, scratch: &Path) -> Result<Command, String> {
+    fn remote_command(
+        &self,
+        url: &RemoteUrl,
+        scratch: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Command, String> {
         let parent = scratch
             .parent()
             .ok_or("Could not isolate the Git transfer.")?;
-        let mut command = self.transport_command(url, scratch)?;
+        let mut command = self.transport_command(url, scratch, cancel)?;
         command
             .current_dir(scratch)
             .env("GIT_CEILING_DIRECTORIES", git_path(parent)?);
@@ -180,7 +185,9 @@ impl Git {
         &self,
         url: &RemoteUrl,
         isolated_home: &Path,
+        cancel: &AtomicBool,
     ) -> Result<Command, String> {
+        Self::check_read_cancel(cancel)?;
         let mut command = self.isolated_command();
         command
             .env_remove("SSH_ASKPASS")
@@ -224,7 +231,7 @@ impl Git {
         }
         if let Some((data, grant)) = &self.1 {
             let credential = crate::connections::ConnectionStore::new(data)
-                .git_credentials(grant, url.as_str())?;
+                .git_credentials_cancellable(grant, url.as_str(), cancel)?;
             set_authorization(&mut command, url, credential.authorization())?;
         }
         Ok(command)
@@ -238,7 +245,7 @@ impl Git {
     ) -> Result<(), String> {
         let scratch =
             tempfile::tempdir().map_err(|e| format!("Could not prepare the Git transfer: {e}"))?;
-        let mut cmd = self.remote_command(url, scratch.path())?;
+        let mut cmd = self.remote_command(url, scratch.path(), cancel)?;
         cmd.args([
             "clone",
             "--bare",
@@ -262,11 +269,20 @@ impl Git {
     }
 
     pub(crate) fn verify_remote_bare(&self, bare: &Path, url: &RemoteUrl) -> Result<(), String> {
-        if !self.is_bare(bare)? {
+        self.verify_remote_bare_cancellable(bare, url, &AtomicBool::new(false))
+    }
+
+    pub(super) fn verify_remote_bare_cancellable(
+        &self,
+        bare: &Path,
+        url: &RemoteUrl,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        if !self.is_bare_cancellable(bare, cancel)? {
             return Err("The staged repository is not a bare clone.".into());
         }
-        self.require_repo_root(bare, true)?;
-        if self.clone_origin(bare)? != url.as_str() {
+        self.require_repo_root_cancellable(bare, true, cancel)?;
+        if self.clone_origin_cancellable(bare, cancel)? != url.as_str() {
             return Err("The clone origin differs from the reviewed remote URL.".into());
         }
         Ok(())
@@ -299,7 +315,7 @@ fn set_authorization(cmd: &mut Command, url: &RemoteUrl, header: &str) -> Result
 pub(crate) fn verify_https_access(url: &str, authorization: &str) -> Result<(), String> {
     let url = RemoteUrl::parse(url)?;
     let git = Git::find().ok_or("Git is unavailable on PATH.")?;
-    let mut cmd = git.transport_command(&url, &git.0)?;
+    let mut cmd = git.transport_command(&url, &git.0, &AtomicBool::new(false))?;
     set_authorization(&mut cmd, &url, authorization)?;
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     cmd.arg(format!("--git-dir={null}"))

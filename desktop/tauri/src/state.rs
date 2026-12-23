@@ -216,16 +216,46 @@ impl Registry {
     pub(crate) fn read_with_revision_open(
         data: &storage::OpenDirectory,
     ) -> Result<(Self, Vec<u8>), WorkspaceError> {
+        let bytes = Self::read_revision_open(data)?;
+        Ok((Self::decode(&bytes)?, bytes))
+    }
+
+    pub(crate) fn read_revision_open(
+        data: &storage::OpenDirectory,
+    ) -> Result<Vec<u8>, WorkspaceError> {
         data.verify_location().map_err(storage_error)?;
         let file = data
             .open_regular_file(OsStr::new(STATE_FILE))
             .map_err(storage_error)?;
-        Self::decode_open(data, file)
+        let observed = storage::opened_file_identity(&file).map_err(storage_error)?;
+        let bytes = Self::registry_bytes_open(data, &file)?;
+        let current = data
+            .open_regular_file(OsStr::new(STATE_FILE))
+            .map_err(storage_error)?;
+        if storage::opened_file_identity(&current).map_err(storage_error)? != observed {
+            return Err(storage_error(io::Error::other(
+                "the workspace registry changed during inspection",
+            )));
+        }
+        data.verify_location().map_err(storage_error)?;
+        if bytes.len() as u64 > MAX_STATE {
+            return Err(registry_recovery_error(
+                "invalid_registry",
+                "The workspace registry exceeds 2 MiB.",
+            ));
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn read_open_allow_uninitialized(
         data: &storage::OpenDirectory,
     ) -> Result<Self, WorkspaceError> {
+        Self::read_with_revision_open_allow_uninitialized(data).map(|(registry, _)| registry)
+    }
+
+    pub(crate) fn read_with_revision_open_allow_uninitialized(
+        data: &storage::OpenDirectory,
+    ) -> Result<(Self, Vec<u8>), WorkspaceError> {
         data.verify_location().map_err(storage_error)?;
         let read = match data.open_regular_file(OsStr::new(STATE_FILE)) {
             Ok(file) => Self::decode_open(data, file),
@@ -241,7 +271,7 @@ impl Registry {
             Err(error) => Err(storage_error(error)),
         };
         data.verify_location().map_err(storage_error)?;
-        read.map(|(registry, _)| registry)
+        read
     }
 
     fn uninitialized(
@@ -283,12 +313,20 @@ impl Registry {
         data: &storage::OpenDirectory,
         file: File,
     ) -> Result<(Self, Vec<u8>), WorkspaceError> {
+        let bytes = Self::registry_bytes_open(data, &file)?;
+        Ok((Self::decode(&bytes)?, bytes))
+    }
+
+    fn registry_bytes_open(
+        data: &storage::OpenDirectory,
+        file: &File,
+    ) -> Result<Vec<u8>, WorkspaceError> {
         let mut bytes = Vec::new();
         file.take(MAX_STATE + 1)
             .read_to_end(&mut bytes)
             .map_err(storage_error)?;
         data.verify_location().map_err(storage_error)?;
-        Ok((Self::decode(&bytes)?, bytes))
+        Ok(bytes)
     }
 
     pub(crate) fn read_recovery_backup(
@@ -465,6 +503,7 @@ impl Registry {
             None::<fn() -> Result<(), WorkspaceError>>,
             storage::OpenDirectory::sync_entries,
         )
+        .map(drop)
     }
 
     pub(crate) fn publish_open_rechecked<Guard>(
@@ -472,7 +511,7 @@ impl Registry {
         data: &storage::OpenDirectory,
         verify_folder: impl FnOnce() -> Result<Guard, WorkspaceError>,
         before_replace: impl FnOnce() -> Result<(), WorkspaceError>,
-    ) -> Result<(), WorkspaceError> {
+    ) -> Result<Vec<u8>, WorkspaceError> {
         self.publish_with_sync(
             data,
             verify_folder,
@@ -487,7 +526,7 @@ impl Registry {
         verify_folder: impl FnOnce() -> Result<Guard, WorkspaceError>,
         before_replace: Option<impl FnOnce() -> Result<(), WorkspaceError>>,
         sync: impl FnOnce(&storage::OpenDirectory) -> io::Result<()>,
-    ) -> Result<(), WorkspaceError> {
+    ) -> Result<Vec<u8>, WorkspaceError> {
         let bytes = self.encoded()?;
         data.verify_location().map_err(storage_error)?;
         let mut staged = storage::bound_file::StagedFile::new(data).map_err(storage_error)?;
@@ -519,7 +558,8 @@ impl Registry {
             },
             storage_error,
         )?;
-        sync(data).map_err(storage_error)
+        sync(data).map_err(storage_error)?;
+        Ok(bytes)
     }
 }
 

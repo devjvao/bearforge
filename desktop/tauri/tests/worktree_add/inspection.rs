@@ -109,7 +109,7 @@ fn worktree_status_counts_a_staged_submodule_revision_without_fetching_or_initia
     );
 }
 
-fn case_collision_branch(repo: &Path) {
+pub(super) fn case_collision_branch(repo: &Path) {
     let blob = git(repo, &["rev-parse", "main:tracked.txt"]);
     let second = tempfile::NamedTempFile::new_in(repo).unwrap();
     fs::write(second.path(), b"second report").unwrap();

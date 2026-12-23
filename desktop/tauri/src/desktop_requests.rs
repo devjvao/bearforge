@@ -16,9 +16,7 @@ struct Request {
 
 impl RequestSlot {
     pub(crate) fn begin(&mut self) -> String {
-        if let Some(previous) = self.active.take() {
-            previous.cancel.store(true, Ordering::Release);
-        }
+        self.cancel_current();
         self.generation += 1;
         self.active = Some(Request {
             cancel: Arc::new(AtomicBool::new(false)),
@@ -43,10 +41,14 @@ impl RequestSlot {
     }
 
     pub(crate) fn finish(&mut self, id: &str) {
-        if id.parse::<u64>().ok() == Some(self.generation)
-            && let Some(flag) = self.active.take()
-        {
-            flag.cancel.store(true, Ordering::Release);
+        if self.is_current(id) {
+            self.cancel_current();
+        }
+    }
+
+    pub(crate) fn cancel_current(&mut self) {
+        if let Some(previous) = self.active.take() {
+            previous.cancel.store(true, Ordering::Release);
         }
     }
 }

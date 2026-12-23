@@ -35,7 +35,7 @@ impl Git {
         self.validate_add_branch_cancellable(branch, &AtomicBool::new(false))
     }
 
-    fn validate_add_branch_cancellable(
+    pub(crate) fn validate_add_branch_cancellable(
         &self,
         branch: &str,
         cancel: &AtomicBool,
@@ -63,10 +63,19 @@ impl Git {
     }
 
     pub(crate) fn verify_managed_origin(&self, bare: &Path, origin: &str) -> Result<(), String> {
+        self.verify_managed_origin_cancellable(bare, origin, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn verify_managed_origin_cancellable(
+        &self,
+        bare: &Path,
+        origin: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
         if Path::new(origin).is_absolute() {
-            self.verify_bare_clone(bare, Path::new(origin))
+            self.verify_bare_clone_cancellable(bare, Path::new(origin), cancel)
         } else {
-            self.verify_remote_bare(bare, &RemoteUrl::parse(origin)?)
+            self.verify_remote_bare_cancellable(bare, &RemoteUrl::parse(origin)?, cancel)
         }
     }
 
@@ -75,19 +84,30 @@ impl Git {
         bare: &Path,
         branch: &str,
     ) -> Result<Option<String>, String> {
-        self.validate_add_branch(branch)?;
-        let data = self.inspect_clone(
+        self.local_branch_tip_cancellable(bare, branch, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn local_branch_tip_cancellable(
+        &self,
+        bare: &Path,
+        branch: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>, String> {
+        self.validate_add_branch_cancellable(branch, cancel)?;
+        let data = self.inspect_clone_cancellable(
             bare,
             &[
                 "for-each-ref",
                 "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)",
                 "refs/heads/",
             ],
+            cancel,
         )?;
         let name = format!("refs/heads/{branch}");
         let mut conflict = false;
         let mut ref_format = None;
         for line in data.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
+            GitRead::preflight(cancel).check("for-each-ref")?;
             let fields: Vec<_> = line.trim_ascii_end().split(|b| *b == 0).collect();
             if fields.len() != 4 {
                 return Err("Git returned an incomplete branch record.".into());
@@ -101,24 +121,30 @@ impl Git {
                 return Ok(Some(parse_oid(fields[1])?));
             }
             if !conflict && let Ok(other) = std::str::from_utf8(fields[0]) {
-                conflict = self.branch_name_conflicts(bare, &name, other, &mut ref_format)?;
+                conflict =
+                    self.branch_name_conflicts(bare, &name, other, &mut ref_format, cancel)?;
             }
         }
         if conflict {
             return Err("The requested branch conflicts with the spelling or namespace of an existing branch.".into());
         }
-        self.reject_indirect_ref(bare, &name)?;
+        self.reject_indirect_ref(bare, &name, cancel)?;
         Ok(None)
     }
 
     // for-each-ref omits dangling symbolic refs. Git's no-deref create can
     // replace one, so distinguish one from an available new branch name.
-    fn reject_indirect_ref(&self, bare: &Path, name: &str) -> Result<(), String> {
+    fn reject_indirect_ref(
+        &self,
+        bare: &Path,
+        name: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
         let mut cmd = self.isolated_command();
         cmd.arg("-C")
             .arg(bare)
             .args(["symbolic-ref", "--no-recurse", "--quiet", name]);
-        let out = Self::read_command_output(cmd, "symbolic-ref")?;
+        let out = Self::read_command_output_cancellable(cmd, "symbolic-ref", cancel)?;
         if out.status.success() {
             return Err("An indirect ref already occupies the requested name.".into());
         }
@@ -126,7 +152,19 @@ impl Git {
     }
 
     fn registrations(&self, bare: &Path) -> Result<Vec<Registration>, String> {
-        let data = self.inspect_clone(bare, &["worktree", "list", "--porcelain", "-z"])?;
+        self.registrations_cancellable(bare, &AtomicBool::new(false))
+    }
+
+    fn registrations_cancellable(
+        &self,
+        bare: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Registration>, String> {
+        let data = self.inspect_clone_cancellable(
+            bare,
+            &["worktree", "list", "--porcelain", "-z"],
+            cancel,
+        )?;
         Self::parse_registrations(&data)
     }
 
@@ -487,9 +525,25 @@ impl Git {
         branch: &str,
         destination: &Path,
     ) -> Result<(), String> {
+        self.require_branch_available_cancellable(
+            bare,
+            branch,
+            destination,
+            &AtomicBool::new(false),
+        )
+    }
+
+    pub(crate) fn require_branch_available_cancellable(
+        &self,
+        bare: &Path,
+        branch: &str,
+        destination: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
         let name = format!("refs/heads/{branch}");
         let mut detached = false;
-        for record in self.registrations(bare)? {
+        for record in self.registrations_cancellable(bare, cancel)? {
+            GitRead::preflight(cancel).check("worktree list")?;
             if record.bare {
                 continue;
             }
@@ -517,11 +571,7 @@ impl Git {
         if detached {
             let directory = crate::storage::open_directory(bare)
                 .map_err(|_| "The managed bare repository could not be verified.")?;
-            if self.recovery_branch_reserved_by_operation(
-                &directory,
-                branch,
-                &AtomicBool::new(false),
-            )? {
+            if self.recovery_branch_reserved_by_operation(&directory, branch, cancel)? {
                 return Err(
                     "This branch is in use by a rebase or bisect in another worktree.".into(),
                 );
@@ -530,7 +580,12 @@ impl Git {
         Ok(())
     }
 
-    pub(crate) fn new_branch_base(&self, bare: &Path, branch: &str) -> Result<String, String> {
+    pub(crate) fn new_branch_base(
+        &self,
+        bare: &Path,
+        branch: &str,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
         // Git can retain per-branch settings independently of the ref. A new
         // branch must not silently pick up an old upstream or erase its config.
         let mut cmd = self.isolated_command();
@@ -540,17 +595,21 @@ impl Git {
             "--get-all",
             &format!("branch.{branch}.merge"),
         ]);
-        let settings = Self::read_command_output(cmd, "config")?;
+        let settings = Self::read_command_output_cancellable(cmd, "config", cancel)?;
         match settings.status.code() {
-            Some(1) => self.local_head_commit(bare),
+            Some(1) => self.local_head_commit(bare, cancel),
             Some(0) => Err("Git already has upstream settings for this branch name. Choose another name or review the repository's branch configuration.".into()),
             _ => Err("Could not inspect the repository's branch configuration.".into()),
         }
     }
 
-    fn local_head_commit(&self, bare: &Path) -> Result<String, String> {
+    fn local_head_commit(&self, bare: &Path, cancel: &AtomicBool) -> Result<String, String> {
         let commit = self
-            .inspect_clone(bare, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            .inspect_clone_cancellable(
+                bare,
+                &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                cancel,
+            )
             .map_err(
                 |_| "The managed repository needs a local HEAD commit to start a new branch.",
             )?;
@@ -568,16 +627,18 @@ impl Git {
     ) -> Result<(), String> {
         parse_oid(oid.as_bytes())?;
         let (proof, _) = operation_refs(operation_id)?;
-        if self.add_branch_prepared(bare, branch, oid, &proof)? {
+        if self.add_branch_prepared(bare, branch, oid, &proof, cancel)? {
             return Ok(());
         }
         if cancel.load(Ordering::Acquire) {
             return Err("Add worktree canceled.".into());
         }
-        if self.new_branch_base(bare, branch)? != oid {
+        if self.new_branch_base(bare, branch, cancel)? != oid {
             return Err("The local HEAD commit changed. Review the new branch again.".into());
         }
-        if let Some(conflict) = self.checkout_path_conflict(bare, workspace, oid, true)? {
+        if let Some(conflict) =
+            self.checkout_path_conflict_cancellable(bare, workspace, oid, true, cancel)?
+        {
             return Err(conflict);
         }
         if cancel.load(Ordering::Acquire) {
@@ -600,9 +661,10 @@ impl Git {
         branch: &str,
         oid: &str,
         proof: &str,
+        cancel: &AtomicBool,
     ) -> Result<bool, String> {
-        let existing = self.local_branch_tip(bare, branch)?;
-        let owned = self.private_ref(bare, proof)?;
+        let existing = self.local_branch_tip_cancellable(bare, branch, cancel)?;
+        let owned = self.private_ref_cancellable(bare, proof, cancel)?;
         match (existing.as_deref(), owned.as_deref()) {
             (None, None) => Ok(false),
             (Some(tip), Some(marker)) if tip == oid && marker == oid => Ok(true),
@@ -625,29 +687,24 @@ impl Git {
             name: branch,
             commit: oid,
         } = target;
-        self.validate_add_branch(branch)?;
+        self.validate_add_branch_cancellable(branch, cancel)?;
         parse_oid(oid.as_bytes())?;
         let (proof, fetched) = operation_refs(operation_id)?;
-        self.verify_managed_origin(bare, origin)?;
-        if self.add_branch_prepared(bare, branch, oid, &proof)? {
+        self.verify_managed_origin_cancellable(bare, origin, cancel)?;
+        if self.add_branch_prepared(bare, branch, oid, &proof, cancel)? {
             return Ok(());
         }
-        let fetch_tip = self.private_ref(bare, &fetched)?;
+        let fetch_tip = self.private_ref_cancellable(bare, &fetched, cancel)?;
         if fetch_tip.as_deref().is_some_and(|tip| tip != oid) {
             return Err("The private fetch reference changed.".into());
         }
         if cancel.load(Ordering::Acquire) {
             return Err("Add worktree canceled.".into());
         }
-        if self.origin_branch_tip(origin, branch)?.as_deref() != Some(oid) {
+        if self.origin_branch_tip(origin, branch, cancel)?.as_deref() != Some(oid) {
             return Err("The origin branch moved or disappeared. Review the branch again.".into());
         }
-        let commit_oid = format!("{oid}^{{commit}}");
-        if self
-            .inspect_clone(bare, &["rev-parse", "--verify", "--quiet", &commit_oid])
-            .ok()
-            .is_none_or(|data| data.trim_ascii_end() != oid.as_bytes())
-        {
+        if !self.commit_available_cancellable(bare, oid, cancel)? {
             if fetch_tip.is_some() {
                 return Err("The fetched commit is no longer available.".into());
             }
@@ -667,18 +724,21 @@ impl Git {
         cancel: &AtomicBool,
     ) -> Result<(), String> {
         let (proof, fetched) = operation_refs(operation_id)?;
-        if self.add_branch_prepared(bare, branch, oid, &proof)? {
+        if self.add_branch_prepared(bare, branch, oid, &proof, cancel)? {
             return Ok(());
         }
-        let fetch_tip = self.private_ref(bare, &fetched)?;
+        let fetch_tip = self.private_ref_cancellable(bare, &fetched, cancel)?;
         if cancel.load(Ordering::Acquire) {
             return Err("Add worktree canceled.".into());
         }
         // A remote-only commit first becomes inspectable here. Refuse an
         // unrepresentable tree before creating the local branch or checkout.
-        if let Some(conflict) = self.checkout_path_conflict(bare, workspace, oid, true)? {
+        if let Some(conflict) =
+            self.checkout_path_conflict_cancellable(bare, workspace, oid, true, cancel)?
+        {
             return Err(conflict);
         }
+        GitRead::preflight(cancel).check("update-ref")?;
         let mut transaction = format!("create refs/heads/{branch} {oid}\ncreate {proof} {oid}\n");
         if fetch_tip.is_some() {
             transaction.push_str(&format!("verify {fetched} {oid}\n"));
@@ -776,16 +836,26 @@ impl Git {
     }
 
     fn private_ref(&self, bare: &Path, name: &str) -> Result<Option<String>, String> {
-        let data = self.inspect_clone(
+        self.private_ref_cancellable(bare, name, &AtomicBool::new(false))
+    }
+
+    fn private_ref_cancellable(
+        &self,
+        bare: &Path,
+        name: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>, String> {
+        let data = self.inspect_clone_cancellable(
             bare,
             &[
                 "for-each-ref",
                 "--format=%(refname)%00%(objectname)%00%(symref)",
                 name,
             ],
+            cancel,
         )?;
         if data.is_empty() {
-            self.reject_indirect_ref(bare, name)?;
+            self.reject_indirect_ref(bare, name, cancel)?;
             return Ok(None);
         }
         let fields: Vec<_> = data.trim_ascii_end().split(|b| *b == 0).collect();
