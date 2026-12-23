@@ -16,7 +16,7 @@ import { createAdvisorySession } from './advisory-session.mjs';
 import { bindAdvisoryView } from './advisory-view.mjs';
 import { createDriftRecoverySession } from './drift-recovery-session.mjs';
 import { backupGuidance, bindDriftRecoveryView, canLocateOriginal, canReviewMissingCheckout, canReviewRegistryBackup } from './drift-recovery-view.mjs';
-import { loadRepositoryLibrary, setRecoveryBackupOpener, setRepositoryStorageIssue, setRepositoryWorkspaceOpener } from './repository-library.mjs';
+import { loadRepositoryLibrary, setRecoveryBackupOpener, setRepositoryRegistryAvailabilityListener, setRepositoryStorageIssue, setRepositoryWorkspaceOpener } from './repository-library.mjs';
 import { createWorkspaceSession, displayFolder, messageFor, needsAttention, pathIssueSummary, pathIssueTitle, workspaceLibrary } from './workspace-session.mjs';
 
 const elements = Object.fromEntries([...document.querySelectorAll('[id]')].map(element => [element.id, element]));
@@ -77,19 +77,17 @@ const prs = createPullRequestSession(invoke, render);
 const renderPullRequests = bindPullRequestsView(elements, prs, connections, () => navigate('connections'));
 const imports = createImportSession(invoke, render, reloadCatalogAfterMutation);
 const renderImport = bindImportView(elements, imports, connections, () => navigate('connections'));
-const additions = createWorktreeAddSession(invoke, render, async (workspaceId, repositoryId, succeeded) => {
+const additions = createWorktreeAddSession(invoke, render, async (workspaceId, repositoryId, succeeded, generation) => {
   if (succeeded) advisoryScan.invalidateScope('workspace', workspaceId);
-  await Promise.all([
-    session.loadWorkspaces(),
-    refreshRepositoryCatalog(),
-    session.state.workspace?.id === workspaceId ? session.refresh() : undefined,
-  ]);
-  if (succeeded && session.state.workspace?.id === workspaceId && session.state.rows.some(row => row.id === repositoryId)) {
-    attentionOnly = false;
-    selectedRepositoryId = repositoryId;
-    render();
+  let checkingWorkspace;
+  if (session.state.workspace?.id === workspaceId) {
+    if (succeeded && repositoryId && generation === selectionGeneration) {
+      preferredWorktree = {workspaceId, repositoryId, generation};
+    }
+    checkingWorkspace = session.refresh();
   }
-});
+  await Promise.all([checkingWorkspace, session.loadWorkspaces(), refreshRepositoryCatalog()]);
+}, () => selectionGeneration);
 const repairs = createOperationSession('repair', invoke, render, async (workspaceId, repositoryId, succeeded, generation) => {
   let checkingWorkspace;
   if (session.state.workspace?.id === workspaceId) {
@@ -136,6 +134,7 @@ let selectedRepositoryId;
 let preferredWorktree;
 let selectionGeneration = 0;
 let namedWorkspaceWasSaving = false;
+let catalogRegistryUnavailable = false;
 
 function reloadCatalogAfterMutation(_workspaceId, _repositoryId, succeeded) {
   if (succeeded) advisoryScan.invalidateScope('storage');
@@ -611,7 +610,7 @@ function renderAdvisories() {
   const workspace = visibleView === 'detail' && !elements['worktrees-panel'].hidden &&
     !session.state.openingId && !session.state.workspaceIssue && !session.state.statusError ? session.state.workspace : null;
   const status = storage.state.status;
-  const folder = visibleView === 'repositories' && !storage.state.loading && !storage.state.readFailed &&
+  const folder = visibleView === 'repositories' && !catalogRegistryUnavailable && !storage.state.loading && !storage.state.readFailed &&
     status?.kind === 'verified' ? status.folder : null;
   if (workspace && !session.state.loading) advisoryScan.setTarget('workspace', workspace.folder, workspace.id);
   else if (folder) advisoryScan.setTarget('storage', folder);
@@ -619,6 +618,13 @@ function renderAdvisories() {
   renderWorkspaceAdvisories(!!workspace, session.state.loading);
   renderStorageAdvisories(!!folder);
 }
+
+setRepositoryRegistryAvailabilityListener(unavailable => {
+  const restoreFocus = unavailable && elements['storage-advisories'].contains(document.activeElement);
+  catalogRegistryUnavailable = unavailable;
+  renderAdvisories();
+  if (restoreFocus) elements['retry-repositories'].focus({preventScroll:true});
+});
 
 function render() {
   const state = session.state;
@@ -717,7 +723,7 @@ function render() {
 function navigate(nextPage, keepSearch = false) {
   ++selectionGeneration;
   driftReview.close();
-  if (additions.state.form !== 'closed') void additions.close();
+  void additions.close();
   page = nextPage;
   if (!keepSearch) search.value = '';
   preferredWorktree = undefined;
@@ -733,6 +739,7 @@ function navigate(nextPage, keepSearch = false) {
 async function openWorkspace(workspaceId, repositoryId) {
   ++selectionGeneration;
   driftReview.close();
+  void additions.close();
   const selection = repositoryId ? { workspaceId, repositoryId } : undefined;
   preferredWorktree = selection;
   await session.openRegistered(workspaceId);
@@ -753,6 +760,7 @@ for (const name of ['repositories', 'connections', 'settings']) {
 }
 for (const section of settingsSections) {
   elements['settings-' + section].addEventListener('click', () => {
+    if (section !== settingsSection) void additions.close();
     settingsSection = section;
     elements['page-content'].scrollTop = 0;
     if (section === 'storage') reloadStorageSettings();
@@ -909,6 +917,7 @@ elements['retry-workspaces'].addEventListener('click', session.loadWorkspaces);
 for (const tab of ['worktrees-tab', 'pr-tab']) {
   elements[tab].addEventListener('click', () => {
     ++selectionGeneration;
+    if (tab === 'pr-tab') void additions.close();
     renderAdvisories();
   });
 }

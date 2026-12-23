@@ -19,6 +19,7 @@ use std::{
     collections::BTreeMap,
     num::NonZeroU64,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -173,7 +174,10 @@ impl ConnectionStore {
             .ok_or_else(|| "This connection is no longer available.".into())
     }
     fn credential(c: &Connection) -> Result<Envelope, String> {
-        let bytes = secret::read(&c.id)?;
+        Self::credential_cancellable(c, &AtomicBool::new(false))
+    }
+    fn credential_cancellable(c: &Connection, cancel: &AtomicBool) -> Result<Envelope, String> {
+        let bytes = secret::read_cancellable(&c.id, cancel)?;
         let e: Envelope =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid native credential.")?;
         // GitHub's login is presentation data once the vault contains its stable user ID.
@@ -427,12 +431,24 @@ impl ConnectionStore {
         binding: &GitGrantBinding,
         url: &str,
     ) -> Result<GitCredential, String> {
+        self.git_credentials_cancellable(binding, url, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn git_credentials_cancellable(
+        &self,
+        binding: &GitGrantBinding,
+        url: &str,
+        cancel: &AtomicBool,
+    ) -> Result<GitCredential, String> {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Reading the saved credential was canceled.".into());
+        }
         let s = self.saved(&binding.connection_id)?;
         s.connection.repository(url)?;
         if s.grants.get(url) != Some(&binding.grant_id) {
             return Err("Git authorization changed. Review the repository again.".into());
         }
-        let e = Self::credential(&s.connection)?;
+        let e = Self::credential_cancellable(&s.connection, cancel)?;
         Ok(s.connection.git_credential(&e.token))
     }
 }

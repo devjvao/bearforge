@@ -36,7 +36,7 @@ struct DesktopState {
     clone_selection: Mutex<FolderSelection<CloneReview>>,
     abandon_selection: Mutex<FolderSelection<bearforge_tauri::CloneAbandonReview>>,
     imports: Mutex<desktop_import::ImportSelections>,
-    worktree_selection: Mutex<FolderSelection<desktop_worktree::WorktreeReview>>,
+    worktree_selection: Mutex<desktop_worktree::WorktreeSelection>,
     operations: Arc<desktop_operations::RunningOperations>,
     inspections: Mutex<desktop_pull_requests::PullRequestInspections>,
     status_requests: Mutex<desktop_requests::RequestSlot>,
@@ -482,7 +482,7 @@ async fn list_repositories(
         store.list_repositories().map_err(workspace_read_error)
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(workspace_task_error)?
 }
 
 #[tauri::command]
@@ -759,7 +759,9 @@ fn main() {
             desktop_worktree::list_worktree_add_candidates,
             desktop_worktree::cancel_worktree_add_review,
             desktop_worktree::confirm_worktree_add,
+            desktop_worktree::begin_worktree_add_batch_review,
             desktop_worktree::review_worktree_add_batch,
+            desktop_worktree::cancel_worktree_add_batch_request,
             desktop_worktree::cancel_worktree_add_batch_review,
             desktop_worktree::confirm_worktree_add_batch,
             desktop_worktree::decide_worktree_pointers,

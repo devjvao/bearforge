@@ -875,6 +875,10 @@ fn resuming_an_add_verifies_each_effect_and_preserves_post_publication_commits()
         }
         let fresh = WorkspaceStore::new(f.store.data_dir().into());
         assert!(fresh.review_clone(&f.seed, "second").is_err());
+        assert_eq!(
+            fresh.list_worktree_add_operations().unwrap()[0].registered,
+            Some(phase == "Finishing operation")
+        );
         fresh
             .resume_worktree_add(&id, &AtomicBool::new(false), |_| {})
             .unwrap();

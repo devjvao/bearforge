@@ -5,23 +5,25 @@ function cancelCommand(review) {
   return review.entries ? 'cancel_worktree_add_batch_review' : 'cancel_worktree_add_review';
 }
 
-export function createWorktreeAddSession(invoke, onChange = () => {}, reload = () => {}) {
-  const operation = createOperationSession('add', invoke, onChange, reload);
+export function createWorktreeAddSession(invoke, onChange = () => {}, reload = () => {}, captureReloadContext) {
+  const operation = createOperationSession('add', invoke, onChange, reload, captureReloadContext);
   const state = Object.assign(operation.state, {
     form: 'closed', workspaceId: null, repositories: [], catalogEmpty: false,
     catalogFailed: false, formError: '', review: null, decision: null,
   });
   let request = 0;
+  let batchReviewRequest = null;
 
   async function loadRepositories() {
     if (state.form !== 'edit') return;
     const current = ++request;
+    const workspaceId = state.workspaceId;
     state.form = 'loading';
     state.formError = '';
     state.catalogFailed = false;
     onChange();
     try {
-      const result = await invoke('list_worktree_add_candidates', {workspaceId:state.workspaceId});
+      const result = await invoke('list_worktree_add_candidates', {workspaceId});
       if (current !== request) return;
       state.catalogEmpty = result.catalogEmpty;
       state.repositories = result.repositoryIds.map(id => ({id}));
@@ -54,13 +56,23 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
     if (!entries.every(entry => entry.branch && eligible.delete(entry.repositoryId))) return;
     const batch = entries.length > 1;
     const current = ++request;
+    const workspaceId = state.workspaceId;
     state.form = 'reviewing';
     state.formError = '';
     onChange();
     try {
-      const result = batch
-        ? await invoke('review_worktree_add_batch', {workspaceId:state.workspaceId, entries})
-        : await invoke('review_worktree_add', {workspaceId:state.workspaceId, ...entries[0]});
+      let result;
+      if (batch) {
+        const requestId = await invoke('begin_worktree_add_batch_review');
+        if (current !== request) {
+          await invoke('cancel_worktree_add_batch_request', {requestId});
+          return;
+        }
+        batchReviewRequest = requestId;
+        result = await invoke('review_worktree_add_batch', {workspaceId, entries, requestId});
+      } else {
+        result = await invoke('review_worktree_add', {workspaceId, ...entries[0]});
+      }
       if (current !== request) {
         await invoke(cancelCommand(result), {token:result.token});
         return;
@@ -72,7 +84,10 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
       state.formError = messageFor(error, batch ? 'Could not review the worktrees.' : 'Could not review the worktree.');
       state.form = 'edit';
     } finally {
-      if (current === request) onChange();
+      if (current === request) {
+        batchReviewRequest = null;
+        onChange();
+      }
     }
   }
 
@@ -81,7 +96,11 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
     return leaveReview('edit');
   }
 
-  async function close() {
+  function close() {
+    if (state.form === 'closed') {
+      ++request;
+      return;
+    }
     return leaveReview('closed');
   }
 
@@ -90,20 +109,25 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
     const previous = state.review;
     const deferred = state.decision;
     const workspaceId = state.workspaceId;
+    const requestId = batchReviewRequest;
+    batchReviewRequest = null;
     state.decision = null;
     state.form = form;
     state.review = null;
     if (form === 'closed') state.workspaceId = null;
     onChange();
-    if (!previous || deferred) return;
+    if ((!previous || deferred) && requestId === null) return;
     try {
-      await invoke(cancelCommand(previous), {token:previous.token});
+      if (requestId !== null) await invoke('cancel_worktree_add_batch_request', {requestId});
+      else await invoke(cancelCommand(previous), {token:previous.token});
     } catch (error) {
       if (current !== request) return;
       const message = messageFor(error, 'Could not discard the worktree review.');
       if (form === 'edit') state.formError = message;
       else {
         state.affectedWorkspaceId = workspaceId;
+        state.results = null;
+        state.started = Date.now();
         state.feedback = message;
         state.failed = true;
       }
@@ -111,9 +135,9 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
     }
   }
 
-  async function showOutcome(promise) {
+  async function showOutcome(run) {
     const current = request;
-    const result = await promise;
+    const result = await run();
     if (current !== request) return;
     const awaiting = result?.entries?.find(entry => entry.status === 'awaitingConsent');
     const decision = result?.status === 'awaitingConsent' ? result : awaiting;
@@ -142,9 +166,10 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
     state.review = null;
     state.workspaceId = null;
     state.form = 'closed';
-    if (decision) return showOutcome(operation.run('decide_worktree_pointers', {...decision, accept:acceptPointers}, review));
+    if (decision) return showOutcome(() => operation.run('decide_worktree_pointers', {...decision, accept:acceptPointers}, review));
     const command = review.entries ? 'confirm_worktree_add_batch' : 'confirm_worktree_add';
-    return showOutcome(operation.run(command, {token:review.token, acceptPointers}, {...review, workspaceId}).then(async result => {
+    return showOutcome(async () => {
+      const result = await operation.run(command, {token:review.token, acceptPointers}, {...review, workspaceId});
       if (result === undefined) {
         try {
           await invoke(cancelCommand(review), {token:review.token});
@@ -153,12 +178,12 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
         }
       }
       return result;
-    }));
+    });
   }
 
   return { state, open, reviewEntries, review: (repositoryId, branch) => reviewEntries([{repositoryId, branch}]),
     close, editReview, hasPointers, confirm: () => { if (!state.decision) return submit(false); },
     acceptPointers: () => { if (hasPointers()) return submit(true); },
     declinePointers: () => state.decision ? submit(false) : close(), loadRepositories,
-    dismissFeedback: operation.dismissFeedback, loadOperations: operation.loadOperations, resume: id => showOutcome(operation.resume(id)), pause: operation.pause };
+    dismissFeedback: operation.dismissFeedback, loadOperations: operation.loadOperations, resume: id => showOutcome(() => operation.resume(id)), pause: operation.pause };
 }

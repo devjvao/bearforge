@@ -35,6 +35,7 @@ function renderAddResults(list, results, previous) {
     const status = addStatuses[row.status];
     item.textContent = [
       row.repositoryId,
+      row.branch,
       status,
       row.registered && row.status !== 'completed' ? 'Workspace membership saved' : '',
       detail,
@@ -202,18 +203,22 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
       const sameWorkspace = kind !== 'add' || state.affectedWorkspaceId === workspaceSession.state.workspace?.id;
       const addResults = kind === 'add' && sameWorkspace ? state.results : null;
       const addOutcome = kind === 'add' && sameWorkspace && (state.failed || addResults) ? state.feedback : '';
-      const feedback = addOutcome || issue || (sameWorkspace && (state.failed || state.requestId) ? state.feedback : '')
+      const inlineIssue = kind === 'add' ? '' : issue;
+      const feedback = addOutcome || inlineIssue || (sameWorkspace && (state.failed || state.requestId) ? state.feedback : '')
         || (pending ? 'An unfinished operation needs attention.' : sameWorkspace ? state.feedback : '');
       // Repositories shares one recovery link for clone and import.
       const visible = kind === 'add' || kind === (showImport ? 'import' : 'clone');
       elements[kind + '-result'].hidden = !visible || (!feedback && !showRecovery);
       elements[kind + '-feedback'].textContent = feedback;
-      elements[kind + '-feedback'].toggleAttribute('data-error', (sameWorkspace && state.failed && !!state.feedback) || (!addOutcome && !!issue));
+      elements[kind + '-feedback'].toggleAttribute('data-error', (sameWorkspace && state.failed && !!state.feedback) || !!inlineIssue);
       elements['dismiss-' + kind].hidden = !sameWorkspace || !!state.requestId || !state.feedback || feedback !== state.feedback;
       elements['open-' + kind + '-recovery'].hidden = !showRecovery;
       elements['stop-' + kind].hidden = !state.requestId || !sameWorkspace;
       elements['stop-' + kind].disabled = state.pausing;
       if (kind === 'add') {
+        elements['add-feedback'].hidden = !feedback;
+        elements['add-recovery-error'].textContent = issue ?? '';
+        elements['add-recovery-error'].hidden = !issue;
         renderAddResults(elements['add-result-rows'], addResults, displayedInlineAdds);
         displayedInlineAdds = addResults;
       }
@@ -225,6 +230,11 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
     elements['recovery-feedback'].hidden = !recent.feedback;
     elements['recovery-feedback'].toggleAttribute('data-error', recent.failed);
     const recoveryAdds = recent === additions.state ? recent.results : null;
+    const workspaces = workspaceSession.state.workspaces;
+    const workspaceName = id => workspaces.find(w => w.id === id)?.name || id;
+    const addWorkspace = elements['recovery-add-workspace'];
+    addWorkspace.hidden = !recoveryAdds?.length;
+    addWorkspace.textContent = recoveryAdds?.length ? 'Workspace ' + workspaceName(recent.affectedWorkspaceId) : '';
     renderAddResults(elements['recovery-add-result-rows'], recoveryAdds, displayedRecoveryAdds);
     displayedRecoveryAdds = recoveryAdds;
     elements['stop-recovery'].hidden = !running;
@@ -237,9 +247,7 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
     status.toggleAttribute('data-error', !!issue);
     list.setAttribute('aria-busy', String(loading));
     elements['refresh-operations'].disabled = loading;
-    const workspaces = workspaceSession.state.workspaces;
     if (states.some((state, index) => displayedRecords[index] !== state.operations) || displayedWorkspaces !== workspaces) {
-      const workspaceName = id => workspaces.find(w => w.id === id)?.name || id;
       list.replaceChildren(...Object.entries(sessions).flatMap(([kind, session]) =>
         session.state.operations.map(record => recoveryRow(kind, record, workspaceName))));
       displayedRecords = states.map(state => state.operations);

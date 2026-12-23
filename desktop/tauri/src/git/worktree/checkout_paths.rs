@@ -8,22 +8,6 @@ use std::{
 struct Collision(Vec<u8>, Vec<u8>);
 
 impl Git {
-    pub(crate) fn checkout_path_conflict(
-        &self,
-        bare: &Path,
-        workspace: &Path,
-        commit: &str,
-        allow_probe: bool,
-    ) -> Result<Option<String>, String> {
-        self.checkout_path_conflict_cancellable(
-            bare,
-            workspace,
-            commit,
-            allow_probe,
-            &AtomicBool::new(false),
-        )
-    }
-
     pub(crate) fn checkout_path_conflict_cancellable(
         &self,
         bare: &Path,

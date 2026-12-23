@@ -82,9 +82,15 @@ fn a_missing_registry_with_operation_evidence_keeps_recovery_available() {
     let operation = pending.join("interrupted.json");
     fs::write(&operation, b"interrupted operation").unwrap();
     fs::rename(&registry, &backup).unwrap();
+    fs::remove_file(data.join("registry-initialized")).unwrap();
 
     let error = store.list_workspaces().unwrap_err();
     assert_eq!(error.code(), "registry_missing");
+    assert!(
+        error
+            .to_string()
+            .contains("operation directory still exists")
+    );
     assert!(error.to_string().contains("backup"));
     assert_eq!(
         store.list_repositories().unwrap_err().code(),

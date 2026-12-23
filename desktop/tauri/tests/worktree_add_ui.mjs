@@ -10,6 +10,7 @@ const candidates = (...repositoryIds) => ({repositoryIds, catalogEmpty:repositor
 test('review renders the pointer count, affected paths, cache behavior and deferred inspection', () => {
   const elements = new Proxy({}, {get: (values, key) => values[key] ??= {
     hidden:true, addEventListener() {}, replaceChildren() {}, focus() {}, showModal() { this.open = true; },
+    close() { this.open = false; }, getClientRects() { return []; },
   }});
   const state = {form:'review', repositories:[], review:{...reviewed, pointerCheckout:{kind:'pointers', paths:['ui/logo.bin'], count:12}}};
   const render = bindWorktreeAddView(elements, {state});
@@ -21,12 +22,26 @@ test('review renders the pointer count, affected paths, cache behavior and defer
   assert.match(warning.textContent, /cached assets/);
   assert.match(warning.textContent, /ui\/logo\.bin/);
   assert.match(warning.textContent, /additional paths omitted/i);
+  state.decision = {id:'operation'};
+  state.results = [{status:'notStarted'}];
+  render();
+  assert.equal(elements['add-pointer-follow-up'].hidden, false);
+  state.results = [{status:'completed'}];
+  render();
+  assert.equal(elements['add-pointer-follow-up'].hidden, true);
   state.review.pointerCheckout = {kind:'deferred'};
   render();
   assert.match(warning.textContent, /after fetching.*ask/i);
   state.review.pointerCheckout = {kind:'none'};
   render();
   assert.equal(warning.hidden, true);
+  state.form = 'closed';
+  state.review = null;
+  render();
+  assert.equal(elements['add-review-status'].textContent, '');
+  state.form = 'edit';
+  render();
+  assert.equal(elements['add-review-status'].textContent, '');
 });
 
 test('a pointer-only checkout needs explicit consent and reopening a deferred warning does not accept it', async () => {
@@ -219,27 +234,53 @@ const batchReview = {
   })),
 };
 
-test('a batch review sends all branch choices together and cancels a late batch token', async () => {
+test('leaving a batch review stops its native request and cancels a late token', async () => {
   const result = Promise.withResolvers();
+  const started = Promise.withResolvers();
   const calls = [];
   const add = createWorktreeAddSession(async (command, args) => {
     calls.push([command, args]);
     if (command === 'list_worktree_add_candidates') return batchCandidates;
-    if (command === 'review_worktree_add_batch') return result.promise;
-    assert.equal(command, 'cancel_worktree_add_batch_review');
+    if (command === 'begin_worktree_add_batch_review') return 'request';
+    if (command === 'review_worktree_add_batch') {
+      started.resolve(args);
+      return result.promise;
+    }
+    assert.ok(['cancel_worktree_add_batch_request', 'cancel_worktree_add_batch_review'].includes(command));
   });
   await add.open('w', []);
   await add.reviewEntries([batchEntries[0], batchEntries[0]]);
   assert.equal(calls.length, 1);
   const slow = add.reviewEntries(batchEntries);
-  assert.deepEqual(calls[1], ['review_worktree_add_batch', {workspaceId:'w', entries:batchEntries}]);
+  assert.deepEqual(await started.promise, {workspaceId:'w', entries:batchEntries, requestId:'request'});
   await add.close();
+  assert.deepEqual(calls.at(-1), ['cancel_worktree_add_batch_request', {requestId:'request'}]);
   await add.open('next', []);
   result.resolve(batchReview);
   await slow;
   assert.deepEqual(calls.at(-1), ['cancel_worktree_add_batch_review', {token:batchReview.token}]);
   assert.equal(add.state.workspaceId, 'next');
   assert.equal(add.state.review, null);
+});
+
+test('leaving during batch request allocation cancels the late request without starting review', async () => {
+  const allocation = Promise.withResolvers();
+  const calls = [];
+  const add = createWorktreeAddSession(async (command, args) => {
+    calls.push([command, args]);
+    if (command === 'list_worktree_add_candidates') return batchCandidates;
+    if (command === 'begin_worktree_add_batch_review') return allocation.promise;
+  });
+  await add.open('w');
+  const starting = add.reviewEntries(batchEntries);
+  await add.close();
+  allocation.resolve('late');
+  await starting;
+  assert.deepEqual(calls, [
+    ['list_worktree_add_candidates', {workspaceId:'w'}],
+    ['begin_worktree_add_batch_review', undefined],
+    ['cancel_worktree_add_batch_request', {requestId:'late'}],
+  ]);
 });
 
 test('partial batch consent opens while follow-up reads are unresolved and keeps per-row outcomes after declining', async () => {
@@ -258,6 +299,7 @@ test('partial batch consent opens while follow-up reads are unresolved and keeps
   const add = createWorktreeAddSession(async (command, args) => {
     calls.push([command,args]);
     if (command === 'list_worktree_add_candidates') return batchCandidates;
+    if (command === 'begin_worktree_add_batch_review') return 'request';
     if (command === 'review_worktree_add_batch') return {...batchReview, entries};
     if (command === 'confirm_worktree_add_batch') return stopped;
     if (command === 'list_worktree_add_operations') return list.promise;
@@ -290,6 +332,7 @@ test('known batch pointers require explicit consent and a refused confirmation d
   const add = createWorktreeAddSession(async (command, args) => {
     calls.push([command,args]);
     if (command === 'list_worktree_add_candidates') return batchCandidates;
+    if (command === 'begin_worktree_add_batch_review') return 'request';
     if (command === 'review_worktree_add_batch') return {...batchReview, entries};
     if (command === 'list_worktree_add_operations') return [];
     if (command === 'confirm_worktree_add_batch') throw { code:'staleReview', message:'The registry changed. Review the worktrees again.' };
@@ -304,4 +347,140 @@ test('known batch pointers require explicit consent and a refused confirmation d
   assert.equal(request.token, batchReview.token);
   assert.match(add.state.feedback, /Review the worktrees again/);
   assert.deepEqual(calls.at(-1), ['cancel_worktree_add_batch_review', {token:batchReview.token}]);
+});
+
+test('late batch LFS consent stays in recovery after navigation closes the prompt context', async () => {
+  const completion = Promise.withResolvers();
+  const [first, second, third] = batchReview.entries;
+  const summary = {...second, pointerCheckout:{kind:'pointers', count:1, paths:['asset.bin']}};
+  const add = createWorktreeAddSession(async command => {
+    if (command === 'list_worktree_add_candidates') return batchCandidates;
+    if (command === 'begin_worktree_add_batch_review') return 'request';
+    if (command === 'review_worktree_add_batch') return batchReview;
+    if (command === 'confirm_worktree_add_batch') return completion.promise;
+    if (command === 'list_worktree_add_operations') return [{...summary, id:'operation', canResume:true}];
+    if (command === 'resume_worktree_add') return {status:'awaitingConsent', id:'operation', token:'decision', summary};
+  });
+  await add.open('w');
+  await add.reviewEntries(batchEntries);
+  const confirming = add.confirm();
+  assert.equal(add.state.form, 'closed');
+  await add.close();
+  completion.resolve({status:'stopped', entries:[
+    {...first, status:'completed'},
+    {...summary, status:'awaitingConsent', id:'operation', token:'decision'},
+    {...third, status:'notStarted'},
+  ]});
+  await confirming;
+  assert.equal(add.state.form, 'closed');
+  assert.equal(add.state.decision, null);
+  assert.equal(add.state.operations[0].id, 'operation');
+  await add.resume('operation');
+  assert.equal(add.state.review, summary);
+});
+
+test('latest resumable journal evidence updates failed continuation and registration', async () => {
+  const oldRead = Promise.withResolvers();
+  const calls = [];
+  const [first, second] = batchReview.entries;
+  const record = {...second, id:'operation', canResume:true, registered:false};
+  const error = {code:'worktree_add_cancelled', message:'Checkout verification was interrupted.'};
+  let lists = 0;
+  const add = createWorktreeAddSession(async command => {
+    calls.push(command);
+    if (command === 'list_worktree_add_candidates') return batchCandidates;
+    if (command === 'begin_worktree_add_batch_review') return 'request';
+    if (command === 'review_worktree_add_batch') return {token:batchReview.token, entries:[first, second]};
+    if (command === 'confirm_worktree_add_batch') return {status:'stopped', entries:[
+      {...first, status:'completed'},
+      {...second, status:'pending', id:record.id, registered:false, error},
+    ]};
+    if (command === 'resume_worktree_add') throw Error('Finishing was interrupted.');
+    if (command === 'list_worktree_add_operations') {
+      switch (++lists) {
+        case 1: return [record];
+        case 2: return oldRead.promise;
+        case 3: return [{id:record.id, canResume:false}];
+        case 4: return [{...record, branch:'different/checkout', registered:true}];
+        default: return [{...record, registered:true}];
+      }
+    }
+  });
+  await add.open('w');
+  await add.reviewEntries(batchEntries.slice(0,2));
+  await add.confirm();
+  assert.match(add.state.feedback, /1 of 2 worktrees added.*Checkout verification was interrupted.*Resume the pending worktree/);
+  await add.resume(record.id);
+  assert.equal(add.state.results[1].status, 'unverified');
+  assert.equal(add.state.results[1].registered, undefined);
+  await add.loadOperations();
+  assert.equal(add.state.results[1].status, 'unverified');
+  await add.loadOperations();
+  assert.equal(add.state.results[1].status, 'unverified');
+  await add.loadOperations();
+  assert.equal(add.state.results[1].status, 'pending');
+  assert.equal(add.state.results[1].registered, true);
+  assert.match(add.state.feedback, /Finishing was interrupted.*Resume the pending worktree/);
+  oldRead.resolve([]);
+  await oldRead.promise;
+  assert.equal(add.state.results[1].status, 'pending');
+  assert.equal(calls.filter(command => command === 'resume_worktree_add').length, 1);
+});
+
+test('a failed discard in another workspace does not reuse prior batch outcomes', async () => {
+  const add = createWorktreeAddSession(async command => {
+    if (command === 'list_worktree_add_candidates') return batchCandidates;
+    if (command === 'begin_worktree_add_batch_review') return 'request';
+    if (command === 'review_worktree_add_batch') return batchReview;
+    if (command === 'confirm_worktree_add_batch') return {status:'completed',
+      entries:batchReview.entries.map(row => ({...row, status:'completed'}))};
+    if (command === 'list_worktree_add_operations') return [];
+    if (command === 'review_worktree_add') return {...reviewed,workspaceId:'next'};
+    if (command === 'cancel_worktree_add_review') throw Error('Could not discard this review.');
+  });
+  await add.open('w');
+  await add.reviewEntries(batchEntries);
+  await add.confirm();
+  assert.equal(add.state.results.length, 3);
+  await add.open('next');
+  await add.review('api','main');
+  await add.close();
+  assert.equal(add.state.affectedWorkspaceId, 'next');
+  assert.equal(add.state.results, null);
+  assert.equal(add.state.feedback, 'Could not discard this review.');
+});
+
+test('a native unverified checkpoint stays unverified when a journal with the same ID can be resumed', async () => {
+  const [first, second] = batchReview.entries;
+  const operation = {...second, id:'operation', canResume:true, registered:true};
+  let listed = [];
+  let resumed;
+  const add = createWorktreeAddSession(async (command, args) => {
+    if (command === 'list_worktree_add_candidates') return batchCandidates;
+    if (command === 'begin_worktree_add_batch_review') return 'request';
+    if (command === 'review_worktree_add_batch') return {token:batchReview.token, entries:[first, second]};
+    if (command === 'confirm_worktree_add_batch') return {status:'stopped', entries:[
+      {...first, status:'completed'},
+      {...second, id:operation.id, status:'unverified', canResume:false, error:{message:'The reviewed checkpoint changed.'}},
+    ]};
+    if (command === 'list_worktree_add_operations') return listed;
+    if (command === 'resume_worktree_add') {
+      resumed = args.id;
+      listed = [];
+      return {status:'completed'};
+    }
+  });
+  await add.open('w');
+  await add.reviewEntries(batchEntries.slice(0,2));
+  await add.confirm();
+  listed = [operation];
+  await add.loadOperations();
+  assert.equal(add.state.results[1].status, 'unverified');
+  assert.equal(add.state.results[1].registered, undefined);
+  assert.match(add.state.feedback, /The reviewed checkpoint changed/);
+  assert.deepEqual(add.state.operations, [operation]);
+  await add.resume(operation.id);
+  assert.equal(resumed, operation.id);
+  assert.equal(add.state.results, null);
+  assert.equal(add.state.feedback, 'Added tools.');
 });

@@ -133,11 +133,12 @@
                 <p id="add-feedback" role="status" tabindex="-1"></p>
                 <button type="button" class="notice-dismiss" id="dismiss-add" aria-label="Dismiss worktree notification" title="Dismiss worktree notification" hidden>×</button>
               </div>
-              <ul id="add-result-rows" class="add-result-rows" aria-label="Worktree addition results" hidden></ul>
+              <p id="add-recovery-error" class="notice" role="alert" hidden></p>
               <div class="page-actions">
                 <button id="stop-add" class="button" type="button" hidden>Pause</button>
                 <button id="open-add-recovery" class="button" type="button" hidden>Open operations and recovery</button>
               </div>
+              <ul id="add-result-rows" class="add-result-rows" aria-label="Worktree addition results" hidden></ul>
             </div>
             <div class="worktree-grid">
               <section class="panel" aria-labelledby="worktrees-title">
@@ -343,10 +344,11 @@
                   <p id="recovery-feedback" role="status" tabindex="-1" hidden></p>
                   <button type="button" class="notice-dismiss" id="dismiss-recovery" aria-label="Dismiss operation notification" title="Dismiss operation notification" hidden>×</button>
                 </div>
-                <ul id="recovery-add-result-rows" class="add-result-rows" aria-label="Worktree addition results" hidden></ul>
                 <p id="recovery-pause-note" class="subtle" hidden></p>
                 <button class="button" id="stop-recovery" type="button" hidden>Pause clone</button>
                 <div id="operation-list" role="list" aria-labelledby="operations-title"></div>
+                <p id="recovery-add-workspace" class="subtle" hidden></p>
+                <ul id="recovery-add-result-rows" class="add-result-rows" aria-label="Worktree addition results" hidden></ul>
               </div>
             </section>
           </section>
@@ -377,13 +379,15 @@
               <div><dt>Reviewed commit</dt><dd id="add-review-commit" class="mono"></dd></div>
               <div><dt>Checkout folder</dt><dd id="add-review-destination" class="mono"></dd></div>
             </dl>
+            <p id="add-pointer-follow-up" class="subtle" hidden>This decision applies to this checkout. Review the remaining worktrees separately.</p>
             <pre id="add-pointer-warning" class="notice" hidden></pre>
             <section id="add-batch-summary" aria-label="Reviewed worktrees" hidden>
               <p class="subtle">Workspace <span id="add-batch-workspace" class="mono"></span></p>
+              <p class="subtle">Bearforge adds worktrees in order and keeps completed checkouts if the batch stops. If Git LFS consent is requested later, your decision applies to that checkout. Review any remaining worktrees separately.</p>
               <div id="add-review-rows"></div>
             </section>
+            <p id="add-form-error" class="notice" role="alert" hidden></p>
           </div>
-          <p id="add-form-error" class="notice" role="alert" hidden></p>
           <div class="dialog-actions">
             <button id="cancel-add" class="button" type="button">Cancel</button>
             <button id="edit-add-review" class="button" type="button" hidden>Edit selection</button>

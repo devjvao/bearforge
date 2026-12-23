@@ -50,6 +50,23 @@ function reviewRow(entry) {
   return row;
 }
 
+function branchField(id) {
+  const label = document.createElement('label');
+  const name = document.createElement('span');
+  name.textContent = `Branch for ${id}`;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.dataset.repositoryId = id;
+  input.required = true;
+  input.placeholder = 'feature/my-change';
+  input.spellcheck = false;
+  input.autocapitalize = 'off';
+  input.autocomplete = 'off';
+  input.setAttribute('aria-describedby', 'add-branch-hint');
+  label.append(name, input);
+  return label;
+}
+
 export function bindWorktreeAddView(elements, session, openRepositories) {
   const dialog = elements['add-dialog'];
   const form = elements['add-form'];
@@ -57,10 +74,12 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
   const filter = elements['add-repository-filter'];
   const options = elements['add-repository-options'];
   const branches = elements['add-branches'];
+  const reviewButton = elements['review-add'];
   const selected = new Set();
-  const branchDrafts = new Map();
+  const branchFields = new Map();
   let shownRepositories;
   let shownReview;
+  let shownFormError;
 
   function showOptions() {
     const query = filter.value.trim().toLowerCase();
@@ -83,33 +102,38 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
   function showSelectionStatus(hasMatches) {
     const count = selected.size;
     elements['add-selection-status'].textContent = `${count} selected.${hasMatches ? '' : ' No matching repositories.'}`;
-    elements['review-add'].textContent = count > 1 ? `Review ${count} worktrees` : 'Review worktree';
-    elements['review-add'].disabled = count === 0 || session.state.form !== 'edit';
+    updateReviewAction();
+  }
+
+  function updateReviewAction() {
+    const {form, review, repositories} = session.state;
+    reviewButton.hidden = !!review || repositories.length === 0;
+    reviewButton.disabled = form !== 'edit' || selected.size === 0;
+    if (form === 'reviewing') {
+      reviewButton.textContent = 'Checking branches…';
+      return;
+    }
+    reviewButton.textContent = selected.size > 1 ? `Review ${selected.size} worktrees` : 'Review worktree';
   }
 
   function showBranches() {
     const entries = shownRepositories.filter(repo => selected.has(repo.id));
-    branches.replaceChildren(...entries.map(repo => {
-      const label = document.createElement('label');
-      const name = document.createElement('span');
-      name.textContent = `Branch for ${repo.id}`;
-      const input = document.createElement('input');
-      input.type = 'text';
-      input.dataset.repositoryId = repo.id;
-      input.value = branchDrafts.get(repo.id) ?? '';
-      input.required = true;
-      input.placeholder = 'feature/my-change';
-      input.spellcheck = false;
-      input.autocapitalize = 'off';
-      input.autocomplete = 'off';
-      input.setAttribute('aria-describedby', 'add-branch-hint');
-      label.append(name, input);
-      return label;
-    }));
+    for (const label of [...branches.children]) {
+      if (!selected.has(label.lastElementChild.dataset.repositoryId)) label.remove();
+    }
+    for (const [index, {id}] of entries.entries()) {
+      if (!branchFields.has(id)) branchFields.set(id, branchField(id));
+      const label = branchFields.get(id);
+      const atIndex = branches.children[index];
+      if (label !== atIndex) branches.insertBefore(label, atIndex ?? null);
+    }
     elements['add-branch-hint'].hidden = entries.length === 0;
   }
 
   filter.addEventListener('input', showOptions);
+  filter.addEventListener('keydown', event => {
+    if (event.key === 'Enter') event.preventDefault();
+  });
   options.addEventListener('change', ({target}) => {
     const id = target.dataset.repositoryId;
     if (!id) return;
@@ -117,9 +141,6 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
     else selected.delete(id);
     showBranches();
     showSelectionStatus(true);
-  });
-  branches.addEventListener('input', ({target}) => {
-    branchDrafts.set(target.dataset.repositoryId, target.value);
   });
   form.addEventListener('submit', event => {
     event.preventDefault();
@@ -145,6 +166,8 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
     const state = session.state;
     if (state.form === 'closed') {
       shownReview = null;
+      shownFormError = '';
+      elements['add-review-status'].textContent = '';
       if (dialog.open) {
         dialog.close();
         if (elements['operations-panel'].getClientRects().length) elements['operations-title'].focus();
@@ -159,13 +182,14 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
     const newReview = reviewed !== shownReview;
     const returnedToEdit = newReview && !reviewed && shownReview;
     const entries = reviewed?.entries;
-    const count = entries?.length ?? (reviewed ? 1 : selected.size);
+    const subject = entries ? `${entries.length} worktrees` : 'worktree';
     const hasOptions = state.repositories.length > 0;
     const loading = state.form === 'loading';
     const editing = state.form === 'edit';
     if (isNew) {
       selected.clear();
-      branchDrafts.clear();
+      branchFields.clear();
+      branches.replaceChildren();
       filter.value = '';
       shownRepositories = null;
       dialog.showModal();
@@ -186,9 +210,7 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
       if (shownRepositories.length === 1 && selected.size === 1) branches.querySelector('input').focus();
       else filter.focus();
     }
-    elements['add-title'].textContent = reviewed
-      ? (entries ? `Review ${count} worktrees` : 'Review worktree')
-      : 'Add worktrees';
+    elements['add-title'].textContent = reviewed ? `Review ${subject}` : 'Add worktrees';
     const status = reviewed ? '' : loading ? 'Reading managed repositories…'
       : !hasOptions && !state.catalogFailed ? state.catalogEmpty
         ? 'Clone a repository in Repositories to add it here.'
@@ -197,12 +219,14 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
     elements['add-catalog-status'].hidden = !status;
     elements['add-form-error'].textContent = state.formError;
     elements['add-form-error'].hidden = !state.formError;
+    if (state.formError && state.formError !== shownFormError) {
+      body.focus({preventScroll:true});
+      elements['add-form-error'].scrollIntoView({block:'start'});
+    }
+    shownFormError = state.formError;
     elements['retry-add-catalog'].hidden = !state.catalogFailed;
     elements['add-open-repositories'].hidden = !!reviewed || loading || hasOptions || state.catalogFailed;
-    elements['review-add'].hidden = !!reviewed || !hasOptions;
-    elements['review-add'].disabled = !editing || selected.size === 0;
-    elements['review-add'].textContent = state.form === 'reviewing' ? 'Checking branches…'
-      : selected.size > 1 ? `Review ${selected.size} worktrees` : 'Review worktree';
+    updateReviewAction();
     elements['add-summary'].hidden = !reviewed || !!entries;
     elements['add-batch-summary'].hidden = !entries;
     elements['confirm-add'].hidden = !reviewed;
@@ -211,8 +235,8 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
     const warning = elements['add-pointer-warning'];
     warning.textContent = pointerWarning(pointers);
     warning.hidden = !warning.textContent;
+    elements['add-pointer-follow-up'].hidden = !state.decision || !state.results?.some(row => row.status === 'notStarted');
     const acceptsPointers = (entries ?? [reviewed]).some(entry => entry?.pointerCheckout?.kind === 'pointers');
-    const subject = entries ? `${count} worktrees` : 'worktree';
     elements['confirm-add'].textContent = acceptsPointers
       ? `Accept pointer files and add ${subject}` : `Add ${subject}`;
     elements['cancel-add'].textContent = state.decision ? 'Decline and stop Add' : 'Cancel';
@@ -230,8 +254,8 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
     }
     if (newReview) {
       elements['add-review-status'].textContent = reviewed
-        ? (state.decision ? 'Review the Git LFS pointer files to continue.'
-          : `Review ready for ${count} ${count === 1 ? 'worktree' : 'worktrees'}.`)
+        ? (state.decision ? 'Review the Git LFS pointer files for this checkout.'
+          : `Review ready for ${entries ? subject : '1 worktree'}.`)
         : '';
       if (reviewed) {
         body.scrollTop = 0;

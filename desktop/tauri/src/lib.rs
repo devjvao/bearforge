@@ -29,9 +29,10 @@ mod workspace_root;
 pub use workspace_root::{NamedWorkspaceError, WorkspaceRootReview, WorkspaceRootStatus};
 mod workspace_status;
 pub use workspace_add::{
-    BranchSource, PointerCheckout, WorktreeAddBatchOutcome, WorktreeAddBatchReview,
-    WorktreeAddBatchSelection, WorktreeAddOperation, WorktreeAddOutcome, WorktreeAddReview,
-    WorktreeAddSummary,
+    BranchSource, PointerCheckout, WorktreeAddBatchEntry, WorktreeAddBatchEntryState,
+    WorktreeAddBatchError, WorktreeAddBatchOutcome, WorktreeAddBatchReview,
+    WorktreeAddBatchSelection, WorktreeAddBatchStatus, WorktreeAddOperation, WorktreeAddOutcome,
+    WorktreeAddReview, WorktreeAddSummary,
 };
 pub use workspace_pull_requests::{PullRequestObservation, WorkspacePullRequests};
 pub use workspace_relocation::WorkspaceRelocationReview;

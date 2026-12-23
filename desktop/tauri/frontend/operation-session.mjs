@@ -19,9 +19,26 @@ const workflows = {
   },
 };
 
-function addResultMessage(rows, detail = '') {
+function addResultMessage(rows, error) {
   const count = rows.filter(row => row.status === 'completed').length;
-  return `${count} of ${rows.length} worktrees added.${detail ? ' ' + detail : ''}`;
+  const detail = messageFor(error ?? rows.find(row => row.error)?.error, '');
+  const notStarted = rows.some(row => row.status === 'notStarted');
+  let action = '';
+  if (rows.some(row => row.status === 'awaitingConsent')) {
+    action = 'Review the Git LFS pointer files for the current checkout.';
+  } else if (rows.some(row => row.status === 'pending')) {
+    action = notStarted
+      ? 'Resume the pending worktree before reviewing the worktrees that did not start.'
+      : 'Resume the pending worktree in Operations and recovery.';
+  } else if (notStarted) {
+    action = 'Review the worktrees that did not start before adding them.';
+  }
+  return [`${count} of ${rows.length} worktrees added.`, detail, action].filter(Boolean).join(' ');
+}
+
+function sameAddCheckout(entry, record) {
+  return entry.workspaceId === record.workspaceId && entry.repositoryId === record.repositoryId &&
+    entry.branch === record.branch && entry.destination === record.destination;
 }
 
 export function createOperationSession(kind, invoke, onChange, reload, captureReloadContext = () => {}) {
@@ -32,6 +49,7 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
     affectedWorkspaceId: null, started: 0,
   };
   let listRequest = 0;
+  let batchAddError;
 
   async function loadOperations() {
     const current = ++listRequest;
@@ -40,7 +58,10 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
     onChange();
     try {
       const result = await invoke(workflow.list);
-      if (current === listRequest) state.operations = result;
+      if (current === listRequest) {
+        state.operations = result;
+        if (kind === 'add' && !state.requestId && state.results) reconcileAddOperations(result);
+      }
     } catch (error) {
       if (current === listRequest) state.operationsError = messageFor(error, 'Could not load pending operations.');
     } finally {
@@ -48,6 +69,24 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
         state.operationsLoading = false;
         onChange();
       }
+    }
+  }
+
+  function reconcileAddOperations(records) {
+    const resumable = new Map(records.filter(record => record.canResume === true).map(record => [record.id, record]));
+    const entries = state.results.map(entry => {
+      // A native refusal means the checkpoint was not verified for this batch.
+      if (entry.canResume === false || !entry.id || !['unverified', 'pending'].includes(entry.status)) return entry;
+      const operation = resumable.get(entry.id);
+      const matches = operation && sameAddCheckout(entry, operation);
+      const status = matches ? 'pending' : 'unverified';
+      const registered = matches ? operation.registered : undefined;
+      if (status === entry.status && registered === entry.registered) return entry;
+      return {...entry, status, registered};
+    });
+    if (entries.some((entry, index) => entry !== state.results[index])) {
+      state.results = entries;
+      state.feedback = addResultMessage(entries, batchAddError);
     }
   }
 
@@ -63,8 +102,12 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
     state.failed = false;
     let subject = record.repositoryId || 'workspace location';
     const batch = kind === 'add' && command === 'confirm_worktree_add_batch';
-    const continuingAdd = kind === 'add' && state.results?.some(row => row.id && row.id === args.id);
-    if (kind === 'add' && !continuingAdd) state.results = null;
+    const continuingAdd = kind === 'add' && state.results?.some(row =>
+      row.canResume !== false && row.id && row.id === args.id && sameAddCheckout(row, record));
+    if (kind === 'add') {
+      batchAddError = undefined;
+      if (!continuingAdd) state.results = null;
+    }
     if (batch) subject = `${record.entries.length} worktrees`;
     if (kind === 'import') {
       const count = record.rows.length;
@@ -102,19 +145,15 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
         added = result.entries.some(row => row.status === 'completed' || row.registered);
         completed = result.status === 'completed';
         state.failed = !completed && !awaiting;
-        const detail = awaiting ? 'Review the Git LFS pointer files to continue.'
-          : messageFor(result.error, result.entries.some(row => row.status === 'notStarted')
-            ? 'Review the worktrees that did not start before adding them.' : '');
-        state.feedback = addResultMessage(state.results, detail);
+        batchAddError = result.error;
+        state.feedback = addResultMessage(state.results, batchAddError);
         return result;
       }
       if (continuingAdd) {
         const status = result?.status ?? 'completed';
         state.results = state.results.map(row => row.id === args.id ? {...row, status, error:undefined} : row);
         completed = status === 'completed';
-        const detail = status === 'awaitingConsent' ? 'Review the Git LFS pointer files to continue.'
-          : state.results.some(row => row.status === 'notStarted') ? 'Review the worktrees that did not start before adding them.' : '';
-        state.feedback = addResultMessage(state.results, detail);
+        state.feedback = addResultMessage(state.results);
         return result;
       }
       if (kind === 'add' && (result?.status === 'awaitingConsent' || result?.status === 'declined')) {
@@ -140,8 +179,9 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
     } catch (error) {
       const detail = messageFor(error, 'The ' + workflow.label + ' could not finish.');
       if (continuingAdd) {
-        state.results = state.results.map(row => row.id === args.id ? {...row, status:'unverified', error} : row);
-        state.feedback = addResultMessage(state.results, detail);
+        const issue = typeof error?.message === 'string' ? error : {message:detail};
+        state.results = state.results.map(row => row.id === args.id ? {...row, status:'unverified', registered:undefined, error:issue} : row);
+        state.feedback = addResultMessage(state.results);
       } else {
         state.feedback = detail;
       }
@@ -157,14 +197,7 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
         // Release the review when the native repair has reported its outcome.
         void Promise.allSettled([reloadRecord(), loadOperations()]);
       } else if (kind === 'add') {
-        const failedRows = continuingAdd && state.failed ? state.results : null;
-        const checkPending = loadOperations().then(() => {
-          if (!failedRows || failedRows !== state.results || state.operationsLoading || state.operationsError) return;
-          if (!state.operations.some(row => row.id === args.id)) return;
-          state.results = failedRows.map(row => row.id === args.id ? {...row, status:'pending'} : row);
-          onChange();
-        });
-        void Promise.allSettled([checkPending, Promise.resolve().then(reloadRecord)]);
+        void Promise.allSettled([loadOperations(), Promise.resolve().then(reloadRecord)]);
       } else {
         await Promise.all([loadOperations(), reloadRecord()]);
       }

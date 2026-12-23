@@ -279,7 +279,7 @@ tbody tr.selected th { box-shadow: inset 2px 0 var(--selected-edge); }
 #storage-description, #storage-detail, #workspace-root-description, #workspace-root-detail { color: var(--muted); }
 #storage-detail, #workspace-root-detail { margin-top: 6px; }
 .storage-content .notice { margin: 0; }
-#add-pointer-warning { white-space: pre-wrap; font: inherit; max-height: 30vh; overflow: auto; }
+#add-pointer-warning { white-space: pre-wrap; font: inherit; }
 
 wa-button::part(button), .button {
   min-height: var(--control-height);
@@ -331,7 +331,6 @@ dialog {
 #add-body { min-height: 0; overflow: auto; padding-inline: 5px; margin-inline: -5px; }
 #add-body:focus-visible { outline-offset: -2px; }
 #add-form > :not(#add-body) { flex-shrink: 0; }
-#add-form-error { max-height: 25dvh; overflow: auto; }
 .add-repository-list { margin: 0; padding: 0 5px; min-inline-size: 0; max-height: 10rem; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); }
 .add-repository-list label { display: flex; align-items: center; gap: 8px; padding: 6px 4px; }
 .operation-fields .add-repository-list label:not(:first-child) { margin-top: 0; border-top: 1px solid var(--border); }
@@ -551,13 +550,25 @@ wa-button.primary:not([disabled]):hover::part(button), .button.button-primary:no
 
 @media (max-height: 560px) {
   #repositories-view > #storage-advisories { flex: none; }
-  .content.catalog-page:has(#storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)) {
+  .content.catalog-page:has(
+    #repositories-view > .operation-result:not([hidden]),
+    #catalog-health-status:not(:empty),
+    #storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)
+  ) {
     overflow-y: auto;
   }
-  #repositories-view:has(#storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)) {
+  #repositories-view:has(
+    > .operation-result:not([hidden]),
+    #catalog-health-status:not(:empty),
+    #storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)
+  ) {
     flex: none;
   }
-  #repositories-view:has(#storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)) #catalog-rows {
+  #repositories-view:has(
+    > .operation-result:not([hidden]),
+    #catalog-health-status:not(:empty),
+    #storage-advisories:not([hidden]) .advisory-content > :not([hidden], :empty)
+  ) #catalog-rows {
     max-height: min(34vh, 170px);
   }
 }
