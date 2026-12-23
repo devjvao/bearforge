@@ -5,6 +5,7 @@ import { bindWorktreeAddView } from '../frontend/worktree-add-view.mjs';
 
 const reviewed = { token: 'review', workspaceId: 'w', workspaceFolder: 'D:/work', repositoryId: 'api', branch: 'feature/UPPER', branchSource: 'origin', commit: 'a'.repeat(40), destination: 'D:/work/api' };
 const pending = { ...reviewed, id: 'operation', canResume: true };
+const candidates = (...repositoryIds) => ({repositoryIds, catalogEmpty:repositoryIds.length === 0});
 
 test('review renders the pointer count, affected paths, cache behavior and deferred inspection', () => {
   const elements = new Proxy({}, {get: (values, key) => values[key] ??= {
@@ -34,7 +35,7 @@ test('a pointer-only checkout needs explicit consent and reopening a deferred wa
   const calls = [];
   const add = createWorktreeAddSession(async (cmd,args) => {
     calls.push([cmd,args]);
-    if (cmd === 'list_repositories') return [{id:'api'}];
+    if (cmd === 'list_worktree_add_candidates') return candidates('api');
     if (cmd === 'review_worktree_add') return review;
     if (cmd === 'list_worktree_add_operations') return [pending];
     if (cmd === 'resume_worktree_add' || cmd === 'confirm_worktree_add' && review.pointerCheckout.kind === 'deferred')
@@ -59,16 +60,19 @@ test('a pointer-only checkout needs explicit consent and reopening a deferred wa
   assert.equal(calls.filter(([cmd]) => cmd === 'decide_worktree_pointers').length, 1);
 });
 
-test('Add lists only repositories outside the workspace and submits the exact branch; cancel discards its token', async () => {
+test('Add uses the saved workspace candidates and submits the exact branch; cancel discards its token', async () => {
   const calls = [];
   const add = createWorktreeAddSession(async (command, args) => {
     calls.push([command, args]);
-    if (command === 'list_repositories') return [{id:'tools'}, {id:'api'}];
+    if (command === 'list_worktree_add_candidates') return candidates('api');
     if (command === 'review_worktree_add') return reviewed;
     assert.equal(command, 'cancel_worktree_add_review');
   });
-  await add.open('w', ['tools']);
+  await add.open('w');
+  assert.deepEqual(calls[0], ['list_worktree_add_candidates', {workspaceId:'w'}]);
   assert.deepEqual(add.state.repositories.map(r => r.id), ['api']);
+  await add.review('tools', 'main');
+  assert.equal(calls.length, 1);
   await add.review('api', 'feature/UPPER');
   assert.deepEqual(calls[1], ['review_worktree_add', {workspaceId:'w', repositoryId:'api', branch:'feature/UPPER'}]);
   assert.equal(add.state.review, reviewed);
@@ -81,7 +85,7 @@ test('closing a workspace during branch lookup discards a late review and preser
   const result = Promise.withResolvers();
   const discarded = [];
   const add = createWorktreeAddSession(async (command,args) => {
-    if (command === 'list_repositories') return [{id:'api'}];
+    if (command === 'list_worktree_add_candidates') return candidates('api');
     if (command === 'review_worktree_add') return result.promise;
     if (command === 'cancel_worktree_add_review') discarded.push(args.token);
   });
@@ -100,8 +104,8 @@ test('closing a workspace during branch lookup discards a late review and preser
 test('an unreadable catalog can retry and a branch without a starting commit can be corrected before confirmation', async () => {
   let lists = 0;
   const add = createWorktreeAddSession(async (command, args) => {
-    if (command === 'list_repositories' && !lists++) throw Error('Could not read the catalog');
-    if (command === 'list_repositories') return [{id:'api'}];
+    if (command === 'list_worktree_add_candidates' && !lists++) throw Error('Could not read the catalog');
+    if (command === 'list_worktree_add_candidates') return candidates('api');
     if (args.branch === 'unborn') throw Error('The bare repository has no local HEAD commit.');
     return reviewed;
   });
@@ -115,11 +119,38 @@ test('an unreadable catalog can retry and a branch without a starting commit can
   assert.equal(add.state.review?.token, reviewed.token);
 });
 
+test('picker discards late candidates and preserves the native empty-catalog distinction', async () => {
+  const older = Promise.withResolvers();
+  const calls = [];
+  const add = createWorktreeAddSession(async (command, {workspaceId}) => {
+    calls.push([command, workspaceId]);
+    if (workspaceId === 'older') return older.promise;
+    if (workspaceId === 'complete') return {repositoryIds:[], catalogEmpty:false};
+    return candidates();
+  });
+  const pending = add.open('older');
+  await add.close();
+  await add.open('complete');
+  older.resolve(candidates('tools'));
+  await pending;
+  assert.equal(add.state.workspaceId, 'complete');
+  assert.deepEqual(add.state.repositories, []);
+  assert.equal(add.state.catalogEmpty, false);
+  await add.close();
+  await add.open('empty');
+  assert.equal(add.state.catalogEmpty, true);
+  assert.deepEqual(calls, [
+    ['list_worktree_add_candidates', 'older'],
+    ['list_worktree_add_candidates', 'complete'],
+    ['list_worktree_add_candidates', 'empty'],
+  ]);
+});
+
 test('retrying an origin lookup reviews the new local branch when the remote confirms it is missing', async () => {
   let available = false;
   const review = { ...reviewed, branchSource: 'newLocal' };
   const add = createWorktreeAddSession(async (command, args) => {
-    if (command === 'list_repositories') return [{ id:'api' }];
+    if (command === 'list_worktree_add_candidates') return candidates('api');
     if (command === 'review_worktree_add') {
       assert.deepEqual(args, {workspaceId:'w', repositoryId:'api', branch:reviewed.branch});
       if (!available) throw Error('Origin is unavailable.');
@@ -147,7 +178,7 @@ test('confirmation runs once, pause is scoped to the request, and resume refresh
   let ops = [pending];
   const add = createWorktreeAddSession(async (command,args) => {
     calls.push([command,args]);
-    if (command === 'list_repositories') return [{id:'api'}];
+    if (command === 'list_worktree_add_candidates') return candidates('api');
     if (command === 'review_worktree_add') return reviewed;
     if (command === 'confirm_worktree_add') return result.promise;
     if (command === 'get_operation_progress') return 'Adding linked worktree';
@@ -171,4 +202,106 @@ test('confirmation runs once, pause is scoped to the request, and resume refresh
   assert.deepEqual(add.state.operations, []);
   assert.match(add.state.feedback, /api/);
   assert.equal(calls.filter(([cmd]) => cmd === 'confirm_worktree_add').length, 1);
+});
+
+const batchEntries = [
+  {repositoryId:'api', branch:'feature/UPPER'},
+  {repositoryId:'tools', branch:'topic/multi'},
+  {repositoryId:'web', branch:'topic/ui'},
+];
+const batchCandidates = candidates(...batchEntries.map(row => row.repositoryId));
+const batchReview = {
+  token:'batch-review',
+  entries:batchEntries.map(({repositoryId, branch}) => ({
+    workspaceId:reviewed.workspaceId, workspaceFolder:reviewed.workspaceFolder,
+    repositoryId, branch, branchSource:reviewed.branchSource, commit:reviewed.commit,
+    destination:`${reviewed.workspaceFolder}/${repositoryId}`, pointerCheckout:{kind:'none'},
+  })),
+};
+
+test('a batch review sends all branch choices together and cancels a late batch token', async () => {
+  const result = Promise.withResolvers();
+  const calls = [];
+  const add = createWorktreeAddSession(async (command, args) => {
+    calls.push([command, args]);
+    if (command === 'list_worktree_add_candidates') return batchCandidates;
+    if (command === 'review_worktree_add_batch') return result.promise;
+    assert.equal(command, 'cancel_worktree_add_batch_review');
+  });
+  await add.open('w', []);
+  await add.reviewEntries([batchEntries[0], batchEntries[0]]);
+  assert.equal(calls.length, 1);
+  const slow = add.reviewEntries(batchEntries);
+  assert.deepEqual(calls[1], ['review_worktree_add_batch', {workspaceId:'w', entries:batchEntries}]);
+  await add.close();
+  await add.open('next', []);
+  result.resolve(batchReview);
+  await slow;
+  assert.deepEqual(calls.at(-1), ['cancel_worktree_add_batch_review', {token:batchReview.token}]);
+  assert.equal(add.state.workspaceId, 'next');
+  assert.equal(add.state.review, null);
+});
+
+test('partial batch consent opens while follow-up reads are unresolved and keeps per-row outcomes after declining', async () => {
+  const reload = Promise.withResolvers();
+  const list = Promise.withResolvers();
+  const calls = [];
+  const warning = {kind:'pointers', count:1, paths:['media/hero.png']};
+  const entries = batchReview.entries.map((row, index) => ({
+    ...row, pointerCheckout:index === 1 ? {kind:'deferred'} : row.pointerCheckout,
+  }));
+  const stopped = {status:'stopped', entries:[
+    {...entries[0], status:'completed'},
+    {...entries[1], status:'awaitingConsent', id:'operation', token:'consent', pointerCheckout:warning},
+    {...entries[2], status:'notStarted'},
+  ]};
+  const add = createWorktreeAddSession(async (command, args) => {
+    calls.push([command,args]);
+    if (command === 'list_worktree_add_candidates') return batchCandidates;
+    if (command === 'review_worktree_add_batch') return {...batchReview, entries};
+    if (command === 'confirm_worktree_add_batch') return stopped;
+    if (command === 'list_worktree_add_operations') return list.promise;
+    if (command === 'decide_worktree_pointers') return {status:'declined'};
+  }, () => {}, () => reload.promise);
+  await add.open('w', []);
+  await add.reviewEntries(batchEntries);
+  await add.confirm();
+  assert.equal(add.state.operationsLoading, true);
+  assert.equal(add.state.requestId, null);
+  assert.equal(add.state.form, 'review');
+  assert.equal(add.state.review.repositoryId, 'tools');
+  assert.deepEqual(add.state.review.pointerCheckout, warning);
+  assert.match(add.state.feedback, /1 of 3 worktrees added.*Git LFS/);
+  await add.declinePointers();
+  const [{id, token, accept}] = calls.filter(([cmd]) => cmd === 'decide_worktree_pointers').map(([, args]) => args);
+  assert.deepEqual({id, token, accept}, {id:'operation', token:'consent', accept:false});
+  assert.deepEqual(add.state.results.map(row => row.status), ['completed', 'declined', 'notStarted']);
+  assert.match(add.state.feedback, /1 of 3 worktrees added.*did not start/);
+  assert.equal(calls.filter(([cmd]) => cmd === 'confirm_worktree_add_batch').length, 1);
+  list.resolve([]);
+  reload.reject(Error('Status refresh failed'));
+});
+
+test('known batch pointers require explicit consent and a refused confirmation discards the batch review', async () => {
+  const calls = [];
+  const entries = batchReview.entries.map((row, index) => ({
+    ...row, pointerCheckout:index === 1 ? {kind:'pointers', count:1, paths:['asset.bin']} : row.pointerCheckout,
+  }));
+  const add = createWorktreeAddSession(async (command, args) => {
+    calls.push([command,args]);
+    if (command === 'list_worktree_add_candidates') return batchCandidates;
+    if (command === 'review_worktree_add_batch') return {...batchReview, entries};
+    if (command === 'list_worktree_add_operations') return [];
+    if (command === 'confirm_worktree_add_batch') throw { code:'staleReview', message:'The registry changed. Review the worktrees again.' };
+  });
+  await add.open('w', []);
+  await add.reviewEntries(batchEntries);
+  await add.confirm();
+  assert.equal(calls.some(([cmd]) => cmd === 'confirm_worktree_add_batch'), false);
+  await add.acceptPointers();
+  const request = calls.find(([cmd]) => cmd === 'confirm_worktree_add_batch')[1];
+  assert.equal(request.acceptPointers, true);
+  assert.equal(request.token, batchReview.token);
+  assert.match(add.state.feedback, /Review the worktrees again/);
+  assert.deepEqual(calls.at(-1), ['cancel_worktree_add_batch_review', {token:batchReview.token}]);
 });

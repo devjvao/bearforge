@@ -1,5 +1,7 @@
+mod batch;
 mod journal;
 
+pub use batch::{WorktreeAddBatchOutcome, WorktreeAddBatchReview, WorktreeAddBatchSelection};
 pub(crate) use journal::{Reservation, pending_advisory_checkout};
 
 use crate::{
@@ -8,13 +10,14 @@ use crate::{
     bare_storage::{StorageBinding, check_pending_operations},
     connections::{ConnectionStore, GitGrantBinding},
     git::{Git, ReviewedOriginBranch},
-    state::{MemberRecord, Registry, valid_repository_id, valid_uuid},
+    state::{MemberRecord, Registry, storage_error, valid_repository_id, valid_uuid},
     storage::{self, DirectoryIdentity, OpenDirectory},
     workspace::is_empty,
 };
 use journal::{Phase, Record};
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsStr,
     fmt, fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -162,46 +165,23 @@ impl WorkspaceStore {
         progress: impl Fn(&str),
     ) -> Result<WorktreeAddOutcome, WorkspaceError> {
         check_cancel(cancel)?;
-        let data = self.data_dir();
-        let _lock = Registry::lock(data)?;
-        check_pending_operations(data)?;
-        let (mut registry, revision) = Registry::read_with_revision(data)?;
+        let data = storage::open_directory(self.data_dir()).map_err(storage_error)?;
+        let _lock = Registry::lock_open(&data)?;
+        check_pending_operations(&data.path)?;
+        let (mut registry, revision) =
+            Registry::read_with_revision_open_allow_uninitialized(&data)?;
         if reviewed.revision != revision {
             return Err(stale());
         }
         let git = find_git()?;
-        let summary = reviewed.summary();
-        let mut current = review(
-            data,
-            &registry,
-            &git,
-            &summary.workspace_id,
-            &summary.repository_id,
-            &summary.branch,
-            Some(&reviewed.plan),
-        )?;
-        if current != reviewed.plan {
-            return Err(stale());
-        }
-        let pointers_known = matches!(
-            current.summary.pointer_checkout,
-            PointerCheckout::Pointers { .. }
-        );
-        if pointers_known && !accept_pointers {
-            return Err(conflict(
-                "Review and accept the Git LFS pointer files before adding this worktree.",
-            ));
-        }
+        let current = reviewed
+            .plan
+            .revalidate(&data.path, &registry, &git, cancel)?;
+        current.require_pointer_consent(accept_pointers)?;
         check_cancel(cancel)?;
-        // Only the origin lookup needs a grant. Creating and recovering the
-        // reviewed local branch use the pinned local commit.
-        if current.summary.branch_source == BranchSource::NewLocal {
-            current.grant = None;
-        }
-        let mut record = Record::new(current);
-        record.pointers_accepted = pointers_known && accept_pointers;
-        record.save(data, true)?;
-        execute(data, &mut registry, &git, &mut record, cancel, &progress)
+        let mut record = current.into_record(accept_pointers);
+        record.save_initial_open(&data)?;
+        execute(&data, &mut registry, &git, &mut record, cancel, &progress)
     }
 
     pub fn list_worktree_add_operations(
@@ -217,15 +197,17 @@ impl WorkspaceStore {
         progress: impl Fn(&str),
     ) -> Result<WorktreeAddOutcome, WorkspaceError> {
         check_cancel(cancel)?;
-        let data = self.data_dir();
-        let _lock = Registry::lock(data)?;
-        let mut record = Record::for_resume(data, id)?;
+        let data = storage::open_directory(self.data_dir()).map_err(storage_error)?;
+        let _lock = Registry::lock_open(&data)?;
+        let record = Record::for_resume(&data.path, id);
+        data.verify_location().map_err(storage_error)?;
+        let mut record = record?;
         if let Some(waiting) = record.pending_decision() {
             return Ok(waiting);
         }
-        let mut registry = Registry::read(data)?;
+        let mut registry = Registry::read_open_allow_uninitialized(&data)?;
         execute(
-            data,
+            &data,
             &mut registry,
             &find_git()?,
             &mut record,
@@ -243,19 +225,22 @@ impl WorkspaceStore {
         progress: impl Fn(&str),
     ) -> Result<WorktreeAddOutcome, WorkspaceError> {
         check_cancel(cancel)?;
-        let data = self.data_dir();
-        let _lock = Registry::lock(data)?;
-        let mut record = Record::for_resume(data, id)?;
+        let data = storage::open_directory(self.data_dir()).map_err(storage_error)?;
+        let _lock = Registry::lock_open(&data)?;
+        let record = Record::for_resume(&data.path, id);
+        data.verify_location().map_err(storage_error)?;
+        let mut record = record?;
         if record.pointer_decision.as_deref() != Some(token) || !valid_uuid(token) {
             return Err(conflict(
                 "Resume this Add to review the current Git LFS warning.",
             ));
         }
-        let mut registry = Registry::read(data)?;
+        let mut registry = Registry::read_open_allow_uninitialized(&data)?;
         let git = find_git()?;
         let locations = record.plan.locations(&registry, &git)?;
         let bare = &locations.bare.path;
         if !accept {
+            data.verify_location().map_err(storage_error)?;
             let s = &record.plan.summary;
             let unapplied = match s.branch_source {
                 BranchSource::Origin => git.release_unapplied_add(bare, id, &s.commit),
@@ -269,13 +254,13 @@ impl WorkspaceStore {
                 require_tip(&git, bare, s)?;
                 record.finish_branch_refs(&git, bare, Some(&s.branch))?;
             }
-            record.remove(data)?;
+            record.remove(&data)?;
             return Ok(WorktreeAddOutcome::Declined);
         }
         record.pointer_decision = None;
         record.pointers_accepted = true;
-        record.save(data, false)?;
-        execute(data, &mut registry, &git, &mut record, cancel, &progress)
+        record.save(&data)?;
+        execute(&data, &mut registry, &git, &mut record, cancel, &progress)
     }
 }
 
@@ -286,8 +271,11 @@ fn review(
     workspace_id: &str,
     repository_id: &str,
     branch: &str,
-    expected: Option<&Plan>,
+    checked: Option<(&Plan, &AtomicBool)>,
 ) -> Result<Plan, WorkspaceError> {
+    let idle = AtomicBool::new(false);
+    let (expected, cancel) = checked.map_or((None, &idle), |(plan, cancel)| (Some(plan), cancel));
+    check_cancel(cancel)?;
     if !valid_repository_id(repository_id) {
         return Err(conflict("Choose a repository registered in bare storage."));
     }
@@ -309,8 +297,7 @@ fn review(
         .ok_or_else(|| conflict("Choose a bare repository folder under Storage in Settings."))?;
     let storage_root = storage.open()?;
     let selected = matching(&workspace.folder, &workspace.identity, "workspace")?;
-    let bare = storage::open_directory(&storage.folder.join(format!("{repository_id}.git")))
-        .map_err(io_error)?;
+    let bare = open_managed_bare(&storage_root, repository_id)?;
     registry.verify_repository_identity(repository_id, &bare.identity)?;
     registry_with_member(
         registry,
@@ -334,8 +321,7 @@ fn review(
             }
             git_error(error)
         })?;
-    git.validate_checkout_config(&bare.path)
-        .map_err(git_error)?;
+    review_git(git.validate_checkout_config_at(&bare, cancel), cancel)?;
     let destination = selected.path.join(repository_id);
     if exists(&destination)? {
         let advisory = if expected.is_none() {
@@ -347,43 +333,48 @@ fn review(
     }
     git.require_branch_available(&bare.path, branch, &destination)
         .map_err(git_error)?;
-    let (branch_source, commit, grant) = match git
-        .local_branch_tip(&bare.path, branch)
-        .map_err(git_error)?
-    {
-        Some(oid) => (BranchSource::Local, oid, None),
-        None => {
-            if expected.is_some_and(|plan| plan.summary.branch_source == BranchSource::Local) {
-                return Err(stale());
+    let (branch_source, commit, grant) =
+        match review_git(git.local_branch_tip(&bare.path, branch), cancel)? {
+            Some(oid) => (BranchSource::Local, oid, None),
+            None => {
+                if expected.is_some_and(|plan| plan.summary.branch_source == BranchSource::Local) {
+                    return Err(stale());
+                }
+                let grant = registry
+                    .repository_connection_id(repository_id)
+                    .map(|id| ConnectionStore::new(data).binding_for(id, origin))
+                    .transpose()
+                    .map_err(git_error)?;
+                if expected.is_some_and(|plan| plan.grant != grant) {
+                    return Err(stale());
+                }
+                match review_git(
+                    git.with_grant(data, grant.as_ref())
+                        .origin_branch_tip(origin, branch, cancel),
+                    cancel,
+                )? {
+                    Some(oid) => (BranchSource::Origin, oid, grant),
+                    None => (
+                        BranchSource::NewLocal,
+                        git.new_branch_base(&bare.path, branch).map_err(git_error)?,
+                        grant,
+                    ),
+                }
             }
-            let grant = registry
-                .repository_connection_id(repository_id)
-                .map(|id| ConnectionStore::new(data).binding_for(id, origin))
-                .transpose()
-                .map_err(git_error)?;
-            if expected.is_some_and(|plan| plan.grant != grant) {
-                return Err(stale());
-            }
-            match git
-                .with_grant(data, grant.as_ref())
-                .origin_branch_tip(origin, branch)
-                .map_err(git_error)?
-            {
-                Some(oid) => (BranchSource::Origin, oid, grant),
-                None => (
-                    BranchSource::NewLocal,
-                    git.new_branch_base(&bare.path, branch).map_err(git_error)?,
-                    grant,
-                ),
-            }
-        }
-    };
+        };
     // A new local branch's tree is already available during read-only review.
     if branch_source != BranchSource::Origin
         && expected.is_none()
-        && let Some(message) = git
-            .checkout_path_conflict(&bare.path, &selected.path, &commit, false)
-            .map_err(git_error)?
+        && let Some(message) = review_git(
+            git.checkout_path_conflict_cancellable(
+                &bare.path,
+                &selected.path,
+                &commit,
+                false,
+                cancel,
+            ),
+            cancel,
+        )?
     {
         return Err(conflict(message));
     }
@@ -394,9 +385,12 @@ fn review(
     {
         PointerCheckout::Deferred
     } else {
-        git.pointer_checkout(&bare.path, &commit)
-            .map_err(git_error)?
+        review_git(
+            git.pointer_checkout_cancellable(&bare.path, &commit, cancel),
+            cancel,
+        )?
     };
+    check_cancel(cancel)?;
     Ok(Plan {
         summary: WorktreeAddSummary {
             workspace_id: workspace_id.to_owned(),
@@ -417,6 +411,57 @@ fn review(
 }
 
 impl Plan {
+    fn revalidate(
+        &self,
+        data: &Path,
+        registry: &Registry,
+        git: &Git,
+        cancel: &AtomicBool,
+    ) -> Result<Self, WorkspaceError> {
+        let s = &self.summary;
+        let current = review(
+            data,
+            registry,
+            git,
+            &s.workspace_id,
+            &s.repository_id,
+            &s.branch,
+            Some((self, cancel)),
+        )?;
+        if current != *self {
+            return Err(stale());
+        }
+        Ok(current)
+    }
+
+    fn require_pointer_consent(&self, accept_pointers: bool) -> Result<(), WorkspaceError> {
+        if matches!(
+            self.summary.pointer_checkout,
+            PointerCheckout::Pointers { .. }
+        ) && !accept_pointers
+        {
+            return Err(conflict(
+                "Review and accept the Git LFS pointer files before adding this worktree.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn into_record(mut self, accept_pointers: bool) -> Record {
+        // Creating and recovering a new local branch use the pinned local commit.
+        if self.summary.branch_source == BranchSource::NewLocal {
+            self.grant = None;
+        }
+        let pointers_accepted = accept_pointers
+            && matches!(
+                self.summary.pointer_checkout,
+                PointerCheckout::Pointers { .. }
+            );
+        let mut record = Record::new(self);
+        record.pointers_accepted = pointers_accepted;
+        record
+    }
+
     fn locations(&self, registry: &Registry, git: &Git) -> Result<Locations, WorkspaceError> {
         let s = &self.summary;
         let workspace = registry
@@ -440,11 +485,12 @@ impl Plan {
         check_reservations(registry, &s.workspace_id, &s.repository_id, &s.branch)?;
         let selected = matching(&workspace.folder, &workspace.identity, "workspace")?;
         let store = self.storage.open()?;
-        let bare = matching(
-            &store.path.join(format!("{}.git", s.repository_id)),
-            &self.bare_identity,
-            "bare repository",
-        )?;
+        let bare = open_managed_bare(&store, &s.repository_id)?;
+        if bare.identity != self.bare_identity {
+            return Err(conflict(
+                "The bare repository directory was moved or replaced. Restore the original folder before continuing.",
+            ));
+        }
         registry.verify_repository_identity(&s.repository_id, &bare.identity)?;
         git.verify_managed_origin(&bare.path, &self.origin)
             .map_err(git_error)?;
@@ -457,7 +503,7 @@ impl Plan {
 }
 
 fn execute(
-    data: &Path,
+    data: &OpenDirectory,
     registry: &mut Registry,
     git: &Git,
     record: &mut Record,
@@ -471,6 +517,7 @@ fn execute(
     if let Err(error) = &result
         && !cancel.load(Ordering::Acquire)
     {
+        data.verify_location().map_err(storage_error)?;
         let collision = error.code() == "checkout_paths";
         let releasable = match &record.phase {
             Phase::Attaching { identity } => {
@@ -578,7 +625,7 @@ fn release_failed_checkout(
 }
 
 fn apply(
-    data: &Path,
+    data: &OpenDirectory,
     registry: &mut Registry,
     git: &Git,
     record: &mut Record,
@@ -604,6 +651,7 @@ fn apply(
     if matches!(record.phase, Phase::Planned | Phase::PreparingBranch) {
         progress("Preparing branch");
         check_cancel(cancel)?;
+        data.verify_location().map_err(storage_error)?;
         plan.locations(registry, git)?;
         require_vacant(&s.destination)?;
         git.require_branch_available(bare, &s.branch, &s.destination)
@@ -619,22 +667,25 @@ fn apply(
             record.advance(data, Phase::PreparingBranch)?;
         }
         if s.branch_source == BranchSource::Origin {
-            git.with_grant(data, plan.grant.as_ref())
-                .pin_origin_branch(
-                    bare,
-                    ReviewedOriginBranch {
-                        origin: &plan.origin,
-                        name: &s.branch,
-                        commit: &s.commit,
-                    },
-                    &record.id,
-                    cancel,
-                )
-                .map_err(git_error)?;
+            review_git(
+                git.with_grant(&data.path, plan.grant.as_ref())
+                    .pin_origin_branch(
+                        bare,
+                        ReviewedOriginBranch {
+                            origin: &plan.origin,
+                            name: &s.branch,
+                            commit: &s.commit,
+                        },
+                        &record.id,
+                        cancel,
+                    ),
+                cancel,
+            )?;
         }
-        if let Some(waiting) = record.check_pointers(data, git, bare)? {
+        if let Some(waiting) = record.check_pointers(data, git, bare, cancel)? {
             return Ok(waiting);
         }
+        data.verify_location().map_err(storage_error)?;
         match s.branch_source {
             BranchSource::Local => Ok(()),
             BranchSource::NewLocal => git.prepare_local_branch(
@@ -667,15 +718,21 @@ fn apply(
             }
             _ => false,
         };
-        if needs_checkout && let Some(waiting) = record.check_pointers(data, git, bare)? {
+        if needs_checkout && let Some(waiting) = record.check_pointers(data, git, bare, cancel)? {
             return Ok(waiting);
         }
     }
     let check_tree = || {
-        if let Some(message) = git
-            .checkout_path_conflict(bare, &locations.workspace.path, &s.commit, true)
-            .map_err(git_error)?
-        {
+        if let Some(message) = review_git(
+            git.checkout_path_conflict_cancellable(
+                bare,
+                &locations.workspace.path,
+                &s.commit,
+                true,
+                cancel,
+            ),
+            cancel,
+        )? {
             return Err(WorkspaceError::new("checkout_paths", message));
         }
         Ok(())
@@ -697,6 +754,7 @@ fn apply(
         record.reserve(data, &locations.workspace.path)?;
     }
     if let Phase::Reserved { reservation } = &record.phase {
+        data.verify_location().map_err(storage_error)?;
         let checkout = reservation.publish(&locations.workspace.path, &s.destination)?;
         storage::sync_directory(&locations.workspace.path).map_err(io_error)?;
         record.advance(
@@ -717,6 +775,7 @@ fn apply(
                 .map_err(git_error)?;
             check_cancel(cancel)?;
             progress("Checking out files");
+            data.verify_location().map_err(storage_error)?;
             // Interrupting checkout can leave a half-populated index and working
             // tree. Finish this command and journal its verified effect before
             // honoring Pause. Git's process timeout still applies.
@@ -739,6 +798,7 @@ fn apply(
     if already_registered.is_none() {
         progress("Registering workspace member");
         check_cancel(cancel)?;
+        data.verify_location().map_err(storage_error)?;
         let next = registry_with_member(
             registry,
             &s.workspace_id,
@@ -757,7 +817,7 @@ fn apply(
             };
             check_checkout(git, &current.bare.path, &current_checkout.path, s, tip)
         };
-        let result = next.publish(data, verify_for_publication);
+        let result = next.publish_open(data, verify_for_publication);
         if let Err(error) = result {
             if error.code() != "registry_capacity" {
                 return Err(error);
@@ -791,6 +851,7 @@ fn apply(
     }
     progress("Finishing operation");
     check_cancel(cancel)?;
+    data.verify_location().map_err(storage_error)?;
     if s.branch_source.creates_branch() {
         plan.locations(registry, git)?;
         record.finish_branch_refs(git, bare, None)?;
@@ -812,13 +873,15 @@ impl Record {
 
     fn check_pointers(
         &mut self,
-        data: &Path,
+        data: &OpenDirectory,
         git: &Git,
         bare: &Path,
+        cancel: &AtomicBool,
     ) -> Result<Option<WorktreeAddOutcome>, WorkspaceError> {
-        let observed = git
-            .pointer_checkout(bare, &self.plan.summary.commit)
-            .map_err(git_error)?;
+        let observed = review_git(
+            git.pointer_checkout_cancellable(bare, &self.plan.summary.commit, cancel),
+            cancel,
+        )?;
         if !matches!(observed, PointerCheckout::Pointers { .. })
             || (self.pointers_accepted && self.plan.summary.pointer_checkout == observed)
         {
@@ -827,7 +890,7 @@ impl Record {
         self.plan.summary.pointer_checkout = observed;
         self.pointers_accepted = false;
         self.pointer_decision = Some(Uuid::new_v4().to_string());
-        self.save(data, false)?;
+        self.save(data)?;
         Ok(self.pending_decision())
     }
 
@@ -956,6 +1019,22 @@ fn matching(
     Ok(opened)
 }
 
+fn open_managed_bare(
+    storage_root: &OpenDirectory,
+    id: &str,
+) -> Result<OpenDirectory, WorkspaceError> {
+    let name = format!("{id}.git");
+    let child = storage_root.open_child(OsStr::new(&name));
+    storage_root.verify_location().map_err(|_| conflict("The bare storage folder moved or was replaced. Restore the original folder before continuing."))?;
+    let child = child.map_err(io_error)?;
+    if !storage::paths_equal(&child.path, &storage_root.path.join(name)) {
+        return Err(conflict(
+            "The managed bare repository path changed during inspection.",
+        ));
+    }
+    Ok(child)
+}
+
 fn exists(path: &Path) -> Result<bool, WorkspaceError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -1043,6 +1122,10 @@ fn conflict(message: impl Into<String>) -> WorkspaceError {
 }
 fn git_error(message: String) -> WorkspaceError {
     WorkspaceError::new("worktree_add_git", message)
+}
+fn review_git<T>(result: Result<T, String>, cancel: &AtomicBool) -> Result<T, WorkspaceError> {
+    check_cancel(cancel)?;
+    result.map_err(git_error)
 }
 fn io_error(error: impl fmt::Display) -> WorkspaceError {
     WorkspaceError::new(

@@ -81,7 +81,7 @@ const additions = createWorktreeAddSession(invoke, render, async (workspaceId, r
   if (succeeded) advisoryScan.invalidateScope('workspace', workspaceId);
   await Promise.all([
     session.loadWorkspaces(),
-    loadRepositoryLibrary(),
+    refreshRepositoryCatalog(),
     session.state.workspace?.id === workspaceId ? session.refresh() : undefined,
   ]);
   if (succeeded && session.state.workspace?.id === workspaceId && session.state.rows.some(row => row.id === repositoryId)) {
@@ -98,7 +98,7 @@ const repairs = createOperationSession('repair', invoke, render, async (workspac
     }
     checkingWorkspace = session.refresh();
   }
-  await Promise.all([checkingWorkspace, session.loadWorkspaces(), loadRepositoryLibrary(), storage.load(), workspaceRoot.load()]);
+  await Promise.all([checkingWorkspace, session.loadWorkspaces(), refreshRepositoryCatalog(), storage.load(), workspaceRoot.load()]);
 }, () => selectionGeneration);
 const recovery = bindRecoveryView(elements, clones, additions, imports, session, repairs);
 const renderAdd = bindWorktreeAddView(elements, additions, () => navigate('repositories'));
@@ -139,7 +139,11 @@ let namedWorkspaceWasSaving = false;
 
 function reloadCatalogAfterMutation(_workspaceId, _repositoryId, succeeded) {
   if (succeeded) advisoryScan.invalidateScope('storage');
-  return Promise.all([loadRepositoryLibrary(), connections.load(), storage.load()]);
+  return Promise.all([refreshRepositoryCatalog(), connections.load(), storage.load()]);
+}
+
+function refreshRepositoryCatalog() {
+  return loadRepositoryLibrary({checkHealth:page === 'repositories'});
 }
 
 function appendCell(row, value, header = false) {
@@ -766,7 +770,7 @@ elements['dismiss-notice'].addEventListener('click', () => {
 });
 elements['add-worktree'].addEventListener('click', () => {
   if (session.state.workspace && !recovery.busy()) {
-    void additions.open(session.state.workspace.id, session.state.rows.map(row => row.id));
+    void additions.open(session.state.workspace.id);
   }
 });
 elements['open-add-recovery'].addEventListener('click', () => openSettings('operations'));

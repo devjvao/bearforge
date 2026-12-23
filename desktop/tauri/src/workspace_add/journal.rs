@@ -125,16 +125,30 @@ impl Record {
         format!("add-{}.json", self.id)
     }
 
-    pub(super) fn save(&self, data: &Path, initial: bool) -> Result<(), WorkspaceError> {
-        operation_file::save(data, &self.filename(), self, initial)
+    pub(super) fn save(&self, data: &OpenDirectory) -> Result<(), WorkspaceError> {
+        data.verify_location().map_err(storage_error)?;
+        operation_file::save(&data.path, &self.filename(), self, false)
     }
 
-    pub(super) fn advance(&mut self, data: &Path, phase: Phase) -> Result<(), WorkspaceError> {
+    pub(super) fn save_initial_open(&self, data: &OpenDirectory) -> Result<(), WorkspaceError> {
+        operation_file::BoundPending::create(data)?.save(&self.filename(), self, true)
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        data: &OpenDirectory,
+        phase: Phase,
+    ) -> Result<(), WorkspaceError> {
         self.phase = phase;
-        self.save(data, false)
+        self.save(data)
     }
 
-    pub(super) fn reserve(&mut self, data: &Path, workspace: &Path) -> Result<(), WorkspaceError> {
+    pub(super) fn reserve(
+        &mut self,
+        data: &OpenDirectory,
+        workspace: &Path,
+    ) -> Result<(), WorkspaceError> {
+        data.verify_location().map_err(storage_error)?;
         let (dir, reservation) =
             Reservation::create(workspace, &format!(".bearforge-add-{}-", self.id))?;
         operation_file::retain_for_checkpoint(dir, || {
@@ -210,8 +224,30 @@ impl Record {
         Self::read(&path, id)
     }
 
-    pub(super) fn remove(&self, data: &Path) -> Result<(), WorkspaceError> {
-        operation_file::remove(data, &self.filename())
+    pub(super) fn is_pending(&self, data: &OpenDirectory) -> Result<bool, WorkspaceError> {
+        let Some(pending) = operation_file::BoundPending::open_if_exists(data)? else {
+            return Ok(false);
+        };
+        let filename = self.filename();
+        pending.inspect_only(&filename)?;
+        let present = pending
+            .entry_names()?
+            .next()
+            .transpose()
+            .map_err(io_error)?
+            .is_some();
+        pending.verify_location()?;
+        if present {
+            let record: Self = pending.read_record(&filename)?;
+            record.validate(&self.id)?;
+            pending.inspect_only(&filename)?;
+        }
+        Ok(present)
+    }
+
+    pub(super) fn remove(&self, data: &OpenDirectory) -> Result<(), WorkspaceError> {
+        data.verify_location().map_err(storage_error)?;
+        operation_file::remove(&data.path, &self.filename())
     }
 
     fn summary(&self) -> WorktreeAddOperation {

@@ -41,14 +41,6 @@ impl Git {
         }
     }
 
-    pub(crate) fn pointer_checkout(
-        &self,
-        bare: &Path,
-        oid: &str,
-    ) -> Result<PointerCheckout, String> {
-        self.pointer_checkout_cancellable(bare, oid, &AtomicBool::new(false))
-    }
-
     pub(crate) fn pointer_checkout_cancellable(
         &self,
         bare: &Path,

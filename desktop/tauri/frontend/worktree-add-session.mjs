@@ -1,13 +1,16 @@
 import { createOperationSession } from './operation-session.mjs';
 import { messageFor } from './workspace-session.mjs';
 
+function cancelCommand(review) {
+  return review.entries ? 'cancel_worktree_add_batch_review' : 'cancel_worktree_add_review';
+}
+
 export function createWorktreeAddSession(invoke, onChange = () => {}, reload = () => {}) {
   const operation = createOperationSession('add', invoke, onChange, reload);
   const state = Object.assign(operation.state, {
     form: 'closed', workspaceId: null, repositories: [], catalogEmpty: false,
     catalogFailed: false, formError: '', review: null, decision: null,
   });
-  let members = new Set();
   let request = 0;
 
   async function loadRepositories() {
@@ -18,13 +21,14 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
     state.catalogFailed = false;
     onChange();
     try {
-      const repositories = await invoke('list_repositories');
+      const result = await invoke('list_worktree_add_candidates', {workspaceId:state.workspaceId});
       if (current !== request) return;
-      state.catalogEmpty = repositories.length === 0;
-      state.repositories = repositories.filter(repo => !members.has(repo.id));
+      state.catalogEmpty = result.catalogEmpty;
+      state.repositories = result.repositoryIds.map(id => ({id}));
     } catch (error) {
       if (current !== request) return;
       state.catalogFailed = true;
+      state.repositories = [];
       state.formError = messageFor(error, 'Could not load managed repositories.');
     } finally {
       if (current === request) {
@@ -34,9 +38,8 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
     }
   }
 
-  function open(workspaceId, memberIds) {
+  function open(workspaceId) {
     if (!workspaceId || state.form !== 'closed' || state.requestId) return;
-    members = new Set(memberIds);
     state.workspaceId = workspaceId;
     state.repositories = [];
     state.catalogEmpty = false;
@@ -45,46 +48,65 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
     return loadRepositories();
   }
 
-  async function review(repositoryId, branch) {
-    if (state.form !== 'edit' || !branch || !state.repositories.some(repo => repo.id === repositoryId)) return;
+  async function reviewEntries(entries) {
+    if (state.form !== 'edit' || !entries.length) return;
+    const eligible = new Set(state.repositories.map(repo => repo.id));
+    if (!entries.every(entry => entry.branch && eligible.delete(entry.repositoryId))) return;
+    const batch = entries.length > 1;
     const current = ++request;
     state.form = 'reviewing';
     state.formError = '';
     onChange();
     try {
-      const result = await invoke('review_worktree_add', {workspaceId:state.workspaceId, repositoryId, branch});
+      const result = batch
+        ? await invoke('review_worktree_add_batch', {workspaceId:state.workspaceId, entries})
+        : await invoke('review_worktree_add', {workspaceId:state.workspaceId, ...entries[0]});
       if (current !== request) {
-        await invoke('cancel_worktree_add_review', {token:result.token});
+        await invoke(cancelCommand(result), {token:result.token});
         return;
       }
       state.review = result;
       state.form = 'review';
     } catch (error) {
       if (current !== request) return;
-      state.formError = messageFor(error, 'Could not review the worktree.');
+      state.formError = messageFor(error, batch ? 'Could not review the worktrees.' : 'Could not review the worktree.');
       state.form = 'edit';
     } finally {
       if (current === request) onChange();
     }
   }
 
+  function editReview() {
+    if (state.form !== 'review' || state.decision) return;
+    return leaveReview('edit');
+  }
+
   async function close() {
+    return leaveReview('closed');
+  }
+
+  async function leaveReview(form) {
     const current = ++request;
     const previous = state.review;
     const deferred = state.decision;
+    const workspaceId = state.workspaceId;
     state.decision = null;
-    state.form = 'closed';
+    state.form = form;
     state.review = null;
-    state.workspaceId = null;
+    if (form === 'closed') state.workspaceId = null;
     onChange();
     if (!previous || deferred) return;
     try {
-      await invoke('cancel_worktree_add_review', {token:previous.token});
+      await invoke(cancelCommand(previous), {token:previous.token});
     } catch (error) {
       if (current !== request) return;
-      state.affectedWorkspaceId = previous.workspaceId;
-      state.feedback = messageFor(error, 'Could not discard the worktree review.');
-      state.failed = true;
+      const message = messageFor(error, 'Could not discard the worktree review.');
+      if (form === 'edit') state.formError = message;
+      else {
+        state.affectedWorkspaceId = workspaceId;
+        state.feedback = message;
+        state.failed = true;
+      }
       onChange();
     }
   }
@@ -92,31 +114,51 @@ export function createWorktreeAddSession(invoke, onChange = () => {}, reload = (
   async function showOutcome(promise) {
     const current = request;
     const result = await promise;
-    if (current === request && result?.status === 'awaitingConsent') {
-      state.decision = {id:result.id, token:result.token};
-      state.workspaceId = result.summary.workspaceId;
-      state.review = result.summary;
-      state.form = 'review';
-      state.formError = '';
-      onChange();
-    }
+    if (current !== request) return;
+    const awaiting = result?.entries?.find(entry => entry.status === 'awaitingConsent');
+    const decision = result?.status === 'awaitingConsent' ? result : awaiting;
+    if (!decision) return;
+    const summary = decision.summary ?? decision;
+    state.decision = {id:decision.id, token:decision.token};
+    state.workspaceId = summary.workspaceId;
+    state.review = summary;
+    state.form = 'review';
+    state.formError = '';
+    onChange();
   }
 
-  function submit(acceptPointers) {
+  function hasPointers() {
+    const review = state.review;
+    return (review?.entries ?? [review]).some(entry => entry?.pointerCheckout?.kind === 'pointers');
+  }
+
+  async function submit(acceptPointers) {
     if (state.form !== 'review' || !state.review || state.requestId) return;
     const review = state.review;
     const decision = state.decision;
-    if (review.pointerCheckout?.kind === 'pointers' && !acceptPointers && !decision) return;
+    if (hasPointers() && !acceptPointers && !decision) return;
+    const workspaceId = state.workspaceId;
     state.decision = null;
     state.review = null;
     state.workspaceId = null;
     state.form = 'closed';
     if (decision) return showOutcome(operation.run('decide_worktree_pointers', {...decision, accept:acceptPointers}, review));
-    return showOutcome(operation.run('confirm_worktree_add', {token:review.token, acceptPointers}, review));
+    const command = review.entries ? 'confirm_worktree_add_batch' : 'confirm_worktree_add';
+    return showOutcome(operation.run(command, {token:review.token, acceptPointers}, {...review, workspaceId}).then(async result => {
+      if (result === undefined) {
+        try {
+          await invoke(cancelCommand(review), {token:review.token});
+        } catch {
+          // The confirmation failure remains the actionable diagnostic.
+        }
+      }
+      return result;
+    }));
   }
 
-  return { state, open, review, close, confirm: () => { if (!state.decision) return submit(false); },
-    acceptPointers: () => { if (state.review?.pointerCheckout?.kind === 'pointers') return submit(true); },
+  return { state, open, reviewEntries, review: (repositoryId, branch) => reviewEntries([{repositoryId, branch}]),
+    close, editReview, hasPointers, confirm: () => { if (!state.decision) return submit(false); },
+    acceptPointers: () => { if (hasPointers()) return submit(true); },
     declinePointers: () => state.decision ? submit(false) : close(), loadRepositories,
     dismissFeedback: operation.dismissFeedback, loadOperations: operation.loadOperations, resume: id => showOutcome(operation.resume(id)), pause: operation.pause };
 }

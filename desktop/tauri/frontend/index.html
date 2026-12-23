@@ -133,6 +133,7 @@
                 <p id="add-feedback" role="status" tabindex="-1"></p>
                 <button type="button" class="notice-dismiss" id="dismiss-add" aria-label="Dismiss worktree notification" title="Dismiss worktree notification" hidden>×</button>
               </div>
+              <ul id="add-result-rows" class="add-result-rows" aria-label="Worktree addition results" hidden></ul>
               <div class="page-actions">
                 <button id="stop-add" class="button" type="button" hidden>Pause</button>
                 <button id="open-add-recovery" class="button" type="button" hidden>Open operations and recovery</button>
@@ -249,6 +250,7 @@
               <button id="review-catalog-storage-backup" class="button catalog-storage-backup" type="button" hidden>Review storage backup</button>
               <div id="catalog-rows" tabindex="0" role="list" aria-labelledby="repository-library-heading"></div>
               <p id="catalog-state" class="panel-content" role="status"></p>
+              <p id="catalog-health-status" class="catalog-health-status subtle" role="status"></p>
               <div id="catalog-error" class="panel-content" hidden>
                 <p id="catalog-error-message" role="alert" class="notice"></p>
                 <wa-button id="retry-repositories" appearance="outlined">Retry</wa-button>
@@ -341,6 +343,7 @@
                   <p id="recovery-feedback" role="status" tabindex="-1" hidden></p>
                   <button type="button" class="notice-dismiss" id="dismiss-recovery" aria-label="Dismiss operation notification" title="Dismiss operation notification" hidden>×</button>
                 </div>
+                <ul id="recovery-add-result-rows" class="add-result-rows" aria-label="Worktree addition results" hidden></ul>
                 <p id="recovery-pause-note" class="subtle" hidden></p>
                 <button class="button" id="stop-recovery" type="button" hidden>Pause clone</button>
                 <div id="operation-list" role="list" aria-labelledby="operations-title"></div>
@@ -352,26 +355,38 @@
       <dialog id="add-dialog" aria-labelledby="add-title">
         <h2 id="add-title">Add worktree</h2>
         <form id="add-form">
-          <div id="add-inputs" class="operation-fields">
-            <label for="add-repository">Managed repository</label>
-            <select id="add-repository" required></select>
-            <label for="add-branch">Branch</label>
-            <input id="add-branch" type="text" placeholder="feature/my-change" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="add-branch-hint" required>
-            <p id="add-branch-hint" class="subtle">Enter a branch name. If it’s missing locally and on origin, Bearforge creates it from the bare repository’s current commit (HEAD).</p>
+          <p id="add-review-status" class="sr-only" role="status"></p>
+          <div id="add-body" tabindex="0" role="region" aria-labelledby="add-title">
+            <div id="add-inputs" class="operation-fields" hidden>
+              <label for="add-repository-filter">Find managed repositories</label>
+              <input id="add-repository-filter" type="search" autocomplete="off">
+              <p id="add-selection-status" class="subtle" role="status"></p>
+              <fieldset id="add-repository-list" class="add-repository-list">
+                <legend class="sr-only">Managed repositories</legend>
+                <div id="add-repository-options"></div>
+              </fieldset>
+              <div id="add-branches" class="add-branches"></div>
+              <p id="add-branch-hint" class="subtle" hidden>If a branch is missing locally and on origin, Bearforge creates it from the bare repository’s current commit (HEAD).</p>
+            </div>
+            <p id="add-catalog-status" role="status" class="subtle" hidden></p>
+            <dl id="add-summary" class="operation-summary" hidden>
+              <div><dt>Workspace</dt><dd id="add-review-workspace" class="mono"></dd></div>
+              <div><dt>Repository</dt><dd id="add-review-repository"></dd></div>
+              <div><dt>Branch</dt><dd id="add-review-branch" class="mono"></dd></div>
+              <div><dt>Branch source</dt><dd id="add-review-source"></dd></div>
+              <div><dt>Reviewed commit</dt><dd id="add-review-commit" class="mono"></dd></div>
+              <div><dt>Checkout folder</dt><dd id="add-review-destination" class="mono"></dd></div>
+            </dl>
+            <pre id="add-pointer-warning" class="notice" hidden></pre>
+            <section id="add-batch-summary" aria-label="Reviewed worktrees" hidden>
+              <p class="subtle">Workspace <span id="add-batch-workspace" class="mono"></span></p>
+              <div id="add-review-rows"></div>
+            </section>
           </div>
-          <p id="add-catalog-status" role="status" class="subtle" hidden></p>
-          <dl id="add-summary" class="operation-summary" hidden>
-            <div><dt>Workspace</dt><dd id="add-review-workspace" class="mono"></dd></div>
-            <div><dt>Repository</dt><dd id="add-review-repository"></dd></div>
-            <div><dt>Branch</dt><dd id="add-review-branch" class="mono"></dd></div>
-            <div><dt>Branch source</dt><dd id="add-review-source"></dd></div>
-            <div><dt>Reviewed commit</dt><dd id="add-review-commit" class="mono"></dd></div>
-            <div><dt>Checkout folder</dt><dd id="add-review-destination" class="mono"></dd></div>
-          </dl>
-          <pre id="add-pointer-warning" class="notice" role="status" hidden></pre>
           <p id="add-form-error" class="notice" role="alert" hidden></p>
           <div class="dialog-actions">
             <button id="cancel-add" class="button" type="button">Cancel</button>
+            <button id="edit-add-review" class="button" type="button" hidden>Edit selection</button>
             <button id="retry-add-catalog" class="button" type="button" hidden>Retry</button>
             <button id="add-open-repositories" class="button" type="button" hidden>Open repositories</button>
             <button id="review-add" class="button button-primary" type="submit" hidden>Review worktree</button>
@@ -390,7 +405,13 @@
         <div id="import-selection" class="operation-fields" hidden>
           <label for="import-query">Find repositories</label>
           <input id="import-query" type="search" placeholder="Search by name or owner">
-          <div class="import-toolbar"><span id="import-count" role="status"></span><button id="select-import-matches" class="button" type="button">Select all matches</button></div>
+          <div class="import-toolbar">
+            <span id="import-count" role="status"></span>
+            <div class="import-match-actions">
+              <button id="select-import-matches" class="button" type="button">Select all matches</button>
+              <button id="deselect-import-matches" class="button" type="button">Deselect all matches</button>
+            </div>
+          </div>
           <div id="import-rows" class="import-list"></div>
           <p id="import-empty" role="status" hidden></p>
         </div>

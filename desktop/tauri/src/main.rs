@@ -36,7 +36,7 @@ struct DesktopState {
     clone_selection: Mutex<FolderSelection<CloneReview>>,
     abandon_selection: Mutex<FolderSelection<bearforge_tauri::CloneAbandonReview>>,
     imports: Mutex<desktop_import::ImportSelections>,
-    worktree_selection: Mutex<FolderSelection<bearforge_tauri::WorktreeAddReview>>,
+    worktree_selection: Mutex<FolderSelection<desktop_worktree::WorktreeReview>>,
     operations: Arc<desktop_operations::RunningOperations>,
     inspections: Mutex<desktop_pull_requests::PullRequestInspections>,
     status_requests: Mutex<desktop_requests::RequestSlot>,
@@ -460,6 +460,20 @@ async fn list_workspaces(
 }
 
 #[tauri::command]
+async fn list_repository_catalog(
+    state: State<'_, DesktopState>,
+) -> Result<Vec<RepositoryListEntry>, InvokeError> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .list_repository_catalog()
+            .map_err(workspace_read_error)
+    })
+    .await
+    .map_err(workspace_task_error)?
+}
+
+#[tauri::command]
 async fn list_repositories(
     state: State<'_, DesktopState>,
 ) -> Result<Vec<RepositoryListEntry>, InvokeError> {
@@ -742,14 +756,19 @@ fn main() {
             desktop_clone::cancel_clone_abandon,
             desktop_clone::confirm_clone_abandon,
             desktop_worktree::review_worktree_add,
+            desktop_worktree::list_worktree_add_candidates,
             desktop_worktree::cancel_worktree_add_review,
             desktop_worktree::confirm_worktree_add,
+            desktop_worktree::review_worktree_add_batch,
+            desktop_worktree::cancel_worktree_add_batch_review,
+            desktop_worktree::confirm_worktree_add_batch,
             desktop_worktree::decide_worktree_pointers,
             desktop_worktree::resume_worktree_add,
             desktop_worktree::list_worktree_add_operations,
             desktop_operations::get_operation_progress,
             desktop_operations::pause_operation,
             list_workspaces,
+            list_repository_catalog,
             list_repositories,
             open_workspace,
             desktop_recovery::choose_workspace_relocation,

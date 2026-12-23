@@ -226,6 +226,12 @@ impl Registry {
     pub(crate) fn read_open_allow_uninitialized(
         data: &storage::OpenDirectory,
     ) -> Result<Self, WorkspaceError> {
+        Self::read_with_revision_open_allow_uninitialized(data).map(|(registry, _)| registry)
+    }
+
+    pub(crate) fn read_with_revision_open_allow_uninitialized(
+        data: &storage::OpenDirectory,
+    ) -> Result<(Self, Vec<u8>), WorkspaceError> {
         data.verify_location().map_err(storage_error)?;
         let read = match data.open_regular_file(OsStr::new(STATE_FILE)) {
             Ok(file) => Self::decode_open(data, file),
@@ -241,7 +247,7 @@ impl Registry {
             Err(error) => Err(storage_error(error)),
         };
         data.verify_location().map_err(storage_error)?;
-        read.map(|(registry, _)| registry)
+        read
     }
 
     fn uninitialized(

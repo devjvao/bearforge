@@ -17,6 +17,14 @@ fn listing_a_fresh_registry_does_not_create_app_data() {
 
     assert!(store.list_workspaces().unwrap().is_empty());
     assert!(store.list_repositories().unwrap().is_empty());
+    assert!(store.list_repository_catalog().unwrap().is_empty());
+    assert_eq!(
+        store
+            .list_worktree_add_candidates("missing")
+            .unwrap_err()
+            .code(),
+        "not_registered"
+    );
     assert!(!data.exists());
 }
 
@@ -82,6 +90,17 @@ fn a_missing_registry_with_operation_evidence_keeps_recovery_available() {
         store.list_repositories().unwrap_err().code(),
         "registry_missing"
     );
+    assert_eq!(
+        store.list_repository_catalog().unwrap_err().code(),
+        "registry_missing"
+    );
+    assert_eq!(
+        store
+            .list_worktree_add_candidates(&workspace.id)
+            .unwrap_err()
+            .code(),
+        "registry_missing"
+    );
     assert_eq!(store.list_clone_operations().unwrap().len(), 1);
     assert_eq!(fs::read(&operation).unwrap(), b"interrupted operation");
     assert!(!registry.exists());
@@ -127,6 +146,15 @@ fn repository_library_lists_saved_memberships_by_id_including_duplicate_names() 
         fs::create_dir_all(&path).unwrap();
         workspaces.push(store.create_workspace(review_empty(&store, &path)).unwrap());
     }
+    assert_eq!(
+        serde_json::to_value(
+            store
+                .list_worktree_add_candidates(&workspaces[0].id)
+                .unwrap()
+        )
+        .unwrap(),
+        json!({"repositoryIds":[], "catalogEmpty":true})
+    );
     let file = data.join("state.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     state["repositories"] = json!({"web":{"origin":"local-web"},"api":{"origin":"local-api"},"tools":{"origin":"local-tools"}});
@@ -136,15 +164,38 @@ fn repository_library_lists_saved_memberships_by_id_including_duplicate_names() 
     state["workspaces"][&workspaces[0].id]["members"]["tools"] = json!({"branch":"main"});
     let bytes = serde_json::to_vec(&state).unwrap();
     fs::write(&file, &bytes).unwrap();
+    assert_eq!(
+        serde_json::to_value(
+            store
+                .list_worktree_add_candidates(&workspaces[0].id)
+                .unwrap()
+        )
+        .unwrap(),
+        json!({"repositoryIds":["web"], "catalogEmpty":false})
+    );
+    assert_eq!(
+        serde_json::to_value(
+            store
+                .list_worktree_add_candidates(&workspaces[1].id)
+                .unwrap()
+        )
+        .unwrap(),
+        json!({"repositoryIds":["tools", "web"], "catalogEmpty":false})
+    );
     let tools = serde_json::to_value(&workspaces[0]).unwrap();
     workspaces.sort_by(|a, b| a.id.cmp(&b.id));
+    let expected = json!([
+        {"id":"api","workspaceCount":2,"workspaces":workspaces},
+        {"id":"tools","workspaceCount":1,"workspaces":[tools]},
+        {"id":"web","workspaceCount":0,"workspaces":[]}
+    ]);
     assert_eq!(
         serde_json::to_value(store.list_repositories().unwrap()).unwrap(),
-        json!([
-            {"id":"api","workspaceCount":2,"workspaces":workspaces},
-            {"id":"tools","workspaceCount":1,"workspaces":[tools]},
-            {"id":"web","workspaceCount":0,"workspaces":[]}
-        ])
+        expected
+    );
+    assert_eq!(
+        serde_json::to_value(store.list_repository_catalog().unwrap()).unwrap(),
+        expected
     );
     assert_eq!(fs::read(file).unwrap(), bytes);
 }

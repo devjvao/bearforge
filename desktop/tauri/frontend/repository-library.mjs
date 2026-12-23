@@ -3,6 +3,7 @@ import { backupGuidance, canReviewRegistryBackup } from './drift-recovery-view.m
 
 const rows = document.getElementById('catalog-rows');
 const state = document.getElementById('catalog-state');
+const healthStatus = document.getElementById('catalog-health-status');
 const count = document.getElementById('repository-count');
 const errorPanel = document.getElementById('catalog-error');
 const errorMessage = document.getElementById('catalog-error-message');
@@ -12,6 +13,7 @@ const registryBackup = document.getElementById('review-catalog-registry-backup')
 const recheck = document.getElementById('recheck-repositories');
 let request = 0;
 let catalog;
+let catalogFeedback = '';
 let storageStatusIssue;
 let catalogRegistryUnavailable = false;
 let openWorkspace;
@@ -26,6 +28,7 @@ let reassignment;
 function repositoryRow(entry, savedIds) {
   const row = document.createElement('div');
   row.className = 'catalog-row';
+  row.dataset.repositoryId = entry.id;
   row.setAttribute('role', 'listitem');
   const name = document.createElement('strong');
   name.className = 'catalog-name';
@@ -92,12 +95,21 @@ function renderCatalog() {
   const query = filter.value.trim().toLowerCase();
   const matches = entries.filter(entry => entry.id.toLowerCase().includes(query) ||
     entry.workspaces?.some(workspace => workspace.name.toLowerCase().includes(query)));
-  rows.replaceChildren(...matches.map(entry => repositoryRow(entry, savedIds)));
+  const focused = document.activeElement;
+  const focusedRepository = rows.contains(focused) ? focused.closest('.catalog-row')?.dataset.repositoryId : null;
+  const nextRows = matches.map(entry => repositoryRow(entry, savedIds));
+  rows.replaceChildren(...nextRows);
+  if (focusedRepository) {
+    const nextRow = nextRows.find(row => row.dataset.repositoryId === focusedRepository);
+    const action = [...nextRow?.querySelectorAll('a, button') ?? []].find(item =>
+      ['workspaceId', 'reassign', 'reviewBackup'].some(key => focused.dataset[key] && focused.dataset[key] === item.dataset[key]));
+    (action ?? (nextRows.length ? rows : filter)).focus({preventScroll:true});
+  }
   renderCatalogStorageIssue();
   count.textContent = matches.length === entries.length ? String(entries.length) : matches.length + ' of ' + entries.length;
   count.hidden = false;
-  state.hidden = matches.length > 0;
-  state.textContent = entries.length ? 'No repositories match this filter.' : 'No bare repositories in the desktop catalog yet.';
+  state.hidden = matches.length > 0 && !catalogFeedback;
+  state.textContent = catalogFeedback || (entries.length ? 'No repositories match this filter.' : 'No bare repositories in the desktop catalog yet.');
 }
 
 function renderCatalogStorageIssue() {
@@ -126,55 +138,105 @@ export function setRecoveryBackupOpener(open) {
 storageBackup.addEventListener('click', () => openBackup?.('storage'));
 registryBackup.addEventListener('click', () => openBackup?.('registry'));
 
-filter.addEventListener('input', () => { if (catalog) renderCatalog(); });
+filter.addEventListener('input', () => {
+  catalogFeedback = '';
+  if (catalog) renderCatalog();
+});
 
-export async function loadRepositoryLibrary() {
+function publishCatalog(entries, savedIds) {
+  catalogRegistryUnavailable = false;
+  catalog = {entries, savedIds};
+  if (reassignment) {
+    const {id, connectionId} = reassignment;
+    if (savedIds?.has(connectionId) || !entries.some(entry => entry.id === id && entry.connectionId === connectionId)) {
+      invalidateReassignment();
+    }
+  }
+  renderCatalog();
+}
+
+function failCatalog(error) {
+  const hadFocus = rows.contains(document.activeElement) || dialog.contains(document.activeElement);
+  catalog = null;
+  catalogRegistryUnavailable = canReviewRegistryBackup(error?.code);
+  rows.replaceChildren();
+  count.textContent = '';
+  count.hidden = true;
+  state.hidden = true;
+  renderCatalogStorageIssue();
+  invalidateReassignment();
+  errorMessage.textContent = messageFor(error, 'Could not read the repository catalog.');
+  registryBackup.hidden = !catalogRegistryUnavailable;
+  errorPanel.hidden = false;
+  if (hadFocus && !dialog.open) by('retry-repositories').focus({preventScroll:true});
+}
+
+export async function loadRepositoryLibrary({checkHealth = true} = {}) {
   const current = ++request;
+  catalogFeedback = '';
   errorPanel.hidden = true;
   registryBackup.hidden = true;
   recheck.disabled = true;
+  healthStatus.textContent = '';
   rows.setAttribute('aria-busy', 'true');
   if (!catalog) {
     state.hidden = false;
     state.textContent = 'Reading the repository catalog…';
   }
+  let entries;
   try {
-    const entries = await window.__TAURI__.core.invoke('list_repositories');
-    if (current !== request) return;
-    let savedIds;
-    if (entries.some(entry => entry.connectionId)) {
-      try {
-        savedIds = new Set((await invoke('list_connections')).map(account => account.id));
-      } catch (error) {
-        if (current !== request) return;
-        errorMessage.textContent = 'Could not check repository connections. ' + String(error);
-        errorPanel.hidden = false;
-      }
-    }
-    if (current !== request) return;
-    catalogRegistryUnavailable = false;
-    catalog = {entries, savedIds};
-    if (reassignment && !canReassign(reassignment.id, reassignment.connectionId)) invalidateReassignment();
-    renderCatalog();
+    entries = await invoke('list_repository_catalog');
   } catch (error) {
     if (current !== request) return;
-    catalog = null;
-    catalogRegistryUnavailable = canReviewRegistryBackup(error?.code);
-    rows.replaceChildren();
-    count.textContent = '';
-    count.hidden = true;
-    state.hidden = true;
-    renderCatalogStorageIssue();
-    invalidateReassignment();
-    errorMessage.textContent = messageFor(error, 'Could not read the repository catalog.');
-    registryBackup.hidden = !catalogRegistryUnavailable;
-    errorPanel.hidden = false;
-  } finally {
-    if (current === request) {
-      recheck.disabled = false;
-      rows.setAttribute('aria-busy', 'false');
+    failCatalog(error);
+    rows.setAttribute('aria-busy', 'false');
+    recheck.disabled = false;
+    return;
+  }
+  if (current !== request) return;
+  publishCatalog(entries, undefined);
+  rows.setAttribute('aria-busy', 'false');
+
+  let accountsRequested = false;
+  async function loadSavedConnections() {
+    if (accountsRequested || !catalog.entries.some(entry => entry.connectionId)) return;
+    accountsRequested = true;
+    try {
+      const accounts = await invoke('list_connections');
+      if (current !== request || !catalog) return;
+      publishCatalog(catalog.entries, new Set(accounts.map(account => account.id)));
+    } catch (error) {
+      if (current !== request || !catalog) return;
+      invalidateReassignment();
+      publishCatalog(catalog.entries, undefined);
+      errorMessage.textContent = 'Could not check repository connections. ' + messageFor(error, 'Check the saved connections again.');
+      errorPanel.hidden = false;
     }
   }
+
+  async function loadHealth() {
+    try {
+      const checkedEntries = await invoke('list_repositories');
+      if (current !== request) return;
+      publishCatalog(checkedEntries, catalog.savedIds);
+      void loadSavedConnections();
+    } catch (error) {
+      if (current === request) failCatalog(error);
+    } finally {
+      if (current === request) {
+        healthStatus.textContent = '';
+        recheck.disabled = false;
+      }
+    }
+  }
+
+  if (checkHealth && entries.length) {
+    healthStatus.textContent = 'Checking repository health…';
+    void loadHealth();
+  } else {
+    recheck.disabled = false;
+  }
+  await loadSavedConnections();
 }
 
 function canReassign(id, connectionId) {
@@ -253,8 +315,10 @@ async function applyReassignment(authorize) {
       review.busy = false;
       closeReassignment();
       await loadRepositoryLibrary();
+      if (!catalog) return;
+      catalogFeedback = review.id + ' now uses ' + account.name + '.';
       state.hidden = false;
-      state.textContent = review.id + ' now uses ' + account.name + '.';
+      state.textContent = catalogFeedback;
       rows.focus();
       return;
     }

@@ -1,4 +1,4 @@
-import { displayFolder } from './workspace-session.mjs';
+import { displayFolder, messageFor } from './workspace-session.mjs';
 
 const resumeLabels = {
   repair: 'Resume repair',
@@ -13,6 +13,35 @@ const pauseLabels = {
   import: 'Pause import',
   clone: 'Pause clone',
 };
+
+const addStatuses = {
+  completed: 'Added',
+  awaitingConsent: 'Awaiting Git LFS consent',
+  pending: 'Pending recovery',
+  failed: 'Failed',
+  notStarted: 'Not started',
+  declined: 'Declined',
+  unverified: 'Outcome unverified',
+};
+
+function renderAddResults(list, results, previous) {
+  list.hidden = !results?.length;
+  if (results === previous) return;
+  list.replaceChildren(...(results ?? []).map(row => {
+    const item = document.createElement('li');
+    item.dataset.repositoryId = row.repositoryId;
+    if (row.error?.code) item.dataset.errorCode = row.error.code;
+    const detail = messageFor(row.error, '');
+    const status = addStatuses[row.status];
+    item.textContent = [
+      row.repositoryId,
+      status,
+      row.registered && row.status !== 'completed' ? 'Workspace membership saved' : '',
+      detail,
+    ].filter(Boolean).join(' · ');
+    return item;
+  }));
+}
 
 function fieldPair(label, value) {
   const pair = document.createElement('div');
@@ -94,7 +123,7 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
   const inlineSessions = { clone: clones, add: additions, import: imports };
   const sessions = { ...inlineSessions, repair: repairs };
   const all = Object.values(sessions);
-  let displayedRecords = [], displayedWorkspaces;
+  let displayedRecords = [], displayedWorkspaces, displayedInlineAdds, displayedRecoveryAdds;
   const load = () => Promise.all(all.map(session => session.loadOperations()));
   const activeEntry = () => Object.entries(sessions).find(([, session]) => session.state.requestId);
   const active = () => activeEntry()?.[1];
@@ -171,17 +200,23 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
       (!clones.state.operations.length && imports.state.started > clones.state.started);
     for (const [kind, {state}] of Object.entries(inlineSessions)) {
       const sameWorkspace = kind !== 'add' || state.affectedWorkspaceId === workspaceSession.state.workspace?.id;
-      const feedback = issue || (sameWorkspace && (state.failed || state.requestId) ? state.feedback : '')
+      const addResults = kind === 'add' && sameWorkspace ? state.results : null;
+      const addOutcome = kind === 'add' && sameWorkspace && (state.failed || addResults) ? state.feedback : '';
+      const feedback = addOutcome || issue || (sameWorkspace && (state.failed || state.requestId) ? state.feedback : '')
         || (pending ? 'An unfinished operation needs attention.' : sameWorkspace ? state.feedback : '');
       // Repositories shares one recovery link for clone and import.
       const visible = kind === 'add' || kind === (showImport ? 'import' : 'clone');
       elements[kind + '-result'].hidden = !visible || (!feedback && !showRecovery);
       elements[kind + '-feedback'].textContent = feedback;
-      elements[kind + '-feedback'].toggleAttribute('data-error', (sameWorkspace && state.failed && !!state.feedback) || !!issue);
+      elements[kind + '-feedback'].toggleAttribute('data-error', (sameWorkspace && state.failed && !!state.feedback) || (!addOutcome && !!issue));
       elements['dismiss-' + kind].hidden = !sameWorkspace || !!state.requestId || !state.feedback || feedback !== state.feedback;
       elements['open-' + kind + '-recovery'].hidden = !showRecovery;
       elements['stop-' + kind].hidden = !state.requestId || !sameWorkspace;
       elements['stop-' + kind].disabled = state.pausing;
+      if (kind === 'add') {
+        renderAddResults(elements['add-result-rows'], addResults, displayedInlineAdds);
+        displayedInlineAdds = addResults;
+      }
     }
 
     const recent = mostRecent().state;
@@ -189,6 +224,9 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
     elements['recovery-feedback'].textContent = recent.feedback;
     elements['recovery-feedback'].hidden = !recent.feedback;
     elements['recovery-feedback'].toggleAttribute('data-error', recent.failed);
+    const recoveryAdds = recent === additions.state ? recent.results : null;
+    renderAddResults(elements['recovery-add-result-rows'], recoveryAdds, displayedRecoveryAdds);
+    displayedRecoveryAdds = recoveryAdds;
     elements['stop-recovery'].hidden = !running;
     elements['stop-recovery'].disabled = !running?.pauseReady || !!running.pausing;
     elements['stop-recovery'].textContent = pauseLabels[pauseKind ?? 'clone'];

@@ -29,7 +29,8 @@ mod workspace_root;
 pub use workspace_root::{NamedWorkspaceError, WorkspaceRootReview, WorkspaceRootStatus};
 mod workspace_status;
 pub use workspace_add::{
-    BranchSource, PointerCheckout, WorktreeAddOperation, WorktreeAddOutcome, WorktreeAddReview,
+    BranchSource, PointerCheckout, WorktreeAddBatchOutcome, WorktreeAddBatchReview,
+    WorktreeAddBatchSelection, WorktreeAddOperation, WorktreeAddOutcome, WorktreeAddReview,
     WorktreeAddSummary,
 };
 pub use workspace_pull_requests::{PullRequestObservation, WorkspacePullRequests};
@@ -42,6 +43,6 @@ pub use repository_clone::{
 };
 pub use workspace::{
     FolderInspection, FolderReview, RepositoryListEntry, WorkspaceError, WorkspaceListEntry,
-    WorkspaceMember, WorkspaceStore, WorkspaceSummary,
+    WorkspaceMember, WorkspaceStore, WorkspaceSummary, WorktreeAddCandidates,
 };
 pub use workspace_status::{Row, RowStatus, WorkspaceStatus};

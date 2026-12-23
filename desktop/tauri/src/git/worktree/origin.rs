@@ -6,8 +6,9 @@ impl Git {
         &self,
         origin: &str,
         branch: &str,
+        cancel: &AtomicBool,
     ) -> Result<Option<String>, String> {
-        self.validate_add_branch(branch)?;
+        self.validate_add_branch_cancellable(branch, cancel)?;
         let wanted = format!("refs/heads/{branch}");
         let local = Path::new(origin);
         let unreachable = "Could not reach the configured origin. Check its location and access.";
@@ -21,7 +22,8 @@ impl Git {
                 cmd.arg("-c").arg(format!("safe.directory={dir}"));
             }
             cmd.args(["upload-pack", "--advertise-refs", "--", &git_path(local)?]);
-            let bytes = Self::read_command(cmd, "upload-pack").map_err(|_| unreachable)?;
+            let bytes = Self::read_command_cancellable(cmd, "upload-pack", cancel)
+                .map_err(|_| unreachable)?;
             return advertised_local_ref(&bytes, wanted.as_bytes());
         }
         let url = RemoteUrl::parse(origin)?;
@@ -37,7 +39,7 @@ impl Git {
             url.as_str(),
             &wanted,
         ]);
-        let out = Self::read_command_output(cmd, "ls-remote")?;
+        let out = Self::read_command_output_cancellable(cmd, "ls-remote", cancel)?;
         if out.status.code() == Some(2) {
             return Ok(None);
         }

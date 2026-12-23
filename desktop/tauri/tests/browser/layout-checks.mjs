@@ -25,6 +25,7 @@ export async function checkDesktopLayout({by, click, until, check, useResponses}
     list_workspaces: [workspace, ...ids.map(id => ({id, name:id, folder:'D:/work/' + id, worktreeCount:0}))],
     open_workspace: workspace,
     workspace_status: {rows:ids.map(id => ({id, status:'dirty', branch:'main', folder:workspace.folder + '/' + id, detail:longDetail})), warnings:[]},
+    list_repository_catalog: ids.map(id => ({id, workspaceCount:1})),
     list_repositories: ids.map(id => ({id, workspaceCount:1})),
     begin_advisory_scan: 'layout-advisory',
     scan_path_advisories: {advisories:ids.map(id => ({kind:'unregistered_bare',path:'D:/bare/' + id + '.git'})),

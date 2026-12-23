@@ -821,10 +821,15 @@ fn exact_branch_review_and_ownership_of_an_origin_only_add() {
     let oid = fixture(&f.origin, &["rev-parse", "HEAD"]);
     let before = fixture(&f.bare, &["show-ref"]);
     assert_eq!(
-        g.origin_branch_tip(origin, branch).unwrap(),
+        g.origin_branch_tip(origin, branch, &AtomicBool::new(false))
+            .unwrap(),
         Some(oid.clone())
     );
-    assert_eq!(g.origin_branch_tip(origin, "work").unwrap(), None);
+    assert_eq!(
+        g.origin_branch_tip(origin, "work", &AtomicBool::new(false))
+            .unwrap(),
+        None
+    );
     assert_eq!(g.local_branch_tip(&f.bare, branch).unwrap(), None);
     // Packed files refs may not reveal case sensitivity during a read-only review.
     assert_eq!(fixture(&f.bare, &["show-ref"]), before);
@@ -947,8 +952,12 @@ fn a_moved_ref_or_a_conflicting_local_branch_is_never_used() {
     );
     assert_eq!(g.local_branch_tip(&f.bare, branch).unwrap(), None);
     assert!(
-        g.origin_branch_tip(f.root.join("missing").to_str().unwrap(), branch)
-            .is_err()
+        g.origin_branch_tip(
+            f.root.join("missing").to_str().unwrap(),
+            branch,
+            &AtomicBool::new(false)
+        )
+        .is_err()
     );
     for name in [
         "-x",

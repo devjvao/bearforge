@@ -639,7 +639,7 @@ impl Git {
         if cancel.load(Ordering::Acquire) {
             return Err("Add worktree canceled.".into());
         }
-        if self.origin_branch_tip(origin, branch)?.as_deref() != Some(oid) {
+        if self.origin_branch_tip(origin, branch, cancel)?.as_deref() != Some(oid) {
             return Err("The origin branch moved or disappeared. Review the branch again.".into());
         }
         let commit_oid = format!("{oid}^{{commit}}");

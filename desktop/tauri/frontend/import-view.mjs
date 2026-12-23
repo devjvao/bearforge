@@ -1,4 +1,3 @@
-import { importMatches } from './import-session.mjs';
 import { displayFolder } from './workspace-session.mjs';
 
 export function bindImportView(e, imports, connections, openConnections) {
@@ -8,12 +7,12 @@ export function bindImportView(e, imports, connections, openConnections) {
   const list = e['import-rows'];
   const state = imports.state;
   let cachedDiscovery, cachedQuery, cachedConnections, cachedReview, cachedResults;
-  const matches = () => importMatches(state.discovery?.rows ?? [], state.query);
 
   picker.addEventListener('change', () => imports.selectConnection(picker.value));
   query.addEventListener('input', () => { state.query = query.value; render(); });
   e['discover-repositories'].addEventListener('click', imports.discover);
-  e['select-import-matches'].addEventListener('click', () => imports.select(matches().map(row => row.id), true));
+  e['select-import-matches'].addEventListener('click', () => imports.selectMatches(true));
+  e['deselect-import-matches'].addEventListener('click', () => imports.selectMatches(false));
   list.addEventListener('change', event => {
     if (event.target.matches('input[type=checkbox]')) imports.select([event.target.value], event.target.checked);
   });
@@ -73,7 +72,7 @@ export function bindImportView(e, imports, connections, openConnections) {
     e['import-error'].hidden = !state.error;
     query.disabled = !!state.pending;
     if (query.value !== state.query) query.value = state.query;
-    const hits = matches();
+    const hits = imports.matches();
     if (cachedDiscovery !== state.discovery || cachedQuery !== state.query) {
       cachedDiscovery = state.discovery; cachedQuery = state.query;
       list.replaceChildren(...hits.map((row, index) => {
@@ -129,6 +128,7 @@ export function bindImportView(e, imports, connections, openConnections) {
     e['import-empty'].textContent = state.query ? 'No repositories match your search.' : 'This connection returned no repositories.';
     e['import-count'].textContent = state.selected.size + ' selected';
     e['select-import-matches'].disabled = !!state.pending || !hits.some(row => !row.disabledReason && !state.selected.has(row.id));
+    e['deselect-import-matches'].disabled = !!state.pending || !hits.some(row => state.selected.has(row.id));
     e['review-import'].hidden = !state.discovery || !picking;
     e['review-import'].disabled = !state.selected.size || !!state.pending;
     e['import-review'].hidden = !review;
