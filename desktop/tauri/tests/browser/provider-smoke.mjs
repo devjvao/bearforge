@@ -21,6 +21,40 @@ const profile = await mkdtemp(join(tmpdir(),'bearforge-provider-ui-'));
 const types = {'.html':'text/html','.css':'text/css','.js':'text/javascript','.mjs':'text/javascript','.svg':'image/svg+xml'};
 let finish;
 const result = new Promise(resolve => {finish = resolve;});
+const keyCodes = {Enter:13, Tab:9, End:35};
+
+async function pressKey(key) {
+  const code = keyCodes[key];
+  if (!Number.isInteger(code)) throw Error('Unknown fixture key.');
+  const [port] = (await readFile(join(profile,'DevToolsActivePort'),'utf8')).split('\n');
+  const response = await fetch('http://127.0.0.1:' + port + '/json/list');
+  const target = (await response.json()).find(page => page.type === 'page' && page.url === url + '/');
+  if (!target) throw Error('Could not find the renderer fixture tab.');
+  const socket = new WebSocket(target.webSocketDebuggerUrl);
+  await once(socket,'open');
+  try {
+    for (const [index,type] of ['keyDown','keyUp'].entries()) {
+      const id = index + 1;
+      const reply = new Promise((resolve,reject) => {
+        function receive({data}) {
+          const message = JSON.parse(data);
+          if (message.id !== id) return;
+          socket.removeEventListener('message', receive);
+          if (message.error) reject(Error(message.error.message));
+          else resolve();
+        }
+        socket.addEventListener('message', receive);
+      });
+      const params = {type,key,code:key,windowsVirtualKeyCode:code};
+      if (key === 'Enter' && type === 'keyDown') params.text = '\r';
+      socket.send(JSON.stringify({id,method:'Input.dispatchKeyEvent',params}));
+      await reply;
+    }
+  } finally {
+    socket.close();
+  }
+}
+
 const server = createServer(async (req,res) => {
   const pathname = new URL(req.url,'http://localhost').pathname;
   if (pathname === '/report' && req.method === 'POST') {
@@ -28,6 +62,17 @@ const server = createServer(async (req,res) => {
     for await (const part of req) body += part;
     res.end();
     finish(body);
+    return;
+  }
+  if (pathname === '/fixture-key' && req.method === 'POST') {
+    let key = '';
+    for await (const part of req) key += part;
+    try {
+      await pressKey(key);
+      res.end();
+    } catch (error) {
+      res.writeHead(500).end(error.message);
+    }
     return;
   }
   if (pathname === '/') {
@@ -56,7 +101,8 @@ server.listen(0,'127.0.0.1');
 await once(server,'listening');
 const url = 'http://127.0.0.1:' + server.address().port;
 const browser = spawn(edge,['--headless','--disable-gpu','--disable-background-networking','--disable-extensions','--no-first-run',
-  '--window-size=' + (width + 100) + ',' + (height + 150),'--user-data-dir=' + profile,url],{windowsHide:true,stdio:'ignore'});
+  '--remote-debugging-port=0','--window-size=' + (width + 100) + ',' + (height + 150),
+  '--user-data-dir=' + profile,url],{windowsHide:true,stdio:'ignore'});
 let timeout;
 try {
   const response = await Promise.race([

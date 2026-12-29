@@ -24,7 +24,12 @@ struct Pointers {
 }
 
 impl Git {
-    pub(crate) fn commit_available(&self, bare: &Path, oid: &str) -> Result<bool, String> {
+    pub(crate) fn commit_available_cancellable(
+        &self,
+        bare: &Path,
+        oid: &str,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
         parse_oid(oid.as_bytes())?;
         let mut cmd = self.isolated_command();
         cmd.arg("-C").arg(bare).args([
@@ -33,20 +38,12 @@ impl Git {
             "--quiet",
             &format!("{oid}^{{commit}}"),
         ]);
-        let result = Self::read_command_output(cmd, "rev-parse")?;
+        let result = Self::read_command_output_cancellable(cmd, "rev-parse", cancel)?;
         match result.status.code() {
             Some(0) if result.stdout.trim_ascii_end() == oid.as_bytes() => Ok(true),
             Some(1) => Ok(false),
             _ => Err("Could not verify the reviewed local commit.".into()),
         }
-    }
-
-    pub(crate) fn pointer_checkout(
-        &self,
-        bare: &Path,
-        oid: &str,
-    ) -> Result<PointerCheckout, String> {
-        self.pointer_checkout_cancellable(bare, oid, &AtomicBool::new(false))
     }
 
     pub(crate) fn pointer_checkout_cancellable(

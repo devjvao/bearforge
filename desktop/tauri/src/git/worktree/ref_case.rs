@@ -1,6 +1,6 @@
 use super::Git;
 pub(super) use crate::storage::names::case_sensitive;
-use std::path::Path;
+use std::{path::Path, sync::atomic::AtomicBool};
 
 impl Git {
     pub(super) fn branch_name_conflicts(
@@ -9,6 +9,7 @@ impl Git {
         requested: &str,
         other: &str,
         reftable: &mut Option<bool>,
+        cancel: &AtomicBool,
     ) -> Result<bool, String> {
         let mut directory = bare.to_owned();
         let mut requested = requested.split('/');
@@ -28,8 +29,12 @@ impl Git {
             if reftable.is_none() {
                 // Older files-only Git returns the unknown option unchanged.
                 *reftable = Some(
-                    self.inspect_clone(bare, &["rev-parse", "--show-ref-format"])?
-                        .trim_ascii_end()
+                    self.inspect_clone_cancellable(
+                        bare,
+                        &["rev-parse", "--show-ref-format"],
+                        cancel,
+                    )?
+                    .trim_ascii_end()
                         == b"reftable",
                 );
             }

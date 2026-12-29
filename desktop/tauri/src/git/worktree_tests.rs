@@ -117,6 +117,77 @@ exit 0
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn add_review_stops_when_paused_during_local_and_origin_git_reads() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::atomic::Ordering,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    for command in [
+        "config",
+        "rev-parse",
+        "upload-pack",
+        "ls-remote",
+        "for-each-ref",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let program = root.join("git");
+        let ready = root.join("probe-ready");
+        fs::write(
+            &program,
+            format!(
+                r#"#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = "{command}" ]; then
+        : > "$(dirname "$0")/probe-ready"
+        sleep 10
+        exit 1
+    fi
+    case "$arg" in
+        config) exit 1 ;;
+        --is-bare-repository) echo false; exit 0 ;;
+        --show-toplevel|--git-common-dir) dirname "$0"; exit 0 ;;
+    esac
+done
+exit 0
+"#,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        // The script intercepts ls-remote before it can make a connection.
+        let git = Git::for_test_program(program);
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let probe = scope.spawn(|| match command {
+                "ls-remote" => {
+                    git.origin_branch_tip("https://example.invalid/team/api.git", "main", &cancel)
+                }
+                "for-each-ref" => git.local_branch_tip_cancellable(&root, "main", &cancel),
+                _ => git.origin_branch_tip(root.to_str().unwrap(), "main", &cancel),
+            });
+            let waiting_since = Instant::now();
+            while !ready.exists() {
+                assert!(
+                    !probe.is_finished() && waiting_since.elapsed() < Duration::from_secs(5),
+                    "Git did not reach {command}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            let paused_at = Instant::now();
+            cancel.store(true, Ordering::Release);
+            let error = probe.join().unwrap().unwrap_err();
+            assert!(error.contains("was canceled"), "{command}: {error}");
+            assert!(paused_at.elapsed() < Duration::from_secs(3), "{command}");
+        });
+    }
+}
+
 #[test]
 fn relocation_checkout_rejects_a_different_effective_worktree_root() {
     let f = Repos::new();
@@ -640,7 +711,10 @@ fn a_new_local_branch_is_created_from_the_reviewed_head_without_origin() {
     let f = Repos::new();
     let branch = "feature/local";
     let id = Uuid::new_v4().to_string();
-    let oid = f.git.local_head_commit(&f.bare).unwrap();
+    let oid = f
+        .git
+        .local_head_commit(&f.bare, &AtomicBool::new(false))
+        .unwrap();
     let cancel = AtomicBool::new(false);
     fs::rename(&f.origin, f.root.join("disconnected")).unwrap();
     let prepare = |operation: &str| {
@@ -675,7 +749,10 @@ fn creating_a_local_branch_preserves_an_existing_dangling_ref() {
     let f = Repos::new();
     let branch = "reserved";
     let id = Uuid::new_v4().to_string();
-    let oid = f.git.local_head_commit(&f.bare).unwrap();
+    let oid = f
+        .git
+        .local_head_commit(&f.bare, &AtomicBool::new(false))
+        .unwrap();
     fixture(
         &f.bare,
         &["symbolic-ref", "refs/heads/reserved", "refs/heads/unborn"],
@@ -699,7 +776,10 @@ fn a_new_branch_checks_the_reviewed_base_and_recovery_proof() {
     let f = Repos::new();
     let branch = "feature/pin";
     let id = Uuid::new_v4().to_string();
-    let oid = f.git.local_head_commit(&f.bare).unwrap();
+    let oid = f
+        .git
+        .local_head_commit(&f.bare, &AtomicBool::new(false))
+        .unwrap();
     let tree = fixture(&f.bare, &["rev-parse", "HEAD^{tree}"]);
     let other = fixture(
         &f.bare,
@@ -741,7 +821,10 @@ fn a_new_branch_checks_the_reviewed_base_and_recovery_proof() {
 fn local_add_only_releases_the_proof_ref_it_owns() {
     let f = Repos::new();
     let id = Uuid::new_v4().to_string();
-    let oid = f.git.local_head_commit(&f.bare).unwrap();
+    let oid = f
+        .git
+        .local_head_commit(&f.bare, &AtomicBool::new(false))
+        .unwrap();
     let (proof, foreign) = operation_refs(&id).unwrap();
     fixture(&f.bare, &["update-ref", &foreign, &oid]);
     assert!(
@@ -782,7 +865,10 @@ fn local_add_only_releases_the_proof_ref_it_owns() {
 #[test]
 fn a_new_local_branch_preserves_prior_tracking_configuration() {
     let f = Repos::new();
-    let oid = f.git.local_head_commit(&f.bare).unwrap();
+    let oid = f
+        .git
+        .local_head_commit(&f.bare, &AtomicBool::new(false))
+        .unwrap();
     fixture(&f.bare, &["config", "branch.topic.remote", "."]);
     fixture(
         &f.bare,
@@ -821,10 +907,15 @@ fn exact_branch_review_and_ownership_of_an_origin_only_add() {
     let oid = fixture(&f.origin, &["rev-parse", "HEAD"]);
     let before = fixture(&f.bare, &["show-ref"]);
     assert_eq!(
-        g.origin_branch_tip(origin, branch).unwrap(),
+        g.origin_branch_tip(origin, branch, &AtomicBool::new(false))
+            .unwrap(),
         Some(oid.clone())
     );
-    assert_eq!(g.origin_branch_tip(origin, "work").unwrap(), None);
+    assert_eq!(
+        g.origin_branch_tip(origin, "work", &AtomicBool::new(false))
+            .unwrap(),
+        None
+    );
     assert_eq!(g.local_branch_tip(&f.bare, branch).unwrap(), None);
     // Packed files refs may not reveal case sensitivity during a read-only review.
     assert_eq!(fixture(&f.bare, &["show-ref"]), before);
@@ -947,8 +1038,12 @@ fn a_moved_ref_or_a_conflicting_local_branch_is_never_used() {
     );
     assert_eq!(g.local_branch_tip(&f.bare, branch).unwrap(), None);
     assert!(
-        g.origin_branch_tip(f.root.join("missing").to_str().unwrap(), branch)
-            .is_err()
+        g.origin_branch_tip(
+            f.root.join("missing").to_str().unwrap(),
+            branch,
+            &AtomicBool::new(false)
+        )
+        .is_err()
     );
     for name in [
         "-x",

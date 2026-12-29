@@ -285,7 +285,9 @@ fn publish_workspace(
     data: &OpenDirectory,
     folder: &PublishedFolder<'_>,
 ) -> Result<(), WorkspaceError> {
-    registry.publish_open_rechecked(data, || folder.verify(), || folder.verify().map(drop))
+    registry
+        .publish_open_rechecked(data, || folder.verify(), || folder.verify().map(drop))
+        .map(drop)
 }
 
 fn reconcile(

@@ -79,6 +79,13 @@ pub struct RepositoryListEntry {
     pub issue: Option<PathIssue>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeAddCandidates {
+    pub repository_ids: Vec<String>,
+    pub catalog_empty: bool,
+}
+
 pub struct WorkspaceMember {
     pub repository: String,
     pub branch: String,
@@ -108,6 +115,11 @@ impl WorkspaceError {
 
     pub fn issue(&self) -> Option<&PathIssue> {
         self.issue.as_deref()
+    }
+
+    pub(crate) fn with_context(mut self, context: &str) -> Self {
+        self.message = format!("{context}: {}", self.message);
+        self
     }
 
     pub(crate) fn for_path_issue(code: &'static str, issue: PathIssue) -> Self {
@@ -167,42 +179,46 @@ impl WorkspaceStore {
         let registry = Registry::read(&self.data_dir)?;
         let storage = registry.bare_storage.as_ref().map(|saved| saved.observe());
         let git = crate::git::Git::find();
-        let mut memberships = BTreeMap::<&str, Vec<WorkspaceSummary>>::new();
-        for (id, workspace) in &registry.workspaces {
-            let workspace_summary = summary(id, workspace);
-            for repository in workspace.members.keys() {
-                memberships
-                    .entry(repository)
-                    .or_default()
-                    .push(workspace_summary.clone());
-            }
+        let mut entries = repository_catalog(&registry);
+        for entry in &mut entries {
+            entry.issue = match &storage {
+                Some(Ok(root)) => crate::bare_storage::verify_catalog_repository(
+                    &registry,
+                    root,
+                    &entry.id,
+                    git.as_ref(),
+                )
+                .err(),
+                Some(Err(issue)) => Some(issue.clone()),
+                None => None,
+            };
         }
-        Ok(registry
-            .repository_ids()
-            .map(|id| {
-                let mut workspaces = memberships.remove(id.as_str()).unwrap_or_default();
-                workspaces.sort_unstable_by(|left, right| {
-                    (&left.name, &left.id).cmp(&(&right.name, &right.id))
-                });
-                RepositoryListEntry {
-                    id: id.clone(),
-                    workspace_count: workspaces.len(),
-                    workspaces,
-                    connection_id: registry.repository_connection_id(id).map(str::to_owned),
-                    issue: match &storage {
-                        Some(Ok(root)) => crate::bare_storage::verify_catalog_repository(
-                            &registry,
-                            root,
-                            id,
-                            git.as_ref(),
-                        )
-                        .err(),
-                        Some(Err(issue)) => Some(issue.clone()),
-                        None => None,
-                    },
-                }
-            })
-            .collect())
+        Ok(entries)
+    }
+
+    /// Read saved catalog metadata without observing repository health.
+    pub fn list_repository_catalog(&self) -> Result<Vec<RepositoryListEntry>, WorkspaceError> {
+        let registry = Registry::read(&self.data_dir)?;
+        Ok(repository_catalog(&registry))
+    }
+
+    pub fn list_worktree_add_candidates(
+        &self,
+        workspace_id: &str,
+    ) -> Result<WorktreeAddCandidates, WorkspaceError> {
+        let registry = Registry::read(&self.data_dir)?;
+        let workspace = registry.workspaces.get(workspace_id).ok_or_else(|| {
+            WorkspaceError::new("not_registered", "This workspace is no longer registered.")
+        })?;
+        let mut repository_ids = registry.repository_ids().peekable();
+        let catalog_empty = repository_ids.peek().is_none();
+        Ok(WorktreeAddCandidates {
+            repository_ids: repository_ids
+                .filter(|id| !workspace.members.contains_key(*id))
+                .cloned()
+                .collect(),
+            catalog_empty,
+        })
     }
 
     pub(crate) fn observe_workspace_folders<T>(&self, verify: impl FnOnce(u64) -> T) -> T {
@@ -427,6 +443,35 @@ pub(crate) fn verify_workspace_folder(
         ));
     }
     Ok(directory)
+}
+
+fn repository_catalog(registry: &Registry) -> Vec<RepositoryListEntry> {
+    let mut memberships = BTreeMap::<&str, Vec<WorkspaceSummary>>::new();
+    for (id, workspace) in &registry.workspaces {
+        let workspace_summary = summary(id, workspace);
+        for repository in workspace.members.keys() {
+            memberships
+                .entry(repository)
+                .or_default()
+                .push(workspace_summary.clone());
+        }
+    }
+    registry
+        .repository_ids()
+        .map(|id| {
+            let mut workspaces = memberships.remove(id.as_str()).unwrap_or_default();
+            workspaces.sort_unstable_by(|left, right| {
+                (&left.name, &left.id).cmp(&(&right.name, &right.id))
+            });
+            RepositoryListEntry {
+                id: id.clone(),
+                workspace_count: workspaces.len(),
+                workspaces,
+                connection_id: registry.repository_connection_id(id).map(str::to_owned),
+                issue: None,
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn summary(id: &str, record: &WorkspaceRecord) -> WorkspaceSummary {

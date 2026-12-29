@@ -12,6 +12,8 @@ pub(super) struct Record {
     pub(super) pointers_accepted: bool,
     #[serde(default)]
     pub(super) pointer_decision: Option<String>,
+    #[serde(skip)]
+    pub(super) checkout_released: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -118,6 +120,7 @@ impl Record {
             phase: Phase::Planned,
             pointers_accepted: false,
             pointer_decision: None,
+            checkout_released: false,
         }
     }
 
@@ -125,26 +128,34 @@ impl Record {
         format!("add-{}.json", self.id)
     }
 
-    pub(super) fn save(&self, data: &Path, initial: bool) -> Result<(), WorkspaceError> {
-        operation_file::save(data, &self.filename(), self, initial)
+    pub(super) fn save(&self, pending: &BoundPending<'_>) -> Result<(), WorkspaceError> {
+        pending.save(&self.filename(), self, false)
     }
 
-    pub(super) fn advance(&mut self, data: &Path, phase: Phase) -> Result<(), WorkspaceError> {
+    pub(super) fn save_initial(&self, pending: &BoundPending<'_>) -> Result<(), WorkspaceError> {
+        pending.save(&self.filename(), self, true)
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        pending: &BoundPending<'_>,
+        phase: Phase,
+    ) -> Result<(), WorkspaceError> {
         self.phase = phase;
-        self.save(data, false)
+        self.save(pending)
     }
 
-    pub(super) fn reserve(&mut self, data: &Path, workspace: &Path) -> Result<(), WorkspaceError> {
+    pub(super) fn reserve(
+        &mut self,
+        pending: &BoundPending<'_>,
+        workspace: &Path,
+    ) -> Result<(), WorkspaceError> {
+        self.verify_checkpoint(pending)?;
         let (dir, reservation) =
             Reservation::create(workspace, &format!(".bearforge-add-{}-", self.id))?;
         operation_file::retain_for_checkpoint(dir, || {
-            self.advance(data, Phase::Reserved { reservation })
+            self.advance(pending, Phase::Reserved { reservation })
         })
-    }
-
-    fn read(path: &Path, id: &str) -> Result<Self, WorkspaceError> {
-        let record: Self = operation_file::read(path)?;
-        record.validate(id)
     }
 
     fn validate(self, id: &str) -> Result<Self, WorkspaceError> {
@@ -202,19 +213,62 @@ impl Record {
         Ok(record)
     }
 
-    pub(super) fn for_resume(data: &Path, id: &str) -> Result<Self, WorkspaceError> {
+    pub(super) fn for_resume(pending: &BoundPending<'_>, id: &str) -> Result<Self, WorkspaceError> {
         if !valid_uuid(id) {
             return Err(conflict("Unrecognized Add worktree identifier."));
         }
-        let path = operation_file::only_pending(data, &format!("add-{id}.json"))?;
-        Self::read(&path, id)
+        let filename = format!("add-{id}.json");
+        pending.sync_for_replay(&filename)?;
+        let record: Self = pending.read_record(&filename)?;
+        record.validate(id)
     }
 
-    pub(super) fn remove(&self, data: &Path) -> Result<(), WorkspaceError> {
-        operation_file::remove(data, &self.filename())
+    pub(super) fn is_pending(&self, pending: &BoundPending<'_>) -> Result<bool, WorkspaceError> {
+        pending.has_exact_checkpoint(&self.filename())
     }
 
-    fn summary(&self) -> WorktreeAddOperation {
+    pub(super) fn verify_checkpoint(
+        &self,
+        pending: &BoundPending<'_>,
+    ) -> Result<(), WorkspaceError> {
+        if !self.is_pending(pending)? {
+            return Err(conflict("The Add worktree checkpoint is missing."));
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove(&self, pending: &BoundPending<'_>) -> Result<(), WorkspaceError> {
+        pending.remove(&self.filename())
+    }
+
+    pub(super) fn no_checkout(&self) -> bool {
+        self.checkout_released
+            || matches!(
+                self.phase,
+                Phase::Planned | Phase::PreparingBranch | Phase::BranchReady
+            )
+    }
+
+    pub(super) fn registration(&self, registry: &Registry) -> Option<bool> {
+        let plan = &self.plan;
+        let summary = &plan.summary;
+        let workspace = registry.workspaces.get(&summary.workspace_id)?;
+        if workspace.identity != plan.workspace_identity
+            || !storage::paths_equal(&workspace.folder, &summary.workspace_folder)
+            || registry.bare_storage.as_ref() != Some(&plan.storage)
+            || registry.repository_origin(&summary.repository_id) != Some(plan.origin.as_str())
+        {
+            return None;
+        }
+        Some(
+            workspace
+                .members
+                .get(&summary.repository_id)
+                .is_some_and(|member| member.branch == summary.branch),
+        )
+    }
+
+    fn summary(&self, registry: Option<&Registry>) -> WorktreeAddOperation {
         let s = &self.plan.summary;
         let detail = if self.pointer_decision.is_some() {
             "Resume to review Git LFS pointer files before checkout."
@@ -238,6 +292,7 @@ impl Record {
             destination: s.destination.clone(),
             detail: detail.to_owned(),
             can_resume: true,
+            registered: registry.and_then(|registry| self.registration(registry)),
         }
     }
 }
@@ -273,37 +328,48 @@ pub(crate) fn pending_advisory_checkout(
 }
 
 pub(super) fn list(data: &Path) -> Result<Vec<WorktreeAddOperation>, WorkspaceError> {
-    let pending = data.join("operations/pending");
-    match storage::check_directory_chain(&pending) {
-        Ok(()) => (),
+    let data = match storage::open_directory(data) {
+        Ok(data) => data,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(io_error(e)),
-    }
+    };
+    let Some(pending) = BoundPending::open_if_exists(&data)? else {
+        return Ok(Vec::new());
+    };
+    let registry = Registry::read_with_revision_open(&data)
+        .ok()
+        .map(|(registry, _)| registry);
     let mut rows = Vec::new();
-    for entry in fs::read_dir(&pending).map_err(io_error)? {
-        let entry = entry.map_err(io_error)?;
-        let name = entry.file_name();
+    for name in pending.entry_names()? {
+        let name = name.map_err(io_error)?;
+        let Some(name) = name.to_str() else { continue };
         let Some(id) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix("add-"))
+            .strip_prefix("add-")
             .and_then(|suffix| suffix.strip_suffix(".json"))
             .filter(|id| valid_uuid(id))
         else {
             continue;
         };
-        rows.push(match Record::read(&entry.path(), id) {
-            Ok(record) => record.summary(),
-            Err(error) => WorktreeAddOperation {
-                id: id.to_owned(),
-                workspace_id: String::new(),
-                repository_id: String::new(),
-                branch: String::new(),
-                destination: PathBuf::new(),
-                detail: error.to_string(),
-                can_resume: false,
+        rows.push(
+            match pending
+                .read_record::<Record>(name)
+                .and_then(|record| record.validate(id))
+            {
+                Ok(record) => record.summary(registry.as_ref()),
+                Err(error) => WorktreeAddOperation {
+                    id: id.to_owned(),
+                    workspace_id: String::new(),
+                    repository_id: String::new(),
+                    branch: String::new(),
+                    destination: PathBuf::new(),
+                    detail: error.to_string(),
+                    can_resume: false,
+                    registered: None,
+                },
             },
-        });
+        );
     }
+    pending.verify_location()?;
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(rows)
 }
@@ -342,12 +408,13 @@ mod tests {
         });
         let filename = format!("add-{id}.json");
         operation_file::save(&data, &filename, &record, true).unwrap();
-        assert!(Record::for_resume(&data, &id).is_ok());
+        let directory = storage::open_directory(&data).unwrap();
+        assert!(Record::for_resume(&BoundPending::open(&directory).unwrap(), &id).is_ok());
         record["plan"]["grant"] = json!({
             "connectionId": Uuid::new_v4().to_string(),
             "grantId": Uuid::new_v4().to_string()
         });
         operation_file::save(&data, &filename, &record, false).unwrap();
-        assert!(Record::for_resume(&data, &id).is_err());
+        assert!(Record::for_resume(&BoundPending::open(&directory).unwrap(), &id).is_err());
     }
 }

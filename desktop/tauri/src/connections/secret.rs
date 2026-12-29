@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicBool;
 use zeroize::Zeroizing;
 
 const UNAVAILABLE: &str = "Saved connections require Windows Credential Manager. This platform does not support saving connections.";
@@ -10,6 +11,10 @@ pub(super) fn storage_limitation() -> Option<&'static str> {
 mod native {
     use super::*;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
     use windows_sys::Win32::{
         Foundation::{ERROR_NOT_FOUND, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Security::Credentials::{
@@ -22,20 +27,45 @@ mod native {
     // App instances in the same login session share the native credential vault.
     // Serialize individual WinCred calls across them, including cleanup and reads.
     const VAULT_WAIT_MS: u32 = 5000;
+    const CANCEL_CHECK_MS: u32 = 50;
     const VAULT_BUSY: &str = "The desktop credential vault is busy. Try again.";
     struct VaultAccess(OwnedHandle);
     impl VaultAccess {
         fn acquire(wait_ms: u32) -> Result<Self, String> {
+            Self::acquire_waiting(wait_ms, None)
+        }
+
+        fn acquire_waiting(wait_ms: u32, cancel: Option<&AtomicBool>) -> Result<Self, String> {
             let name = windows_sys::w!("Local\\BearforgeDesktop.ProviderCredentials.v1");
             let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name) };
             if raw.is_null() {
                 return Err("Could not open the desktop credential lock.".into());
             }
             let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-            match unsafe { WaitForSingleObject(handle.as_raw_handle(), wait_ms) } {
-                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),
-                WAIT_TIMEOUT => Err(VAULT_BUSY.into()),
-                _ => Err("Could not acquire the desktop credential lock. Try again.".into()),
+            let start = Instant::now();
+            let timeout = Duration::from_millis(u64::from(wait_ms));
+            loop {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err("Reading the saved credential was canceled.".into());
+                }
+                let wait = if cancel.is_some() {
+                    timeout
+                        .saturating_sub(start.elapsed())
+                        .as_millis()
+                        .min(u128::from(CANCEL_CHECK_MS)) as u32
+                } else {
+                    wait_ms
+                };
+                match unsafe { WaitForSingleObject(handle.as_raw_handle(), wait) } {
+                    WAIT_OBJECT_0 | WAIT_ABANDONED => return Ok(Self(handle)),
+                    WAIT_TIMEOUT if cancel.is_some() && start.elapsed() < timeout => continue,
+                    WAIT_TIMEOUT => return Err(VAULT_BUSY.into()),
+                    _ => {
+                        return Err(
+                            "Could not acquire the desktop credential lock. Try again.".into()
+                        );
+                    }
+                }
             }
         }
     }
@@ -77,9 +107,15 @@ mod native {
         }
         Ok(())
     }
-    pub(crate) fn read(id: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    pub(crate) fn read_cancellable(
+        id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
         let key = key(id)?;
-        let _access = VaultAccess::acquire(VAULT_WAIT_MS)?;
+        let _access = VaultAccess::acquire_waiting(VAULT_WAIT_MS, Some(cancel))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("Reading the saved credential was canceled.".into());
+        }
         let mut ptr = std::ptr::null_mut();
         if unsafe { CredReadW(key.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) } == 0 {
             return Err(
@@ -120,6 +156,28 @@ mod native {
         use std::{env, process::Command};
 
         #[test]
+        fn vault_access_cancels_while_another_thread_holds_the_lock() {
+            let _locked = VaultAccess::acquire(VAULT_WAIT_MS).unwrap();
+            let cancel = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let (started, waiting) = std::sync::mpsc::channel();
+                let flag = &cancel;
+                let reader = scope.spawn(move || {
+                    started.send(()).unwrap();
+                    VaultAccess::acquire_waiting(VAULT_WAIT_MS, Some(flag))
+                        .err()
+                        .expect("the second caller cannot acquire the lock")
+                });
+                waiting.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(CANCEL_CHECK_MS.into()));
+                let start = Instant::now();
+                cancel.store(true, Ordering::Release);
+                assert!(reader.join().unwrap().contains("was canceled"));
+                assert!(start.elapsed() < Duration::from_secs(2));
+            });
+        }
+
+        #[test]
         fn credential_gate_is_shared_across_app_instances() {
             const MODE: &str = "BEARFORGE_TEST_CREDENTIAL_GATE_CHILD";
             if let Some(mode) = env::var_os(MODE) {
@@ -156,11 +214,16 @@ mod native {
     pub(crate) fn write(_: &str, _: &[u8]) -> Result<(), String> {
         Err(UNAVAILABLE.into())
     }
-    pub(crate) fn read(_: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    pub(crate) fn read_cancellable(_: &str, _: &AtomicBool) -> Result<Zeroizing<Vec<u8>>, String> {
         Err(UNAVAILABLE.into())
     }
     pub(crate) fn delete(_: &str) -> Result<(), String> {
         Err(UNAVAILABLE.into())
     }
 }
-pub(crate) use native::{delete, read, write};
+pub(crate) use native::{delete, read_cancellable, write};
+
+#[cfg(all(test, windows))]
+pub(crate) fn read(id: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    read_cancellable(id, &AtomicBool::new(false))
+}

@@ -368,14 +368,6 @@ impl Git {
         command
     }
 
-    fn read_command(command: Command, operation: &str) -> Result<Vec<u8>, String> {
-        let output = Self::read_command_output(command, operation)?;
-        if !output.status.success() {
-            return Err(format!("Git {operation} failed ({}).", output.status));
-        }
-        Ok(output.stdout)
-    }
-
     fn read_command_cancellable(
         command: Command,
         operation: &str,

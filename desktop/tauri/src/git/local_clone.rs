@@ -32,27 +32,46 @@ impl Git {
     }
 
     pub(super) fn inspect_clone(&self, directory: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-        let mut command = self.isolated_command();
-        command.arg("-C").arg(directory).args(args);
-        Self::read_command(command, args[0])
+        self.inspect_clone_cancellable(directory, args, &AtomicBool::new(false))
     }
 
-    pub(super) fn is_bare(&self, dir: &Path) -> Result<bool, String> {
-        let bytes = self.inspect_clone(dir, &["rev-parse", "--is-bare-repository"])?;
+    pub(super) fn inspect_clone_cancellable(
+        &self,
+        directory: &Path,
+        args: &[&str],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
+        let mut command = self.isolated_command();
+        command.arg("-C").arg(directory).args(args);
+        Self::read_command_cancellable(command, args[0], cancel)
+    }
+
+    pub(super) fn is_bare_cancellable(
+        &self,
+        dir: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        let bytes =
+            self.inspect_clone_cancellable(dir, &["rev-parse", "--is-bare-repository"], cancel)?;
         Ok(bytes.trim_ascii_end() == b"true")
     }
 
-    pub(super) fn require_repo_root(&self, dir: &Path, bare: bool) -> Result<(), String> {
+    pub(super) fn require_repo_root_cancellable(
+        &self,
+        dir: &Path,
+        bare: bool,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
         let flag = if bare {
             "--absolute-git-dir"
         } else {
             "--show-toplevel"
         };
-        let bytes = self.inspect_clone(dir, &["rev-parse", flag])?;
+        let bytes = self.inspect_clone_cancellable(dir, &["rev-parse", flag], cancel)?;
         check_reported_root(&bytes, dir)
     }
 
-    pub(super) fn protected_directories(&self) -> Result<Vec<u8>, String> {
+    pub(super) fn protected_directories(&self, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
         let mut command = self.command();
         // Read this key alone, outside repository discovery. A local config or
         // inherited GIT_CONFIG_* override cannot establish repository trust.
@@ -71,7 +90,7 @@ impl Git {
                 "--get-all",
                 "safe.directory",
             ]);
-        let output = Self::read_command_output(command, "config")?;
+        let output = Self::read_command_output_cancellable(command, "config", cancel)?;
         if output.status.success() || output.status.code() == Some(1) {
             Ok(output.stdout)
         } else {
@@ -80,14 +99,16 @@ impl Git {
     }
 
     pub(crate) fn validate_clone_source(&self, dir: &Path) -> Result<PathBuf, String> {
-        let entries = self.protected_directories()?;
-        self.validate_clone_source_with_trust(dir, &entries)
+        let cancel = &AtomicBool::new(false);
+        let entries = self.protected_directories(cancel)?;
+        self.validate_clone_source_with_trust(dir, &entries, cancel)
     }
 
-    fn validate_clone_source_with_trust(
+    pub(super) fn validate_clone_source_with_trust(
         &self,
         dir: &Path,
         entries: &[u8],
+        cancel: &AtomicBool,
     ) -> Result<PathBuf, String> {
         let git_dir = git_path(dir)?;
         let trusted = trusted_directory(entries, dir);
@@ -97,7 +118,7 @@ impl Git {
                 command.arg("-c").arg(format!("safe.directory={git_dir}"));
             }
             command.arg("-C").arg(dir).args(args).stderr(Stdio::piped());
-            let output = Self::read_command_output(command, args[0])?;
+            let output = Self::read_command_output_cancellable(command, args[0], cancel)?;
             if !output.status.success() {
                 let diagnostic = String::from_utf8_lossy(&output.stderr);
                 return Err(
@@ -146,8 +167,8 @@ impl Git {
         if cancel.load(Ordering::Acquire) {
             return Err("Git operation canceled.".into());
         }
-        let entries = self.protected_directories()?;
-        let trust = self.upload_trust_file(source, &entries)?;
+        let entries = self.protected_directories(cancel)?;
+        let trust = self.upload_trust_file(source, &entries, cancel)?;
         let source = git_path(source)?;
         let destination = git_path(destination)?;
         let mut command = self.isolated_command();
@@ -179,8 +200,13 @@ impl Git {
         &self,
         source: &Path,
         entries: &[u8],
+        cancel: &AtomicBool,
     ) -> Result<Option<tempfile::TempPath>, String> {
-        let trusted = self.trusted_upload_paths(source, entries)?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let common = self.validate_clone_source_with_trust(source, entries, cancel)?;
+        let trusted = Self::trusted_upload_paths(source, entries, &common)?;
         if trusted.is_empty() {
             return Ok(None);
         }
@@ -199,14 +225,13 @@ impl Git {
     }
 
     pub(super) fn trusted_upload_paths(
-        &self,
         source: &Path,
         entries: &[u8],
+        common: &Path,
     ) -> Result<Vec<String>, String> {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        let common = self.validate_clone_source_with_trust(source, entries)?;
         let exact = trusted_directory(entries, source);
         let mut trusted = Vec::new();
         if exact {
@@ -217,9 +242,9 @@ impl Git {
         let dot_git = source.join(".git");
         let in_tree = exact
             && crate::storage::open_directory(&dot_git)
-                .is_ok_and(|metadata| crate::storage::paths_equal(&metadata.path, &common));
-        if common != source && (in_tree || trusted_directory(entries, &common)) {
-            trusted.push(git_path(&common)?);
+                .is_ok_and(|metadata| crate::storage::paths_equal(&metadata.path, common));
+        if common != source && (in_tree || trusted_directory(entries, common)) {
+            trusted.push(git_path(common)?);
         }
         // For a linked checkout, upload-pack checks the gitfile it follows.
         // Include it only when Git's protected settings also cover that path.
@@ -233,19 +258,32 @@ impl Git {
     }
 
     pub(crate) fn verify_bare_clone(&self, bare: &Path, source: &Path) -> Result<(), String> {
-        if !self.is_bare(bare)? {
+        self.verify_bare_clone_cancellable(bare, source, &AtomicBool::new(false))
+    }
+
+    pub(super) fn verify_bare_clone_cancellable(
+        &self,
+        bare: &Path,
+        source: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        if !self.is_bare_cancellable(bare, cancel)? {
             return Err("The staged repository is not a bare clone.".into());
         }
-        self.require_repo_root(bare, true)?;
-        let url = self.clone_origin(bare)?;
+        self.require_repo_root_cancellable(bare, true, cancel)?;
+        let url = self.clone_origin_cancellable(bare, cancel)?;
         if !super::advisory::local_origin_matches(&url, source)? {
             return Err("The clone origin does not match the reviewed repository.".into());
         }
         Ok(())
     }
 
-    pub(super) fn clone_origin(&self, bare: &Path) -> Result<String, String> {
-        let urls = self.inspect_clone(
+    pub(super) fn clone_origin_cancellable(
+        &self,
+        bare: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        let urls = self.inspect_clone_cancellable(
             bare,
             &[
                 "config",
@@ -255,6 +293,7 @@ impl Git {
                 "--get-all",
                 "remote.origin.url",
             ],
+            cancel,
         )?;
         urls.strip_suffix(&[0])
             .and_then(|b| std::str::from_utf8(b).ok())

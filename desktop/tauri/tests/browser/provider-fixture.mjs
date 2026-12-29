@@ -28,8 +28,12 @@ const catalogWorkspaces = workspaces.map((workspace,i)=>({...workspace,name:'Atl
 let selected, pendingBatch, pendingPR, pendingReview, pendingStatus, listFailure = false;
 let prCheckoutStatus;
 let pendingAdvisory, canceledAdvisory;
+let nextStorageAdvisory;
 let driftRecoveryFixture;
 let failAdvisoryWorkspaceStatus = false;
+const bulkRepositoryIds = Array.from({length:14}, (_, index) => 'component-' + String(index + 1).padStart(2,'0'));
+let bulkWorktreeAdd;
+let delayedAddCatalog;
 const workspaceMissing = {asset:'workspace',kind:'missing',path:'D:/work/alpha',message:'Restore the original folder if it is available.'};
 const checkoutMissing = {asset:'checkout',kind:'stale_registration',path:'D:/work/beta/api',message:'The checkout is missing and its registration remains.'};
 const registryMissing = {code:'registry_missing',message:'The saved registry is missing. Preserve the pending operation journals.'};
@@ -42,7 +46,8 @@ let recreateCheckoutFixture = false;
 let checkoutRecreated = false;
 let recreatedCheckoutObserved = false;
 let delayedRepairCatalog, delayedRepairStorage, delayedRepairStatus;
-let nextCatalogRead;
+let nextRepositoryHealthRead, nextCatalogRows;
+const nextConnectionReads = [];
 let workspaceRoot = {kind:'unconfigured'};
 let workspaceRootReview;
 let workspaceRootPick, workspaceRootSaveError, namedWorkspaceResponse, backupPick;
@@ -60,6 +65,31 @@ function observedWorkspaces() {
   else if (driftRecoveryFixture === 'paths') first = {...alpha,issue:workspaceMissing};
   return [first,beta,...addedWorkspaces.map(workspace=>({...workspace,worktreeCount:0}))];
 }
+
+function repositoryCatalog() {
+  if (driftRecoveryFixture === 'registry') throw registryMissing;
+  if (driftRecoveryFixture === 'empty-storage') return [];
+  if (driftRecoveryFixture === 'catalog-ready') return [
+    {id:'api',workspaceCount:2,workspaces:observedWorkspaces(),connectionId:'removed'},
+    {id:'tools',workspaceCount:0},
+  ];
+  if (catalogMembershipFixture) return [
+    {id:'api',workspaceCount:2,workspaces:catalogWorkspaces},
+    {id:'tools',workspaceCount:1,workspaces:[catalogWorkspaces[0]]},
+    {id:'unused',workspaceCount:0,workspaces:[]},
+  ];
+  if (bulkWorktreeAdd) return bulkRepositoryIds.map(id=>({id,
+    workspaceCount:bulkWorktreeAdd.completed.some(entry=>entry.repositoryId === id) ? 1 : 0}));
+  return [{id:'api', workspaceCount:0, connectionId:orphanedConnection}];
+}
+
+function repositoryHealth() {
+  const entries = repositoryCatalog();
+  return driftRecoveryFixture === 'catalog-ready'
+    ? entries.map(entry=>entry.id === 'tools' ? {...entry,issue:bareMissing} : entry)
+    : entries;
+}
+
 function checkoutStatus(branch, checkoutObservationStarted) {
   return {rows:[{id:'a',folder:'D:/work/alpha/a',branch,head:'abcdef',status:'clean',checkoutObservationStarted}],warnings:[]};
 }
@@ -183,6 +213,12 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
         });
       }
       if (pendingStatus) return new Promise(resolve=>{pendingStatus=snapshot=>resolve(observed(snapshot));});
+      if (args.workspaceId === 'alpha' && bulkWorktreeAdd) {
+        const rows = bulkWorktreeAdd.completed.map(entry=>({id:entry.repositoryId, folder:entry.destination,
+          branch:entry.branch, head:entry.commit, status:'clean'}));
+        for (const row of rows) emit(row);
+        return observed({rows,warnings:[]});
+      }
       if (args.workspaceId === 'alpha' && prCheckoutStatus) return observed(prCheckoutStatus);
       return observed({rows:[],warnings:[]});
     }
@@ -227,6 +263,10 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
     case 'scan_path_advisories': {
       const expected = args.scope === 'storage' ? 'D:/bare' : observedWorkspaces().find(row=>row.id===args.workspaceId)?.folder;
       if (args.expectedFolder !== expected) throw Error('Expected advisory folder binding');
+      if (args.scope === 'storage' && nextStorageAdvisory) {
+        nextStorageAdvisory.id = args.requestId;
+        return nextStorageAdvisory.promise;
+      }
       if (args.scope === 'storage') return {advisories:[
         {kind:'unregistered_bare',path:'D:/bare/manual.git'},
         {kind:'origin_changed',path:'D:/bare/api.git',repositoryId:'api'},
@@ -253,25 +293,29 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
       if (args.token !== abandonToken || !abandonToken) throw Error('Missing reviewed clone');
       pausedClone = null;
       return ['D:/bare/.bearforge-clone-stage'];
-    case 'list_repositories':
-      if (nextCatalogRead) {
-        const pending = nextCatalogRead;
-        nextCatalogRead = null;
+    case 'list_repository_catalog':
+      if (delayedAddCatalog) return delayedAddCatalog.promise;
+      if (delayedRepairCatalog) return delayedRepairCatalog.promise;
+      if (nextCatalogRows) {
+        const entries = nextCatalogRows;
+        nextCatalogRows = null;
+        return entries;
+      }
+      return repositoryCatalog();
+    case 'list_repositories': {
+      if (nextRepositoryHealthRead) {
+        const pending = nextRepositoryHealthRead;
+        nextRepositoryHealthRead = null;
         return pending.promise;
       }
-      if (delayedRepairCatalog) return delayedRepairCatalog.promise;
-      if (driftRecoveryFixture === 'registry') throw registryMissing;
-      if (driftRecoveryFixture === 'empty-storage') return [];
-      if (driftRecoveryFixture === 'catalog-ready') return [
-        {id:'api',workspaceCount:2,workspaces:observedWorkspaces(),connectionId:'removed'},
-        {id:'tools',workspaceCount:0,issue:bareMissing},
-      ];
-      if (catalogMembershipFixture) return [
-        {id:'api',workspaceCount:2,workspaces:catalogWorkspaces},
-        {id:'tools',workspaceCount:1,workspaces:[catalogWorkspaces[0]]},
-        {id:'unused',workspaceCount:0,workspaces:[]},
-      ];
-      return [{id:'api', workspaceCount:0, connectionId:orphanedConnection}];
+      return repositoryHealth();
+    }
+    case 'list_worktree_add_candidates': {
+      check(args.workspaceId === 'alpha','the picker asks for candidates for the open workspace');
+      const entries = repositoryCatalog();
+      const members = new Set(bulkWorktreeAdd?.completed.map(entry=>entry.repositoryId));
+      return {repositoryIds:entries.map(entry=>entry.id).filter(id=>!members.has(id)),catalogEmpty:entries.length === 0};
+    }
     case 'repository_reassignment_options': return {origin:rows[0].cloneUrl, previousConnectionId:'removed', accounts:[
       {id:'other',name:'Replacement',authorized:connections[1].gitRepositories.includes(rows[0].cloneUrl)}]};
     case 'authorize_reassignment':
@@ -282,16 +326,83 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
       if (args.connectionId !== 'other' || args.repositoryId !== 'api' || args.previousConnectionId !== 'removed' || !connections[1].gitRepositories.includes(rows[0].cloneUrl)) throw Error('Wrong reassignment');
       orphanedConnection = 'other';
       return;
-    case 'list_worktree_add_operations': return [];
+    case 'list_worktree_add_operations':
+      if (bulkWorktreeAdd?.listError) throw bulkWorktreeAdd.listError;
+      return bulkWorktreeAdd?.pending ? [bulkWorktreeAdd.pending] : [];
     case 'review_worktree_add':
       return {token:'add-token', workspaceId:args.workspaceId, workspaceFolder:'D:/work/alpha', repositoryId:args.repositoryId,
         branch:args.branch, branchSource:'newLocal', commit:'a'.repeat(40), destination:'D:/work/alpha/api'};
     case 'cancel_worktree_add_review': return;
     case 'confirm_worktree_add':
       if (args.token !== 'add-token' || !args.requestId) throw Error('Missing reviewed worktree');
+      return {status:'completed'};
+    case 'begin_worktree_add_batch_review':
+      return bulkWorktreeAdd.reviewRequestId = 'batch-request-' + calls.length;
+    case 'cancel_worktree_add_batch_request':
+      if (args.requestId === bulkWorktreeAdd?.reviewRequestId) bulkWorktreeAdd.reviewRequestId = null;
       return;
+    case 'review_worktree_add_batch': {
+      const expected = bulkWorktreeAdd?.expected;
+      check(args.requestId === bulkWorktreeAdd?.reviewRequestId && args.workspaceId === 'alpha' &&
+        args.entries.length === expected?.length && expected.every(([id,branch], index) =>
+        args.entries[index].repositoryId === id && args.entries[index].branch === branch),
+      'one native review receives the selected repositories and their own branches');
+      bulkWorktreeAdd.reviewRequestId = null;
+      const entries = args.entries.map(({repositoryId,branch}, index) => ({repositoryId,branch,workspaceId:'alpha',
+        workspaceFolder:workspaces[0].folder,destination:workspaces[0].folder + '/' + repositoryId,
+        branchSource:index === 0 ? 'local' : 'newLocal',commit:String(index + 1).repeat(40),pointerCheckout:{kind:'none'}}));
+      if (bulkWorktreeAdd.longWarning) {
+        entries.at(-1).pointerCheckout = {kind:'pointers', count:40,
+          paths:Array.from({length:32}, (_, index) => 'media/prototypes/viewport-assets/large-scene-texture-' + index + '.bin')};
+      }
+      return bulkWorktreeAdd.review = {token:'worktree-batch-' + calls.length,entries};
+    }
+    case 'cancel_worktree_add_batch_review':
+      if (args.token === bulkWorktreeAdd?.review?.token) {
+        bulkWorktreeAdd.cancelledReview = args.token;
+        bulkWorktreeAdd.review = null;
+      }
+      return;
+    case 'confirm_worktree_add_batch': {
+      const fixture = bulkWorktreeAdd;
+      check(args.token === fixture?.review?.token && args.requestId && args.acceptPointers === fixture.longWarning,
+        'one native confirmation uses the displayed batch review token');
+      const {entries} = fixture.review;
+      fixture.review = null;
+      if (!fixture.pause) {
+        fixture.completed.push(...entries);
+        return {status:'completed',entries:entries.map(entry=>({...entry,status:'completed'}))};
+      }
+      return new Promise(resolve=>{
+        fixture.requestId = args.requestId;
+        fixture.finishPause = () => {
+          const [added,pending,waiting] = entries;
+          fixture.completed.push(added);
+          const id = 'paused-worktree-add';
+          const detail = 'The checkout can continue from its journal.';
+          fixture.pending = {id,workspaceId:pending.workspaceId,repositoryId:pending.repositoryId,
+            destination:pending.destination,branch:pending.branch,detail,canResume:true};
+          const error = {code:'worktree_add_cancelled',message:'Add worktree was paused. Check Operations and recovery for pending work.'};
+          resolve({status:'stopped',entries:[{...added,status:'completed'},
+            {...pending,id,status:'pending',registered:false,error},{...waiting,status:'notStarted'}]});
+        };
+      });
+    }
+    case 'pause_operation':
+      if (!bulkWorktreeAdd?.finishPause) return false;
+      check(args.requestId === bulkWorktreeAdd.requestId,'pause targets the active native batch');
+      bulkWorktreeAdd.finishPause();
+      bulkWorktreeAdd.finishPause = null;
+      return true;
+    case 'resume_worktree_add': {
+      const pending = bulkWorktreeAdd?.pending;
+      check(args.id === pending?.id && args.requestId,'resume targets the displayed per-worktree journal');
+      bulkWorktreeAdd.completed.push({...pending,commit:'2'.repeat(40)});
+      bulkWorktreeAdd.pending = null;
+      return {status:'completed'};
+    }
     case 'list_import_operations': return pendingBatch ? [pendingBatch] : [];
-    case 'list_connections': return connections.slice();
+    case 'list_connections': return nextConnectionReads.shift()?.promise ?? connections.slice();
     case 'credential_storage_limitation': return credentialStorageLimitation;
     case 'review_repository_clone':
       cloneReview={token:'clone-token',source:args.source,sourceKind:'remote',repositoryId:args.repositoryId,
@@ -388,12 +499,191 @@ async function until(test,description) {
   for (let i=0;i<150;i++) {if(test()) return; await new Promise(resolve=>setTimeout(resolve,20));}
   throw Error('Waiting for ' + description);
 }
+async function pressKey(key) {
+  const response = await fetch('/fixture-key',{method:'POST',body:key});
+  check(response.ok,'fixture keyboard input ' + key + ' failed ' + await response.text());
+}
 let reported = false;
 async function report(message) {
   if (reported) return; reported=true; await fetch('/report',{method:'POST',body:message});
 }
 window.addEventListener('error',event=>{if(event.message) void report(event.message);});
 window.addEventListener('unhandledrejection',event=>void report(String(event.reason)));
+
+async function checkBulkWorktreeAdds() {
+  const count = command => calls.filter(call=>call === command).length;
+  const picker = by('add-repository-list');
+  const branches = by('add-branches');
+  const body = by('add-body');
+  const review = by('add-review-rows');
+  const results = by('add-result-rows');
+  const rowFor = (parent, id) => parent.querySelector('[data-repository-id="' + id + '"]');
+  function reachable(element, description) {
+    element.scrollIntoView({block:'nearest'});
+    const bounds = element.getBoundingClientRect();
+    const hit = document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2);
+    check(bounds.width > 0 && bounds.height > 0 && element.contains(hit),
+      description + ' is reachable at ' + innerWidth + '×' + innerHeight);
+  }
+  async function reviewAndConfirm(expected, pause = false) {
+    bulkWorktreeAdd.expected = expected;
+    bulkWorktreeAdd.pause = pause;
+    bulkWorktreeAdd.longWarning = !pause;
+    const reviewsBefore = count('review_worktree_add_batch');
+    const confirmsBefore = count('confirm_worktree_add_batch');
+    const readsBefore = count('list_worktree_add_candidates');
+    const healthChecksBefore = count('list_repositories');
+    const savedReadsBefore = count('list_repository_catalog');
+    reachable(by('add-worktree'),'workspace Add Worktree action');
+    click('add-worktree');
+    await until(()=>rowFor(picker,expected[0][0]),'managed repositories in the picker');
+    check(count('list_worktree_add_candidates') === readsBefore + 1 && count('list_repositories') === healthChecksBefore,
+      'the picker uses the workspace candidate list without a repository health scan');
+    check(bulkWorktreeAdd.completed.every(entry=>!rowFor(picker,entry.repositoryId)),
+      'already added repositories are absent from the candidate list');
+    check(by('review-add').disabled,'a batch review needs a selection');
+    let firstBranch;
+    for (const [id, branch] of expected) {
+      const checkbox = rowFor(picker,id);
+      reachable(checkbox,'repository ' + id);
+      checkbox.focus();
+      check(document.activeElement === checkbox,'repository checkbox can receive keyboard focus');
+      checkbox.click();
+      const input = rowFor(branches,id);
+      reachable(input,'branch field for ' + id);
+      input.value = branch;
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+      firstBranch ??= input;
+      check(firstBranch === rowFor(branches,expected[0][0]),'selecting another repository keeps the existing branch input');
+    }
+    const filter = by('add-repository-filter');
+    const [firstId] = expected[0];
+    const [lastId,lastBranch] = expected.at(-1);
+    filter.focus();
+    set(filter.id,firstId);
+    check(rowFor(picker,firstId).checked && !rowFor(picker,lastId) && rowFor(branches,lastId).value === lastBranch,
+      'filtering preserves the hidden repository and its branch draft');
+    set(filter.id,'no-match-for-fixture');
+    await pressKey('Enter');
+    check(count('review_worktree_add_batch') === reviewsBefore && document.activeElement === filter,
+      'Enter in the live repository filter keeps focus without reviewing');
+    set(filter.id,'');
+    check(rowFor(picker,lastId).checked && document.activeElement === filter,
+      'clearing the filter restores the selected repository and keeps search focus');
+    check(by('review-add').textContent.includes(String(expected.length)),'review action shows the selected count');
+    reachable(by('review-add'),'batch review action');
+    firstBranch.focus();
+    await pressKey('Enter');
+    await until(()=>review.children.length === expected.length && by('confirm-add').checkVisibility(),'all reviewed worktrees');
+    check(count('review_worktree_add_batch') === reviewsBefore + 1 && count('confirm_worktree_add_batch') === confirmsBefore,
+      'one review precedes the explicit confirmation');
+    for (const [id,branch] of expected) {
+      const row = rowFor(review,id);
+      check(row?.textContent.includes(branch) && row.textContent.includes(workspaces[0].folder + '/' + id),
+        'review shows the branch and checkout path for ' + id);
+    }
+    check(by('add-review-status').textContent.includes(String(expected.length)),'review completion is announced');
+    if (!pause) {
+      const warning = rowFor(review,lastId).querySelector('pre');
+      check(document.activeElement === body && body.scrollTop === 0 && warning.getBoundingClientRect().bottom > body.getBoundingClientRect().bottom,
+        'the focusable review starts above the long LFS warning');
+      await pressKey('End');
+      await until(()=>body.scrollTop > 0 && warning.getBoundingClientRect().bottom <= body.getBoundingClientRect().bottom,
+        'keyboard scroll reaches the end of the long LFS warning');
+      for (const id of ['cancel-add','edit-add-review','confirm-add']) {
+        await pressKey('Tab');
+        check(document.activeElement === by(id),'keyboard reaches ' + id + ' after reading the review');
+      }
+      const oldToken = bulkWorktreeAdd.review.token;
+      click('edit-add-review');
+      await until(()=>bulkWorktreeAdd.cancelledReview === oldToken && by('review-add').checkVisibility(),'editing cancels the original review token');
+      check(by('add-review-status').textContent === '','editing clears the finished review announcement');
+      check(expected.every(([id,branch])=>rowFor(picker,id).checked && rowFor(branches,id).value === branch),
+        'editing preserves selected repositories and their branch drafts');
+      const updatedBranch = lastBranch + '-updated';
+      expected.at(-1)[1] = updatedBranch;
+      const changed = rowFor(branches,lastId);
+      changed.value = updatedBranch;
+      changed.focus();
+      await pressKey('Enter');
+      await until(()=>bulkWorktreeAdd.review?.token && bulkWorktreeAdd.review.token !== oldToken &&
+        rowFor(review,lastId)?.textContent.includes(updatedBranch) && by('confirm-add').checkVisibility(),
+        'updated branch has a fresh batch review');
+      check(count('review_worktree_add_batch') === reviewsBefore + 2 && count('confirm_worktree_add_batch') === confirmsBefore,
+        'editing obtains a fresh review before any confirmation');
+    }
+    reachable(rowFor(review,lastId).querySelector('h3'),'last reviewed repository heading');
+    reachable(by('confirm-add'),'batch confirmation');
+    click('confirm-add');
+    await until(()=>count('confirm_worktree_add_batch') === confirmsBefore + 1 && !by('add-dialog').open,'one batch confirmation');
+    if (!pause) {
+      await until(()=>count('list_repository_catalog') > savedReadsBefore,'saved repository catalog refreshed after Add');
+      check(count('list_repositories') === healthChecksBefore,'off-page Add refresh skips the repository health scan');
+    }
+  }
+
+  bulkWorktreeAdd = {completed:[]};
+  const successful = [[bulkRepositoryIds[0],'main'], [bulkRepositoryIds.at(-1),'feature/browser-bulk']];
+  await reviewAndConfirm(successful);
+  await until(()=>by('add-feedback').textContent.includes('2 of 2 worktrees added') &&
+    !by('add-worktree').disabled && by('worktree-list').getAttribute('aria-busy')==='false' &&
+    successful.every(([id])=>by('repository-rows').textContent.includes(id)),'bulk success and workspace refresh');
+  check(successful.every(([id])=>rowFor(results,id)?.textContent.includes('Added')),'each successful addition is reported');
+  bulkWorktreeAdd.listError = Error('Could not check worktree journals.');
+  click('show-workspaces');
+  await until(()=>by('workspace-list').querySelector('[data-workspace=alpha]'),'workspace after completed batch');
+  by('workspace-list').querySelector('[data-workspace=alpha]').click();
+  await until(()=>by('add-recovery-error').checkVisibility(),'recovery-list error beside the completed outcome');
+  check(by('add-recovery-error').textContent.includes('Could not check worktree journals') &&
+    by('add-feedback').textContent.includes('2 of 2 worktrees added') && by('add-worktree').disabled,
+    'recovery-list failure explains the disabled Add action without replacing the batch outcome');
+  bulkWorktreeAdd.listError = null;
+  click('open-add-recovery');
+  await until(()=>!by('refresh-operations').disabled,'operations list recovers');
+  click('show-workspaces');
+  by('workspace-list').querySelector('[data-workspace=alpha]').click();
+  await until(()=>!by('add-worktree').disabled,'workspace actions return after recovery-list retry');
+  click('dismiss-add');
+  check(document.activeElement === by('add-worktree'),'dismiss focuses the workspace Add action');
+
+  const interrupted = [[bulkRepositoryIds[1],'main'], [bulkRepositoryIds[2],'release/paused'], [bulkRepositoryIds.at(-2),'feature/later']];
+  await reviewAndConfirm(interrupted,true);
+  await until(()=>by('stop-add').checkVisibility() && !by('stop-add').disabled,'active batch can be paused');
+  reachable(by('stop-add'),'active batch Pause');
+  click('stop-add');
+  await until(()=>by('add-feedback').textContent.includes('1 of 3 worktrees added') && by('open-add-recovery').checkVisibility(),
+    'partial outcome and recovery action');
+  const interruptedStatuses = ['Added','Pending recovery','Not started'];
+  for (const [index,[id]] of interrupted.entries()) {
+    const status = interruptedStatuses[index];
+    check(rowFor(results,id)?.textContent.includes(status),'partial outcome reports ' + id + ' as ' + status);
+  }
+  check(rowFor(results,interrupted[1][0]).textContent.includes('Add worktree was paused'),
+    'the interrupted row shows the native error alongside recovery');
+  check(by('add-feedback').textContent.includes('Add worktree was paused') &&
+    by('add-feedback').textContent.includes('Resume the pending worktree') &&
+    rowFor(results,interrupted[2][0]).textContent.includes(interrupted[2][1]),
+    'the live summary explains recovery and the unstarted result preserves its branch');
+  check(by('open-add-recovery').compareDocumentPosition(results) & Node.DOCUMENT_POSITION_FOLLOWING,
+    'the recovery action comes before the outcome list');
+  reachable(by('open-add-recovery'),'recovery action after pause');
+  click('open-add-recovery');
+  const resume = () => by('operation-list').querySelector('button[data-resume-id="paused-worktree-add"]');
+  await until(()=>resume() && !resume().disabled,'pending worktree can be resumed from Settings');
+  check(by('operation-list').textContent.includes(interrupted[1][1]),'recovery shows the interrupted branch');
+  reachable(resume(),'resume interrupted worktree');
+  resume().click();
+  await until(()=>!resume() && by('recovery-feedback').textContent.includes('2 of 3 worktrees added'),'resume the recorded checkout');
+  check(by('recovery-add-workspace').textContent.includes(workspaces[0].name),
+    'saved batch results identify the workspace in Settings');
+  click('dismiss-recovery');
+  click('show-workspaces');
+  by('workspace-list').querySelector('[data-workspace=alpha]').click();
+  await until(()=>by('repository-rows').textContent.includes(interrupted[1][0]) && by('worktree-list').getAttribute('aria-busy')==='false',
+    'resumed checkout is visible in the workspace');
+  check(!by('repository-rows').textContent.includes(interrupted[2][0]),'the unstarted checkout still needs its own review');
+  bulkWorktreeAdd = null;
+}
 
 async function checkWorkspaceRootFlows() {
   function reachable(id) {
@@ -824,7 +1114,8 @@ async function run() {
   by('import-rows').querySelector('input[value=a]').click();
   pendingReview = true; click('review-import');
   await until(()=>typeof pendingReview==='function','review pending');
-  check(by('import-query').disabled && by('import-rows').querySelector('input[value=a]').disabled,'freeze reviewed candidates');
+  check(by('import-query').disabled && by('import-rows').querySelector('input[value=a]').disabled &&
+    by('select-import-matches').disabled && by('deselect-import-matches').disabled,'freeze reviewed candidates and match actions');
   const previousConnection = by('import-connection').value;
   set('import-connection',previousConnection === 'auth' ? 'other' : 'auth','change');
   const lateReview = pendingReview; pendingReview = null; lateReview({token:'discarded',rows:[]});
@@ -835,6 +1126,14 @@ async function run() {
   set('import-query','other/'); click('select-import-matches');
   check(by('import-count').textContent==='2 selected','selection across searches');
   check(by('import-rows').querySelector('input[value=blocked]').disabled,'managed repository is unselectable');
+  by('deselect-import-matches').focus();
+  await pressKey('Enter');
+  check(by('import-count').textContent==='1 selected' && !by('import-rows').querySelector('input[value=b]').checked,
+    'deselecting matches clears the visible selection');
+  check(document.activeElement === by('select-import-matches'),'Deselect moves focus to the now-available Select action');
+  set('import-query','team/');
+  check(by('import-rows').querySelector('input[value=a]').checked,'the hidden selection survives deselecting matches');
+  set('import-query','other/'); click('select-import-matches');
   click('review-import');
   await until(()=>by('import-error').textContent.includes('distinct local IDs'),'duplicate local destinations refused');
   const localId = id => by('import-rows').querySelector('input[data-import-id="' + id + '"]');
@@ -892,17 +1191,28 @@ async function run() {
   by('workspace-list').querySelector('[data-workspace=alpha]').click();
   await until(()=>!by('detail-view').hidden,'workspace detail');
   await until(()=>!by('add-worktree').disabled,'worktree action');
-  click('add-worktree'); await until(()=>!by('review-add').disabled,'managed repository');
-  const branchFields = [...by('add-inputs').querySelectorAll('select, input')].map(control => control.id);
-  check(branchFields.join(',') === 'add-repository,add-branch', 'Add worktree should ask only for a repository and branch');
-  set('add-branch','feature/new'); click('review-add');
+  click('add-worktree');
+  const onlyBranch = () => by('add-branches').querySelector('input[data-repository-id="api"]');
+  await until(()=>onlyBranch(),'a sole managed repository is selected');
+  onlyBranch().value = 'feature/new';
+  onlyBranch().dispatchEvent(new Event('input',{bubbles:true}));
+  click('review-add');
   await until(()=>by('add-summary').checkVisibility(),'new branch review');
   check(/new.*local|create.*local/i.test(by('add-review-source').textContent) && by('add-review-source').textContent.includes('HEAD'),
     'review explains that the new local branch starts at local HEAD');
   check(by('add-review-commit').textContent==='a'.repeat(40),'review shows pinned starting commit');
   const priorRefreshes=calls.filter(cmd=>cmd==='workspace_status').length;
+  prCheckoutStatus = {rows:['api','existing'].map(id=>({id,branch:'main',folder:'D:/work/alpha/' + id,head:'abcdef',status:'clean'})),warnings:[]};
+  delayedAddCatalog = Promise.withResolvers();
   click('confirm-add');
   await until(()=>calls.filter(cmd=>cmd==='workspace_status').length>priorRefreshes && by('worktree-list').getAttribute('aria-busy')==='false','worktree refresh after confirmation');
+  const existingSelection = by('repository-rows').querySelector('[data-repository=existing] button');
+  existingSelection.click();
+  delayedAddCatalog.resolve([]);
+  delayedAddCatalog = null;
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  check(existingSelection.getAttribute('aria-pressed')==='true','a slow catalog response cannot override the user’s newer worktree selection');
+  prCheckoutStatus = null;
   click('show-settings'); click('settings-operations');
   await until(()=>by('recovery-feedback').textContent.includes('Added api'),'worktree operation in Settings');
   click('dismiss-recovery');
@@ -910,6 +1220,7 @@ async function run() {
   click('show-workspaces'); by('workspace-list').querySelector('[data-workspace=alpha]').click();
   await until(()=>!by('detail-view').hidden && by('worktree-list').getAttribute('aria-busy')==='false', 'reopen added workspace');
   check(!by('add-result').checkVisibility(),'dismissed worktree notification stays closed');
+  await checkBulkWorktreeAdds();
   prCheckoutStatus = checkoutStatus('main',10);
   click('refresh');
   await until(()=>by('worktree-list').getAttribute('aria-busy')==='false' && by('repository-rows').textContent.includes('main'),
@@ -1015,8 +1326,19 @@ async function run() {
   set('reassign-account','other','change');
   click('authorize-reassignment');
   await until(()=>!by('confirm-reassignment').disabled, 'separate authorized grant');
+  const reassignmentAccounts = Promise.withResolvers();
+  nextConnectionReads.push(reassignmentAccounts);
   click('confirm-reassignment');
-  await until(()=>!by('reassign-dialog').open && !reassign() && orphanedConnection === 'other','repository now uses the replacement account');
+  await until(()=>!nextConnectionReads.length && !by('reassign-dialog').open && !reassign() && orphanedConnection === 'other',
+    'repository reassignment succeeded and refresh awaits connections');
+  click('show-repositories');
+  const repositoryFilter = by('repository-filter');
+  repositoryFilter.focus();
+  await until(()=>!by('recheck-repositories').disabled,'new catalog request completed after reassignment');
+  reassignmentAccounts.resolve(connections.slice());
+  await new Promise(resolve=>setTimeout(resolve,0));
+  check(document.activeElement === repositoryFilter && !by('catalog-state').textContent.includes('now uses'),
+    'superseded reassignment refresh cannot restore its feedback or move focus');
 
   check(!calls.includes('begin_advisory_scan'),'navigation does not start advisory scans');
   const catalogCount = by('repository-count').textContent;
@@ -1196,32 +1518,150 @@ async function run() {
   successfulRelocationFixture = false;
 
   driftRecoveryFixture = 'catalog-ready';
+  const initialHealth = Promise.withResolvers();
+  nextRepositoryHealthRead = initialHealth;
   click('show-repositories');
   const visibleCatalogActions = () => [...by('catalog-rows').querySelectorAll('a[data-workspace-id], [data-reassign], [data-review-backup]')]
     .filter(action => action.checkVisibility() && !action.disabled && action.getAttribute('aria-disabled') !== 'true' && !action.closest('[inert]'));
+  const checkingHealth = () => by('catalog-health-status').textContent.includes('Checking repository health') && !nextRepositoryHealthRead;
+  await until(()=>checkingHealth() && by('repository-count').textContent==='2' && visibleCatalogActions().length===3,
+    'saved catalog rows and links are ready while repository health is pending');
+  check(by('catalog-rows').getAttribute('aria-busy')==='false' && !by('catalog-rows').querySelector('.catalog-issue'),
+    'saved rows are usable while health evidence is still unavailable');
+  set('repository-filter','tools');
+  check(by('repository-count').textContent==='1 of 2' && by('catalog-rows').textContent.includes('tools'),
+    'saved rows can be filtered during the health check');
+  initialHealth.resolve(repositoryHealth());
+  await until(()=>!checkingHealth() && by('catalog-rows').querySelector('[data-review-backup=tools]') &&
+    by('catalog-rows').textContent.includes(bareMissing.message),'completed health check adds the tool repository diagnosis');
+  check(by('repository-filter').value==='tools' && by('repository-count').textContent==='1 of 2',
+    'repository health results preserve the active filter');
+  set('repository-filter','');
   await until(()=>visibleCatalogActions().length===4 && by('storage-advisory-check').checkVisibility(),
     'verified storage and current catalog actions before registry loss');
-  const staleCatalog = Promise.withResolvers();
-  nextCatalogRead = staleCatalog;
+
+  const stagedHealth = Promise.withResolvers();
+  const stagedConnections = Promise.withResolvers();
+  nextRepositoryHealthRead = stagedHealth;
+  nextConnectionReads.push(stagedConnections);
+  const currentReassign = () => by('catalog-rows').querySelector('[data-reassign=api]');
+  const initialReassign = currentReassign();
+  initialReassign.focus();
+  click('recheck-repositories');
+  await until(()=>checkingHealth() && document.activeElement === by('catalog-rows'),'temporarily absent Reassign action falls back to the catalog');
+  check(!currentReassign() && by('catalog-rows').querySelector('[data-review-backup=tools]') &&
+    by('catalog-rows').textContent.includes('Previous health check.'),
+    'recheck keeps the previous bare diagnosis and backup review, labelled as previous');
+  stagedConnections.resolve(connections.slice());
+  await until(()=>currentReassign() && document.activeElement === currentReassign(),
+    'connection refresh restores focus to the same Reassign action');
+  currentReassign().click();
+  await until(()=>by('reassign-dialog').open,'focused Reassign opens the review while health is pending');
+  const dialogOpener = currentReassign();
+  stagedHealth.resolve(repositoryHealth());
+  await until(()=>!checkingHealth() && !dialogOpener.isConnected,'health renders a replacement Reassign opener');
+  check(!by('catalog-rows').textContent.includes('Previous health check.'),'completed health replaces previous evidence');
+  click('cancel-reassignment');
+  check(document.activeElement === currentReassign(),'cancel restores focus to the current Reassign button');
+
+  const shiftedHealth = Promise.withResolvers();
+  const longCatalog = Array.from({length:30}, (_,index)=>({id:'sample-'+index,workspaceCount:1,workspaces:[workspaces[0]]}));
+  nextCatalogRows = longCatalog;
+  nextRepositoryHealthRead = shiftedHealth;
+  click('recheck-repositories');
+  await until(()=>checkingHealth() && by('repository-count').textContent==='30','saved rows for a scrolled catalog');
+  const focusedLink = () => by('catalog-rows').querySelector('[data-repository-id=sample-20] a');
+  focusedLink().scrollIntoView({block:'nearest'});
+  focusedLink().focus({preventScroll:true});
+  const initialScroll = by('catalog-rows').scrollTop;
+  const oldLink = focusedLink();
+  shiftedHealth.resolve(longCatalog.map((entry,index)=>index < 20 ? {...entry,issue:bareMissing} : entry));
+  await until(()=>!oldLink.isConnected && focusedLink() === document.activeElement,'health keeps the focused workspace link');
+  const bounds = focusedLink().getBoundingClientRect();
+  check(by('catalog-rows').scrollTop > initialScroll &&
+    focusedLink().contains(document.elementFromPoint(bounds.left + bounds.width/2, bounds.top + bounds.height/2)),
+    'the focused link stays visible after preceding rows grow with health warnings');
+  click('recheck-repositories');
+  await until(()=>visibleCatalogActions().length===4 && !by('recheck-repositories').disabled,'return to the sample catalog');
+
+  const linkedHealth = Promise.withResolvers();
+  const earlierConnections = Promise.withResolvers();
+  const newerConnections = Promise.withResolvers();
+  nextRepositoryHealthRead = linkedHealth;
+  nextConnectionReads.push(earlierConnections,newerConnections);
+  click('recheck-repositories');
+  await until(()=>checkingHealth() && nextConnectionReads.length===1,'the first connection snapshot is pending');
+  earlierConnections.resolve(connections.slice());
+  await until(()=>currentReassign(),'the initial connection snapshot is applied');
+  linkedHealth.resolve(repositoryHealth().map(entry=>entry.id==='tools' ? {...entry,connectionId:'newly-saved'} : entry));
+  await until(()=>!nextConnectionReads.length && !checkingHealth(),'a new connection ID triggers a fresh lookup');
+  const toolsReassign = () => by('catalog-rows').querySelector('[data-reassign=tools]');
+  check(!toolsReassign(),'the older connection snapshot cannot mark a newly seen connection missing');
+  newerConnections.resolve([...connections,{id:'newly-saved'}]);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  check(!toolsReassign(),'fresh connection evidence keeps the valid connection off the reassignment list');
+
+  const transientHealth = Promise.withResolvers();
+  nextRepositoryHealthRead = transientHealth;
+  click('recheck-repositories');
+  await until(()=>checkingHealth() && currentReassign(),'Reassign is usable while repository health is checked');
+  currentReassign().click();
+  await until(()=>by('reassign-dialog').open,'Reassign opens before a transient health failure');
+  transientHealth.reject({code:'workspace_task',message:'Health task interrupted.'});
+  await until(()=>by('catalog-health-status').textContent.includes('Health task interrupted.'),'transient health failure is explained');
+  check(by('reassign-dialog').open && by('repository-count').textContent==='2' && !by('catalog-error').checkVisibility(),
+    'a transient health failure preserves the saved catalog and open review');
+  click('cancel-reassignment');
+
+  const changedCatalog = Promise.withResolvers();
+  nextRepositoryHealthRead = changedCatalog;
   click('recheck-repositories');
   by('catalog-rows').querySelector('[data-reassign]').click();
   await until(()=>by('reassign-dialog').open,'reassignment opens during catalog recheck');
-  staleCatalog.resolve([{id:'api',workspaceCount:0,issue:storageMissing}]);
+  changedCatalog.resolve([{id:'api',workspaceCount:0,issue:storageMissing}]);
   await until(()=>!by('reassign-dialog').open && by('repository-count').textContent==='1','new catalog closes obsolete reassignment');
   check(!by('catalog-storage-issue').checkVisibility() && !by('review-catalog-storage-backup').checkVisibility(),
     'verified storage is authoritative when the earlier catalog saw a missing root');
   click('recheck-repositories');
   await until(()=>visibleCatalogActions().length===4,'rechecked catalog before registry loss');
-  driftRecoveryFixture = 'registry';
+
+  const olderHealth = Promise.withResolvers();
+  nextRepositoryHealthRead = olderHealth;
   click('recheck-repositories');
-  const failedCatalog = () => by('catalog-error-message').textContent===registryMissing.message &&
-    by('catalog-rows').getAttribute('aria-busy')==='false' && by('storage-advisories').hidden;
-  await until(failedCatalog,'structured catalog recovery guidance and hidden storage advisory');
+  await until(checkingHealth,'older repository health check is pending');
+  click('show-repositories');
+  await until(()=>!checkingHealth() && visibleCatalogActions().length===4,'new catalog health check completes');
+  olderHealth.reject(registryMissing);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  check(!by('catalog-error').checkVisibility() && visibleCatalogActions().length===4,
+    'a superseded health failure cannot clear the newer catalog');
+
+  const failedHealth = Promise.withResolvers();
+  nextRepositoryHealthRead = failedHealth;
+  click('recheck-repositories');
+  await until(()=>checkingHealth() && by('catalog-rows').getAttribute('aria-busy')==='false' && by('storage-advisory-check').checkVisibility(),
+    'the saved catalog loads before the failed health check');
+  nextStorageAdvisory = Promise.withResolvers();
+  click('storage-advisory-check');
+  await until(()=>nextStorageAdvisory.id,'storage advisory started before the registry failure');
+  by('storage-advisory-cancel').focus();
+  driftRecoveryFixture = 'registry';
+  failedHealth.reject(registryMissing);
+  const catalogFailure = () => by('catalog-error-message').textContent===registryMissing.message &&
+    by('catalog-rows').getAttribute('aria-busy')==='false';
+  await until(()=>catalogFailure() && by('storage-advisories').hidden && canceledAdvisory===nextStorageAdvisory.id,
+    'registry failure hides storage advisories and cancels the active scan before retry');
+  check(document.activeElement === by('retry-repositories'),'hidden advisory moves focus to Retry');
+  nextStorageAdvisory.resolve({advisories:[{kind:'unregistered_bare',path:'D:/bare/stale.git'}],capped:false,inaccessible:false});
+  nextStorageAdvisory = null;
   check(by('retry-repositories').checkVisibility(),'catalog Retry remains available after registry loss');
   const staleActions = visibleCatalogActions().length;
   set('repository-filter','api');
   const staleFilteredActions = visibleCatalogActions().length;
   set('repository-filter','');
+  click('retry-repositories');
+  const failedCatalog = () => catalogFailure() && by('storage-advisories').hidden;
+  await until(failedCatalog,'a retry against the missing registry also hides storage advisories');
   click('review-catalog-registry-backup');
   await until(()=>by('drift-recovery-facts').textContent.includes('D:/backup/state.json'),'registry backup review');
   check(by('drift-recovery-confirm').hidden && by('drift-recovery-facts').textContent.includes('Review the operation journal'),

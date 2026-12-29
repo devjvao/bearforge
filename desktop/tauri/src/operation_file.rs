@@ -26,6 +26,10 @@ struct Checkpoint {
 }
 
 impl<'a> BoundPending<'a> {
+    pub(crate) fn data(&self) -> &storage::OpenDirectory {
+        self.data
+    }
+
     pub(crate) fn create(data: &'a storage::OpenDirectory) -> Result<Self, WorkspaceError> {
         data.verify_location().map_err(file_error)?;
         let operations = data
@@ -159,6 +163,20 @@ impl<'a> BoundPending<'a> {
             return Err(checkpoint_changed());
         }
         Ok(())
+    }
+
+    pub(crate) fn has_exact_checkpoint(&self, filename: &str) -> Result<bool, WorkspaceError> {
+        self.inspect_only(filename)?;
+        if self.checkpoint.borrow().is_some() {
+            self.verify_checkpoint(filename)?;
+            return Ok(true);
+        }
+        let present = self.pending.has_entry(OsStr::new(filename));
+        self.verify_location()?;
+        if present.map_err(file_error)? {
+            return Err(checkpoint_changed());
+        }
+        Ok(false)
     }
 
     pub(crate) fn save(

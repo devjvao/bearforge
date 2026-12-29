@@ -71,6 +71,14 @@ export function createImportSession(invoke, changed, reload) {
     }
     changed();
   }
+
+  function matches() {
+    return importMatches(state.discovery?.rows ?? [], state.query);
+  }
+
+  function selectMatches(checked) {
+    select(matches().map(row => row.id), checked);
+  }
   function repositoryId(row) {
     return state.repositoryIds.get(row.id) ?? row.repositoryId;
   }
@@ -109,5 +117,5 @@ export function createImportSession(invoke, changed, reload) {
     close();
     return operation.run('confirm_repository_import', {token}, {rows});
   }
-  return {...operation, open, close, selectConnection, discover, select, repositoryId, setRepositoryId, review, back, confirm};
+  return {...operation, open, close, selectConnection, discover, select, matches, selectMatches, repositoryId, setRepositoryId, review, back, confirm};
 }

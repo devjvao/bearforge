@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createImportSession, importMatches } from '../frontend/import-session.mjs';
+import { createImportSession } from '../frontend/import-session.mjs';
 
 const rows = [
   {id:'A',fullName:'team/alpha',repositoryId:'alpha'},
@@ -26,7 +26,7 @@ test('import retains hidden selections, rejects disabled rows, and confirms the 
   session.select(['A'],true);
   session.setRepositoryId('A','owner-alpha');
   session.state.query = 'BETa';
-  session.select(importMatches(rows,session.state.query).map(row=>row.id),true);
+  session.selectMatches(true);
   assert.deepEqual([...session.state.selected],['A','B']);
   await session.review();
   assert.deepEqual(calls.find(([name])=>name === 'review_repository_import')[1], {
@@ -44,6 +44,29 @@ test('import retains hidden selections, rejects disabled rows, and confirms the 
   assert.equal(session.state.results[1].status,'failed');
   await session.resume('batch');
   assert.equal(session.state.failed,false);
+});
+
+test('deselecting matches preserves hidden selections and their reviewed local IDs', async () => {
+  let reviewed;
+  const session = createImportSession(async (command, args) => {
+    if (command === 'begin_repository_discovery') return 'id';
+    if (command === 'discover_repositories') return {token:'discovery',rows};
+    if (command === 'review_repository_import') {
+      reviewed = args.selections;
+      return {token:'review',rows:[rows[0]]};
+    }
+  }, () => {}, () => {});
+  session.open('github');
+  await session.discover();
+  session.selectMatches(true);
+  session.setRepositoryId('A','owner-alpha');
+  session.state.query = 'beta';
+  session.selectMatches(false);
+  assert.deepEqual([...session.state.selected], ['A']);
+  session.state.query = 'no matches';
+  session.selectMatches(false);
+  await session.review();
+  assert.deepEqual(reviewed, [{id:'A',repositoryId:'owner-alpha'}]);
 });
 test('changing connection and closing suppress late discoveries and cancel late reviews', async () => {
   let resolve, cancelled;

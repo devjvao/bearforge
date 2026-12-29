@@ -174,6 +174,57 @@ fn local_branch_attaches_offline_and_a_restart_reads_the_registered_worktree() {
 }
 
 #[test]
+fn catalog_and_picker_read_saved_state_without_requiring_healthy_git_metadata() {
+    use bearforge_tauri::PathIssueKind;
+    use serde_json::{json, to_value};
+
+    let f = Setup::new();
+    let observer = WorkspaceStore::new(f.store.data_dir().into());
+    let reviewed = f.review("main");
+    let original_registry = f.registry();
+    let config = f.bare.join("config");
+    let preserved_config = f.root.join("preserved-config");
+    fs::rename(&config, &preserved_config).unwrap();
+
+    let candidates = || to_value(observer.list_worktree_add_candidates(&f.id).unwrap()).unwrap();
+    assert_eq!(
+        candidates(),
+        json!({"repositoryIds":["api"], "catalogEmpty":false})
+    );
+    assert_eq!(
+        to_value(observer.list_repository_catalog().unwrap()).unwrap(),
+        json!([{"id":"api", "workspaceCount":0, "workspaces":[]}])
+    );
+    let mut verified = observer.list_repositories().unwrap();
+    assert_eq!(
+        verified.remove(0).issue.unwrap().kind,
+        PathIssueKind::InvalidGit
+    );
+    assert!(observer.review_worktree_add(&f.id, "api", "main").is_err());
+    assert!(
+        observer
+            .confirm_worktree_add(reviewed, &AtomicBool::new(false), |_| {})
+            .is_err()
+    );
+    assert_eq!(f.registry(), original_registry);
+    assert!(!config.exists());
+    assert!(!f.workspace.join("api").exists());
+    assert!(f.pending().is_empty());
+
+    fs::rename(preserved_config, config).unwrap();
+    f.confirm(f.review("main"));
+    assert_eq!(
+        candidates(),
+        json!({"repositoryIds":[], "catalogEmpty":false})
+    );
+    let mut catalog = observer.list_repository_catalog().unwrap();
+    let row = catalog.remove(0);
+    assert_eq!(row.workspace_count, 1);
+    assert_eq!(row.workspaces[0].id, f.id);
+    assert!(row.issue.is_none());
+}
+
+#[test]
 fn advisories_recognize_the_added_checkout_by_its_pending_identity() {
     use bearforge_tauri::{AdvisoryKind, AdvisoryScope};
 
@@ -824,6 +875,10 @@ fn resuming_an_add_verifies_each_effect_and_preserves_post_publication_commits()
         }
         let fresh = WorkspaceStore::new(f.store.data_dir().into());
         assert!(fresh.review_clone(&f.seed, "second").is_err());
+        assert_eq!(
+            fresh.list_worktree_add_operations().unwrap()[0].registered,
+            Some(phase == "Finishing operation")
+        );
         fresh
             .resume_worktree_add(&id, &AtomicBool::new(false), |_| {})
             .unwrap();
@@ -1430,6 +1485,9 @@ fn release_checks_git_for_a_surviving_registration_even_if_the_destination_is_mi
 
 #[path = "support/catalog.rs"]
 mod catalog_capacity;
+
+#[path = "worktree_add/batch.rs"]
+mod batch;
 
 #[path = "worktree_add/inspection.rs"]
 mod inspection;

@@ -3,6 +3,7 @@ import { backupGuidance, canReviewRegistryBackup } from './drift-recovery-view.m
 
 const rows = document.getElementById('catalog-rows');
 const state = document.getElementById('catalog-state');
+const healthStatus = document.getElementById('catalog-health-status');
 const count = document.getElementById('repository-count');
 const errorPanel = document.getElementById('catalog-error');
 const errorMessage = document.getElementById('catalog-error-message');
@@ -12,8 +13,12 @@ const registryBackup = document.getElementById('review-catalog-registry-backup')
 const recheck = document.getElementById('recheck-repositories');
 let request = 0;
 let catalog;
+let catalogFeedback = '';
 let storageStatusIssue;
 let catalogRegistryUnavailable = false;
+let priorIssues = new Map();
+let pendingCatalogFocus;
+let onRegistryAvailabilityChange;
 let openWorkspace;
 let openBackup;
 const filter = document.getElementById('repository-filter');
@@ -23,9 +28,10 @@ const dialog = by('reassign-dialog');
 const select = by('reassign-account');
 let reassignment;
 
-function repositoryRow(entry, savedIds) {
+function repositoryRow(entry, connections) {
   const row = document.createElement('div');
   row.className = 'catalog-row';
+  row.dataset.repositoryId = entry.id;
   row.setAttribute('role', 'listitem');
   const name = document.createElement('strong');
   name.className = 'catalog-name';
@@ -34,7 +40,7 @@ function repositoryRow(entry, savedIds) {
   usage.className = 'catalog-usage';
   usage.textContent = entry.workspaceCount === 1 ? '1 workspace' : `${entry.workspaceCount} workspaces`;
   row.append(name, usage);
-  if (entry.connectionId && savedIds && !savedIds.has(entry.connectionId)) {
+  if (connections?.get(entry.connectionId) === false) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'button';
@@ -47,7 +53,8 @@ function repositoryRow(entry, savedIds) {
   if (entry.issue && entry.issue.asset !== 'storage') {
     const issue = document.createElement('p');
     issue.className = 'catalog-issue';
-    issue.textContent = [pathIssueSummary(entry.issue), backupGuidance(entry.issue)].filter(Boolean).join(' ');
+    issue.textContent = [entry.previousIssue ? 'Previous health check.' : '', pathIssueSummary(entry.issue), backupGuidance(entry.issue)]
+      .filter(Boolean).join(' ');
     row.append(issue);
     if (backupGuidance(entry.issue)) {
       const backup = document.createElement('button');
@@ -87,17 +94,40 @@ function workspaceLinks(entry) {
   return list;
 }
 
+function catalogAction(element) {
+  if (pendingCatalogFocus?.fallback === element) return pendingCatalogFocus.action;
+  const repositoryId = element?.closest('.catalog-row')?.dataset.repositoryId;
+  if (!repositoryId) return;
+  const kind = ['workspaceId', 'reassign', 'reviewBackup'].find(key => element.dataset[key]);
+  if (kind) return {repositoryId, kind, id:element.dataset[kind]};
+}
+
+function restoreCatalogAction(action) {
+  const row = [...rows.children].find(item => item.dataset.repositoryId === action.repositoryId);
+  const restored = [...row?.querySelectorAll('a, button') ?? []].find(item => item.dataset[action.kind] === action.id);
+  if (restored) {
+    restored.focus({preventScroll:true});
+    restored.scrollIntoView({block:'nearest', inline:'nearest'});
+    return;
+  }
+  const fallback = rows.children.length ? rows : filter;
+  fallback.focus({preventScroll:true});
+  pendingCatalogFocus = {fallback, action};
+}
+
 function renderCatalog() {
-  const {entries, savedIds} = catalog;
+  const {entries, connections} = catalog;
   const query = filter.value.trim().toLowerCase();
   const matches = entries.filter(entry => entry.id.toLowerCase().includes(query) ||
     entry.workspaces?.some(workspace => workspace.name.toLowerCase().includes(query)));
-  rows.replaceChildren(...matches.map(entry => repositoryRow(entry, savedIds)));
+  const action = catalogAction(document.activeElement);
+  rows.replaceChildren(...matches.map(entry => repositoryRow(entry, connections)));
   renderCatalogStorageIssue();
   count.textContent = matches.length === entries.length ? String(entries.length) : matches.length + ' of ' + entries.length;
   count.hidden = false;
-  state.hidden = matches.length > 0;
-  state.textContent = entries.length ? 'No repositories match this filter.' : 'No bare repositories in the desktop catalog yet.';
+  state.hidden = matches.length > 0 && !catalogFeedback;
+  state.textContent = catalogFeedback || (entries.length ? 'No repositories match this filter.' : 'No bare repositories in the desktop catalog yet.');
+  if (action) restoreCatalogAction(action);
 }
 
 function renderCatalogStorageIssue() {
@@ -119,6 +149,10 @@ export function setRepositoryWorkspaceOpener(open) {
   openWorkspace = open;
 }
 
+export function setRepositoryRegistryAvailabilityListener(listener) {
+  onRegistryAvailabilityChange = listener;
+}
+
 export function setRecoveryBackupOpener(open) {
   openBackup = open;
 }
@@ -126,66 +160,157 @@ export function setRecoveryBackupOpener(open) {
 storageBackup.addEventListener('click', () => openBackup?.('storage'));
 registryBackup.addEventListener('click', () => openBackup?.('registry'));
 
-filter.addEventListener('input', () => { if (catalog) renderCatalog(); });
+filter.addEventListener('input', () => {
+  catalogFeedback = '';
+  pendingCatalogFocus = null;
+  if (catalog) renderCatalog();
+});
+for (const fallback of [rows, filter]) {
+  fallback.addEventListener('blur', () => { pendingCatalogFocus = null; });
+}
 
-export async function loadRepositoryLibrary() {
+function repositoryMetadata(entry) {
+  return JSON.stringify([entry.connectionId, entry.workspaceCount,
+    entry.workspaces?.map(({id, name, folder}) => [id, name, folder])]);
+}
+
+function retainPreviousIssues(entries) {
+  const retained = new Map();
+  const withIssues = entries.map(entry => {
+    const previous = priorIssues.get(entry.id);
+    if (!previous || previous.metadata !== repositoryMetadata(entry)) return entry;
+    retained.set(entry.id, previous);
+    return {...entry, issue:previous.issue, previousIssue:true};
+  });
+  priorIssues = retained;
+  return withIssues;
+}
+
+function publishCatalog(entries, connections) {
+  const restoredRegistry = catalogRegistryUnavailable;
+  catalogRegistryUnavailable = false;
+  catalog = {entries, connections};
+  renderCatalog();
+  if (reassignment) {
+    const {id, connectionId} = reassignment;
+    if (connections?.get(connectionId) === true || !entries.some(entry => entry.id === id && entry.connectionId === connectionId)) {
+      invalidateReassignment();
+    }
+  }
+  if (restoredRegistry) onRegistryAvailabilityChange?.(false);
+}
+
+function failCatalog(error) {
+  const hadFocus = rows.contains(document.activeElement) || dialog.contains(document.activeElement);
+  catalog = null;
+  priorIssues.clear();
+  pendingCatalogFocus = null;
+  const registryFailure = canReviewRegistryBackup(error?.code);
+  const registryBecameUnavailable = registryFailure && !catalogRegistryUnavailable;
+  catalogRegistryUnavailable ||= registryFailure;
+  rows.replaceChildren();
+  count.textContent = '';
+  count.hidden = true;
+  state.hidden = true;
+  renderCatalogStorageIssue();
+  invalidateReassignment(false);
+  errorMessage.textContent = messageFor(error, 'Could not read the repository catalog.');
+  registryBackup.hidden = !registryFailure;
+  errorPanel.hidden = false;
+  if (hadFocus && !dialog.open) by('retry-repositories').focus({preventScroll:true});
+  if (registryBecameUnavailable) onRegistryAvailabilityChange?.(true);
+}
+
+export async function loadRepositoryLibrary({checkHealth = true} = {}) {
   const current = ++request;
+  catalogFeedback = '';
   errorPanel.hidden = true;
   registryBackup.hidden = true;
   recheck.disabled = true;
+  healthStatus.textContent = '';
   rows.setAttribute('aria-busy', 'true');
   if (!catalog) {
     state.hidden = false;
     state.textContent = 'Reading the repository catalog…';
   }
+  let entries;
   try {
-    const entries = await window.__TAURI__.core.invoke('list_repositories');
-    if (current !== request) return;
-    let savedIds;
-    if (entries.some(entry => entry.connectionId)) {
-      try {
-        savedIds = new Set((await invoke('list_connections')).map(account => account.id));
-      } catch (error) {
-        if (current !== request) return;
-        errorMessage.textContent = 'Could not check repository connections. ' + String(error);
-        errorPanel.hidden = false;
-      }
-    }
-    if (current !== request) return;
-    catalogRegistryUnavailable = false;
-    catalog = {entries, savedIds};
-    if (reassignment && !canReassign(reassignment.id, reassignment.connectionId)) invalidateReassignment();
-    renderCatalog();
+    entries = await invoke('list_repository_catalog');
   } catch (error) {
     if (current !== request) return;
-    catalog = null;
-    catalogRegistryUnavailable = canReviewRegistryBackup(error?.code);
-    rows.replaceChildren();
-    count.textContent = '';
-    count.hidden = true;
-    state.hidden = true;
-    renderCatalogStorageIssue();
-    invalidateReassignment();
-    errorMessage.textContent = messageFor(error, 'Could not read the repository catalog.');
-    registryBackup.hidden = !catalogRegistryUnavailable;
-    errorPanel.hidden = false;
-  } finally {
-    if (current === request) {
-      recheck.disabled = false;
-      rows.setAttribute('aria-busy', 'false');
+    failCatalog(error);
+    rows.setAttribute('aria-busy', 'false');
+    recheck.disabled = false;
+    return;
+  }
+  if (current !== request) return;
+  const checkEntries = checkHealth && entries.length > 0;
+  if (checkEntries) healthStatus.textContent = 'Checking repository health…';
+  publishCatalog(retainPreviousIssues(entries), undefined);
+  rows.setAttribute('aria-busy', 'false');
+
+  let requestedConnections = new Set();
+  let connectionRequest = 0;
+  let connectionsFailed = false;
+  async function loadSavedConnections() {
+    const ids = new Set(catalog.entries.map(entry => entry.connectionId).filter(Boolean));
+    if (![...ids].some(id => !requestedConnections.has(id))) return;
+    requestedConnections = ids;
+    const currentConnections = ++connectionRequest;
+    try {
+      const accounts = await invoke('list_connections');
+      if (current !== request || currentConnections !== connectionRequest || !catalog) return;
+      const savedIds = new Set(accounts.map(account => account.id));
+      const checked = new Map([...ids].map(id => [id, savedIds.has(id)]));
+      publishCatalog(catalog.entries, checked);
+      if (connectionsFailed) errorPanel.hidden = true;
+      connectionsFailed = false;
+    } catch (error) {
+      if (current !== request || currentConnections !== connectionRequest || !catalog) return;
+      publishCatalog(catalog.entries, undefined);
+      invalidateReassignment();
+      connectionsFailed = true;
+      errorMessage.textContent = 'Could not check repository connections. ' + messageFor(error, 'Check the saved connections again.');
+      errorPanel.hidden = false;
     }
   }
+
+  async function loadHealth() {
+    let failure = '';
+    try {
+      const checkedEntries = await invoke('list_repositories');
+      if (current !== request) return;
+      healthStatus.textContent = '';
+      priorIssues = new Map(checkedEntries.filter(entry => entry.issue && entry.issue.asset !== 'storage')
+        .map(entry => [entry.id, {metadata:repositoryMetadata(entry), issue:entry.issue}]));
+      publishCatalog(checkedEntries, catalog.connections);
+      void loadSavedConnections();
+    } catch (error) {
+      if (current !== request) return;
+      if (canReviewRegistryBackup(error?.code)) failCatalog(error);
+      else failure = 'Could not check repository health. ' + messageFor(error, 'Try again to check repository health.');
+    } finally {
+      if (current === request) {
+        healthStatus.textContent = failure;
+        recheck.disabled = false;
+      }
+    }
+  }
+
+  if (checkEntries) void loadHealth();
+  else recheck.disabled = false;
+  await loadSavedConnections();
 }
 
 function canReassign(id, connectionId) {
-  return !!catalog?.savedIds && !catalog.savedIds.has(connectionId) &&
+  return catalog?.connections?.get(connectionId) === false &&
     catalog.entries.some(entry => entry.id === id && entry.connectionId === connectionId);
 }
 
-function invalidateReassignment() {
+function invalidateReassignment(restoreFocus = true) {
   if (!reassignment) return;
   reassignment.stale = true;
-  closeReassignment();
+  closeReassignment(restoreFocus);
 }
 
 function renderReassignment() {
@@ -227,10 +352,12 @@ async function openReassignment(id) {
   renderReassignment();
 }
 
-function closeReassignment() {
-  if (reassignment?.busy) return;
+function closeReassignment(restoreFocus = true) {
+  if (!reassignment || reassignment.busy) return;
+  const {id} = reassignment;
   reassignment = null;
   dialog.close();
+  if (restoreFocus) restoreCatalogAction({repositoryId:id, kind:'reassign', id});
 }
 
 async function applyReassignment(authorize) {
@@ -251,10 +378,14 @@ async function applyReassignment(authorize) {
       review.message = 'Git access authorized. Confirm reassignment to use this connection.';
     } else {
       review.busy = false;
-      closeReassignment();
-      await loadRepositoryLibrary();
+      closeReassignment(false);
+      const refresh = loadRepositoryLibrary();
+      const refreshRequest = request;
+      await refresh;
+      if (refreshRequest !== request || !catalog) return;
+      catalogFeedback = review.id + ' now uses ' + account.name + '.';
       state.hidden = false;
-      state.textContent = review.id + ' now uses ' + account.name + '.';
+      state.textContent = catalogFeedback;
       rows.focus();
       return;
     }
@@ -269,6 +400,6 @@ async function applyReassignment(authorize) {
 select.addEventListener('change', () => { reassignment.message = ''; renderReassignment(); });
 by('authorize-reassignment').addEventListener('click', () => void applyReassignment(true));
 by('confirm-reassignment').addEventListener('click', () => void applyReassignment(false));
-by('cancel-reassignment').addEventListener('click', closeReassignment);
-by('reassign-connections').addEventListener('click', () => { closeReassignment(); by('show-connections').click(); });
+by('cancel-reassignment').addEventListener('click', () => closeReassignment());
+by('reassign-connections').addEventListener('click', () => { closeReassignment(false); by('show-connections').click(); });
 dialog.addEventListener('cancel', event => { event.preventDefault(); closeReassignment(); });
