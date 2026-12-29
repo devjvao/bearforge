@@ -1,4 +1,4 @@
-import { displayFolder, messageFor } from './workspace-session.mjs';
+import { displayFolder, displayPathMessage, messageFor, pathIssueSummary } from './workspace-session.mjs';
 
 const workflows = {
   clone: {
@@ -46,7 +46,7 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
   const state = {
     operations: [], operationsLoading: false, operationsError: '',
     requestId: null, pauseReady: false, pausing: false, feedback: '', failed: false,
-    affectedWorkspaceId: null, started: 0,
+    affectedWorkspaceId: null, removing: false, started: 0,
   };
   let listRequest = 0;
   let batchAddError;
@@ -97,6 +97,8 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
     state.requestId = requestId;
     state.started = Date.now();
     state.affectedWorkspaceId = record.workspaceId ?? null;
+    state.removing = kind === 'repair' && record.kind === 'remove';
+    state.repairError = null;
     state.pausing = false;
     state.pauseReady = kind !== 'repair';
     state.failed = false;
@@ -114,7 +116,11 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
       subject = `${count} ${count === 1 ? 'repository' : 'repositories'}`;
     }
     if (kind === 'import' && command !== workflow.resume) state.results = null;
-    state.feedback = (command === workflow.resume ? 'Resuming' : workflow.starting) + ' ' + subject + '…';
+    if (state.removing) {
+      state.feedback = command === workflow.resume ? 'Resuming workspace deletion…' : 'Removing workspace…';
+    } else {
+      state.feedback = (command === workflow.resume ? 'Resuming' : workflow.starting) + ' ' + subject + '…';
+    }
     onChange();
 
     let timer;
@@ -126,7 +132,7 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
         const progress = await invoke('get_operation_progress', { requestId });
         if (state.requestId === requestId && !state.pausing && progress && (!state.pauseReady || state.feedback !== progress)) {
           state.pauseReady = true;
-          state.feedback = progress;
+          state.feedback = state.removing ? displayPathMessage(progress) : progress;
           onChange();
         }
       } catch {
@@ -172,16 +178,24 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
         imported = completed > 0;
         state.failed = completed !== result.rows.length;
         state.feedback = completed + ' of ' + result.rows.length + ' repositories imported.';
+      } else if (state.removing) {
+        const folder = displayFolder(record.folder ?? record.destination ?? '');
+        state.feedback = record.deleteFolder === false
+          ? 'Workspace removed. Files and Git worktree registrations kept at ' + folder + '.'
+          : 'Workspace removed and folder deleted' + (folder ? ' at ' + folder : '') + '.';
       } else {
         state.feedback = workflow.done + ' ' + subject + '.';
       }
       return result;
     } catch (error) {
-      const detail = messageFor(error, 'The ' + workflow.label + ' could not finish.');
+      if (kind === 'repair') state.repairError = error;
+      const detail = messageFor(error, state.removing ? 'Workspace removal could not finish.' : 'The ' + workflow.label + ' could not finish.');
       if (continuingAdd) {
         const issue = typeof error?.message === 'string' ? error : {message:detail};
         state.results = state.results.map(row => row.id === args.id ? {...row, status:'unverified', registered:undefined, error:issue} : row);
         state.feedback = addResultMessage(state.results);
+      } else if (state.removing) {
+        state.feedback = displayPathMessage(error?.issue ? pathIssueSummary(error.issue) : detail);
       } else {
         state.feedback = detail;
       }
@@ -192,7 +206,7 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
       state.pauseReady = false;
       state.pausing = false;
       const succeeded = added || imported || (completed && !state.failed);
-      const reloadRecord = () => reload(record.workspaceId, record.repositoryId, succeeded, reloadContext);
+      const reloadRecord = () => reload(record.workspaceId, record.repositoryId, succeeded, reloadContext, record.kind);
       if (kind === 'repair') {
         // Release the review when the native repair has reported its outcome.
         void Promise.allSettled([reloadRecord(), loadOperations()]);
@@ -281,7 +295,7 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
       const accepted = await invoke('pause_operation', { requestId });
       if (state.requestId !== requestId) return;
       if (accepted === false) state.pausing = false;
-      else state.feedback = 'Pausing the ' + workflow.label + '…';
+      else state.feedback = state.removing ? 'Pausing workspace removal…' : 'Pausing the ' + workflow.label + '…';
       onChange();
     } catch (error) {
       if (state.requestId !== requestId) return;

@@ -10,8 +10,7 @@ use crate::connections::GitGrantBinding;
 pub(crate) use https_probe::{probe_anonymous_https, probe_authenticated_https};
 pub(crate) use remote_clone::{RemoteUrl, verify_https_access};
 pub use worktree::RecoveryRegistration;
-pub(crate) use worktree::RecoveryWrite;
-pub(crate) use worktree::ReviewedOriginBranch;
+pub(crate) use worktree::{RecoveryWrite, RemovalEvidence, ReviewedOriginBranch};
 
 use std::{
     ffi::OsStr,

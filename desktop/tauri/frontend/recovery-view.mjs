@@ -1,4 +1,4 @@
-import { displayFolder, messageFor } from './workspace-session.mjs';
+import { displayFolder, displayPathMessage, messageFor } from './workspace-session.mjs';
 
 const resumeLabels = {
   repair: 'Resume repair',
@@ -58,6 +58,9 @@ function fieldPair(label, value) {
 function recoveryDetails(kind, record, workspaceName) {
   const destination = displayFolder(record.destination ?? '');
   if (kind === 'repair') {
+    if (record.kind === 'remove') {
+      return { title: 'Delete workspace folder', fields: [['Workspace', workspaceName(record.workspaceId)], ['Folder to delete', destination]] };
+    }
     const title = record.kind === 'relocate' ? 'Relocate workspace'
       : ['Recreate checkout', record.repositoryId].filter(Boolean).join(' · ');
     return { title, fields: [['Workspace', workspaceName(record.workspaceId)], ['Destination', destination]] };
@@ -89,7 +92,7 @@ function recoveryRow(kind, record, workspaceName) {
     paths.append(fieldPair(label, value));
   }
   const detail = document.createElement('p');
-  detail.textContent = record.detail || '';
+  detail.textContent = displayPathMessage(record.detail || '');
   row.append(title, paths, detail);
   if (kind === 'import') {
     detail.append(...(record.rows || []).map(item => {
@@ -105,7 +108,8 @@ function recoveryRow(kind, record, workspaceName) {
     button.className = 'button';
     button.dataset.resumeId = record.id;
     button.dataset.workflow = kind;
-    button.textContent = resumeLabels[kind] ?? resumeLabels.clone;
+    button.textContent = kind === 'repair' && record.kind === 'remove'
+      ? 'Resume folder deletion' : resumeLabels[kind] ?? resumeLabels.clone;
     row.append(button);
   }
   if (kind === 'clone' && record.canAbandon) {
@@ -239,7 +243,7 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
     displayedRecoveryAdds = recoveryAdds;
     elements['stop-recovery'].hidden = !running;
     elements['stop-recovery'].disabled = !running?.pauseReady || !!running.pausing;
-    elements['stop-recovery'].textContent = pauseLabels[pauseKind ?? 'clone'];
+    elements['stop-recovery'].textContent = running?.removing ? 'Pause removal' : pauseLabels[pauseKind ?? 'clone'];
     const status = elements['operations-status'];
     status.textContent = issue || (loading ? 'Checking for unfinished operations…'
       : pending ? '' : 'No unfinished operations.');

@@ -5,6 +5,95 @@ import { backupGuidance, bindDriftRecoveryView, canLocateOriginal, canReviewMiss
 import { createStorageSession } from '../frontend/storage-session.mjs';
 import { createWorkspaceSession } from '../frontend/workspace-session.mjs';
 
+const saved = { id: 'saved', folder: 'D:/Work' };
+const removal = {
+  workspaceId: saved.id, folder: saved.folder, deleteFolder: false,
+  members: [{ repositoryId: 'api', branch: 'topic', path: saved.folder + '/api', head: null, blockers: [] }],
+  blockers: [], canConfirm: true, token: 'keep',
+};
+
+test('removal starts by keeping files and a new deletion review replaces its token', async () => {
+  const calls = [];
+  const applied = [];
+  const pending = Promise.withResolvers();
+  let id = 0;
+  const session = createDriftRecoverySession(async (command, args) => {
+    calls.push([command, args]);
+    if (command === 'begin_recovery_review') return String(++id);
+    if (command === 'review_workspace_removal') return args.deleteFolder ? pending.promise : removal;
+  }, undefined, review => applied.push(review.token));
+  await session.remove(saved);
+  const checking = session.changeRemovalMode();
+  await session.confirm();
+  assert.equal(session.state.review, null);
+  pending.resolve({ ...removal, deleteFolder: true, token: 'delete' });
+  await checking;
+  await session.confirm();
+  assert.deepEqual(applied, ['delete']);
+  assert.deepEqual(calls, [
+    ['begin_recovery_review', undefined],
+    ['review_workspace_removal', { workspaceId: 'saved', expectedFolder: 'D:/Work', deleteFolder: false, requestId: '1' }],
+    ['cancel_recovery_review', { token: 'keep' }],
+    ['begin_recovery_review', undefined],
+    ['review_workspace_removal', { workspaceId: 'saved', expectedFolder: 'D:/Work', deleteFolder: true, requestId: '2' }],
+  ]);
+});
+
+test('removal rejects a token for any other workspace, folder or mode', async () => {
+  for (const mismatch of [{ workspaceId: 'another' }, { folder: 'D:/Moved' }, { deleteFolder: true }]) {
+    const revoked = [];
+    const session = createDriftRecoverySession(async (command, args) => {
+      if (command === 'begin_recovery_review') return 'id';
+      if (command === 'review_workspace_removal') return { ...removal, ...mismatch };
+      if (command === 'cancel_recovery_review') revoked.push(args.token);
+    }, undefined, () => assert.fail('wrong review applied'));
+    await session.remove(saved);
+    await session.confirm();
+    assert.deepEqual(revoked, ['keep']);
+    assert.equal(session.state.review, null);
+    assert.match(session.state.error, /D:\/Work.*match/);
+  }
+});
+
+test('a blocked deletion cannot reuse unregister consent and returning requires another review', async () => {
+  const applied = [];
+  let number = 0;
+  const session = createDriftRecoverySession(async (command, args) => {
+    if (command === 'begin_recovery_review') return String(++number);
+    if (command === 'review_workspace_removal') return args.deleteFolder
+      ? { ...removal, deleteFolder: true, blockers: ['Untracked file'], canConfirm: false, token: undefined }
+      : { ...removal, token: args.requestId };
+  }, undefined, review => applied.push(review.token));
+  await session.remove(saved);
+  await session.changeRemovalMode();
+  await session.confirm();
+  assert.deepEqual(applied, []);
+  await session.changeRemovalMode();
+  await session.confirm();
+  assert.deepEqual(applied, ['3']);
+});
+
+test('an edit after review invalidates the deletion token and shows the affected path', async () => {
+  const revoked = [];
+  let applied = 0;
+  const session = createDriftRecoverySession(async (command, args) => {
+    if (command === 'begin_recovery_review') return 'review';
+    if (command === 'review_workspace_removal') return args.deleteFolder ? { ...removal, deleteFolder: true, token: 'delete' } : removal;
+    if (command === 'cancel_recovery_review') revoked.push(args.token);
+  }, undefined, () => {
+    applied++;
+    throw { code: 'workspace_removal_blocked', message: 'Unstaged file at \\\\?\\D:\\Work\\api\\new.txt.' };
+  });
+  await session.remove(saved);
+  await session.changeRemovalMode();
+  await session.confirm();
+  await session.confirm();
+  assert.equal(applied, 1);
+  assert.equal(session.state.errorCode, 'workspace_removal_blocked');
+  assert.equal(session.state.error, 'D:/Work — Unstaged file at D:\\Work\\api\\new.txt.');
+  assert.deepEqual(revoked, ['keep', 'delete']);
+});
+
 test('only relevant path issues expose a recovery review', () => {
   assert.equal(canLocateOriginal({ asset: 'workspace', kind: 'replaced' }), true);
   assert.equal(canLocateOriginal({ asset: 'storage', kind: 'missing' }), false);

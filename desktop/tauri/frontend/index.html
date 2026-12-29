@@ -68,6 +68,10 @@
                 <wa-button id="choose-folder" appearance="outlined">Add Existing Workspace</wa-button>
               </div>
             </header>
+            <div id="removal-result" class="notification-line operation-result" hidden>
+              <p role="status" id="removal-feedback"></p>
+              <button type="button" class="notice-dismiss" id="dismiss-removal" aria-label="Dismiss workspace removal outcome">×</button>
+            </div>
             <div id="workspace-creation-recovery" class="notification-line notice" hidden>
               <div role="status" tabindex="-1" id="workspace-creation-recovery-detail">
                 <p id="workspace-creation-recovery-message"></p>
@@ -119,6 +123,7 @@
                 <span id="workspace-detail-count" class="facts"></span>
                 <wa-button id="refresh" appearance="outlined">Refresh status</wa-button>
                 <wa-button id="locate-open-workspace" appearance="outlined" hidden>Locate original</wa-button>
+                <button id="remove-workspace" type="button" class="button" disabled>Remove workspace…</button>
               </div>
             </header>
             <div class="filters workspace-tabs" role="group" aria-label="Workspace sections">
@@ -565,7 +570,7 @@
         <p id="drift-recovery-review-status" class="sr-only" role="status" aria-atomic="true"></p>
         <div id="drift-recovery-facts" role="region" aria-label="Review details" tabindex="0" hidden></div>
         <p id="drift-recovery-loading" class="subtle" role="status" hidden></p>
-        <p id="drift-recovery-error" class="notice" role="alert" hidden></p>
+        <p id="drift-recovery-error" class="notice" role="alert" tabindex="0" hidden></p>
         <p id="drift-recovery-resume-hint" class="subtle" role="status" hidden>Resume the pending repair under Operations and recovery.</p>
         <div class="dialog-actions">
           <button type="button" id="drift-recovery-close" class="button" autofocus>Close</button>

@@ -69,6 +69,156 @@ impl Repos {
     }
 }
 
+#[test]
+fn removal_checks_ignored_files_after_workspace_validation() {
+    let f = Repos::with_object_format("sha256");
+    let cancel = AtomicBool::new(false);
+    let path = f.root.join("checkout");
+    f.git
+        .add_linked_worktree(&f.bare, &path, "main", &cancel)
+        .unwrap();
+    fs::create_dir_all(f.bare.join("info")).unwrap();
+    fs::write(f.bare.join("info/exclude"), b"*.cache\n").unwrap();
+    let bare = storage::open_directory(&f.bare).unwrap();
+    let checkout = storage::open_directory(&path).unwrap();
+    let evidence = f
+        .git
+        .inspect_removal(&bare, &checkout, "main", &cancel)
+        .unwrap();
+    assert!(evidence.is_valid(), "{evidence:?}");
+    drop(checkout);
+
+    let late = path.join("work.cache");
+    let error = f
+        .git
+        .remove_worktree(&bare, &path, "main", &evidence, &cancel, |at_spawn| {
+            assert!(!at_spawn);
+            fs::write(&late, b"late work").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        error.contains("Ignored") && error.contains("work.cache"),
+        "{error}"
+    );
+    assert_eq!(fs::read(late).unwrap(), b"late work");
+    assert!(f.git.worktree_registered_at(&f.bare, &path).unwrap());
+    assert_eq!(fixture(&path, &["rev-parse", "HEAD"]), evidence.head);
+}
+
+#[test]
+fn removal_honors_pause_at_spawn_and_can_verify_the_completed_write() {
+    let f = Repos::new();
+    let cancel = AtomicBool::new(false);
+    let path = f.root.join("checkout");
+    f.git
+        .add_linked_worktree(&f.bare, &path, "main", &cancel)
+        .unwrap();
+    let bare = storage::open_directory(&f.bare).unwrap();
+    let checkout = storage::open_directory(&path).unwrap();
+    let evidence = f
+        .git
+        .inspect_removal(&bare, &checkout, "main", &cancel)
+        .unwrap();
+    drop(checkout);
+    let error = f
+        .git
+        .remove_worktree(&bare, &path, "main", &evidence, &cancel, |at_spawn| {
+            if at_spawn {
+                cancel.store(true, Ordering::Release);
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(error.contains("canceled"), "{error}");
+    assert_eq!(fs::read(path.join("tracked.txt")).unwrap(), b"initial");
+    assert!(f.git.worktree_registered_at(&f.bare, &path).unwrap());
+
+    cancel.store(false, Ordering::Release);
+    f.git
+        .remove_worktree(&bare, &path, "main", &evidence, &cancel, |_| Ok(()))
+        .unwrap();
+    f.git
+        .verify_removed(&bare, &path, "main", &evidence, &cancel)
+        .unwrap();
+    assert!(!path.try_exists().unwrap());
+    assert_eq!(fixture(&f.bare, &["rev-parse", "main"]), evidence.head);
+}
+
+#[test]
+fn removal_preserves_detached_history_even_after_returning_to_the_saved_branch() {
+    let f = Repos::new();
+    let cancel = AtomicBool::new(false);
+    let path = f.root.join("checkout");
+    f.git
+        .add_linked_worktree(&f.bare, &path, "main", &cancel)
+        .unwrap();
+    fixture(&path, &["switch", "--detach"]);
+    Repos::commit(&path);
+    let tip = fixture(&path, &["rev-parse", "HEAD"]);
+    fixture(&path, &["switch", "main"]);
+    let bare = storage::open_directory(&f.bare).unwrap();
+    let checkout = storage::open_directory(&path).unwrap();
+    let error = f
+        .git
+        .inspect_removal(&bare, &checkout, "main", &cancel)
+        .unwrap_err();
+    assert!(error.contains("reflog"), "{error}");
+    assert_eq!(fixture(&path, &["rev-parse", "HEAD@{1}"]), tip);
+}
+
+#[test]
+fn removal_refuses_private_noncommit_objects_and_refs_in_message_files() {
+    let f = Repos::new();
+    let cancel = AtomicBool::new(false);
+    let path = f.root.join("checkout");
+    f.git
+        .add_linked_worktree(&f.bare, &path, "main", &cancel)
+        .unwrap();
+    let private_file = f.root.join("private");
+    fs::write(&private_file, b"unsaved work").unwrap();
+    let blob = fixture(&f.bare, &["hash-object", "-w", "../private"]);
+    let bare = storage::open_directory(&f.bare).unwrap();
+    let checkout = storage::open_directory(&path).unwrap();
+    for name in ["ORIG_HEAD", "COMMIT_EDITMSG"] {
+        fixture(&path, &["update-ref", name, &blob]);
+        let error = f
+            .git
+            .inspect_removal(&bare, &checkout, "main", &cancel)
+            .unwrap_err();
+        assert!(error.to_lowercase().contains("private"), "{error}");
+        assert_eq!(fixture(&path, &["rev-parse", name]), blob);
+        fixture(&path, &["update-ref", name, "HEAD"]);
+    }
+}
+
+#[test]
+fn removal_refuses_duplicate_worktree_branch_reservations() {
+    let f = Repos::new();
+    let cancel = AtomicBool::new(false);
+    let path = f.root.join("checkout");
+    f.git
+        .add_linked_worktree(&f.bare, &path, "main", &cancel)
+        .unwrap();
+    let second = f.root.join("other");
+    fixture(
+        &f.bare,
+        &["worktree", "add", "--detach", "../other", "main"],
+    );
+    fixture(&second, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let bare = storage::open_directory(&f.bare).unwrap();
+    let checkout = storage::open_directory(&path).unwrap();
+    let error = f
+        .git
+        .inspect_removal(&bare, &checkout, "main", &cancel)
+        .unwrap_err();
+    assert!(error.contains("reserves branch main"), "{error}");
+    for location in [path, second] {
+        assert_eq!(fs::read(location.join("tracked.txt")).unwrap(), b"initial");
+        assert!(f.git.worktree_registered_at(&f.bare, &location).unwrap());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn recovery_branch_probe_stops_when_paused_during_git() {

@@ -61,6 +61,12 @@ impl Mounts {
             .any(|mount| mount.point != parent && mount.point.starts_with(parent))
     }
 
+    pub(super) fn includes_mount(&self, directory: &Path) -> bool {
+        self.0
+            .iter()
+            .any(|mount| mount.point.starts_with(directory))
+    }
+
     fn project<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = (&'a [u8], PathBuf)> + 'a {
         let depth = self
             .0

@@ -14,14 +14,14 @@ use crate::{
     storage::{self, DirectoryIdentity, OpenDirectory, names},
 };
 
-pub(super) struct Claims {
+pub(crate) struct Claims {
     identities: HashMap<PathBuf, Option<DirectoryIdentity>>,
     #[cfg(target_os = "linux")]
     mounts: mounts::Mounts,
 }
 
 impl Claims {
-    pub(super) fn read(anchor: &OpenDirectory) -> io::Result<Self> {
+    pub(crate) fn read(anchor: &OpenDirectory) -> io::Result<Self> {
         Ok(Self {
             identities: HashMap::from([(anchor.path.clone(), Some(anchor.identity.clone()))]),
             #[cfg(target_os = "linux")]
@@ -29,7 +29,12 @@ impl Claims {
         })
     }
 
-    pub(super) fn contains(
+    #[cfg(target_os = "linux")]
+    pub(crate) fn includes_mount(&self, path: &Path) -> bool {
+        self.mounts.includes_mount(path)
+    }
+
+    pub(crate) fn contains(
         &mut self,
         parent: &Path,
         saved: Option<&DirectoryIdentity>,
@@ -54,7 +59,7 @@ impl Claims {
         Ok(false)
     }
 
-    pub(super) fn overlaps(
+    pub(crate) fn overlaps(
         &mut self,
         directory: &OpenDirectory,
         claimed_path: &Path,

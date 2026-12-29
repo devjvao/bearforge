@@ -10,7 +10,7 @@ const OBJECT_STORE: &str = "The selected Git object store contains linked or unr
 const REF_STORE: &str = "The selected Git ref store contains linked or unreadable paths. Verify a self-contained backup before restoring it.";
 const REFLOG_STORE: &str = "The selected Git reflog store contains linked or unreadable paths. Verify a self-contained backup before restoring it.";
 
-pub(super) fn verify_stores(
+pub(crate) fn verify_stores(
     bare: &OpenDirectory,
     ref_storage: Option<&str>,
     cancel: &AtomicBool,

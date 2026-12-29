@@ -433,7 +433,6 @@ pub(super) fn run_git_write(
     run_git_write_inner(command, cancel, Some(cancel), timeout, failure)
 }
 
-#[cfg(any(windows, test))]
 pub(super) fn run_git_write_with_pause_before_spawn(
     command: Command,
     cancel: &AtomicBool,

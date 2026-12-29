@@ -200,7 +200,7 @@ fn sync_tracked_paths(
     root.verify_location()
 }
 
-fn tracked_path(bytes: &[u8]) -> io::Result<PathBuf> {
+pub(super) fn tracked_path(bytes: &[u8]) -> io::Result<PathBuf> {
     let mut path = PathBuf::new();
     for name in bytes.split(|byte| *byte == b'/') {
         #[cfg(unix)]

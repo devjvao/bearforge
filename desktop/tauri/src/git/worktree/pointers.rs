@@ -277,7 +277,7 @@ fn read_candidates(
     Ok(files)
 }
 
-fn display_path(path: &[u8]) -> String {
+pub(super) fn display_path(path: &[u8]) -> String {
     let mut sample = String::new();
     for chunk in path.utf8_chunks() {
         for ch in chunk.valid().chars() {
