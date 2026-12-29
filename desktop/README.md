@@ -108,6 +108,16 @@ If the Add paused after checkout verification and before registration, you can r
 
 Refreshing worktree status verifies the managed bare repository and linked checkout against their saved identity and Git registration. Rows appear as their checks finish. Leaving the workspace or refreshing again stops the superseded scan from starting more checks. Status stays local and reports staged submodule revision changes from the parent index. If inspecting a tracked file would require an external clean filter, such as Git LFS, the affected worktree shows an inspection error.
 
+## Remove a workspace
+
+Open the workspace and choose **Remove workspace…**. Check the folder and registered repositories, then confirm **Remove workspace** to unregister it from Bearforge. The folder, your edits and Git worktree registrations stay in place. Git still considers those branches checked out. Bearforge cannot automatically register a nonempty folder again.
+
+To delete the folder as well, choose **Advanced · Review folder deletion…**. Bearforge checks each checkout, its Git registration and the local history. It lists paths that need attention, including staged or unstaged changes, untracked or ignored files, other repositories and files outside the managed checkouts. If a check is incomplete or private Git history could be lost, deletion stays unavailable. Preserve the affected work and review the folder again.
+
+**Delete folder and contents** permanently removes the reviewed worktrees and their Git registrations, then removes the empty workspace folder and its entry in Bearforge. Shared bare repositories, branches and other workspaces stay in place. Bearforge rechecks the review before starting and verifies each removal.
+
+If deletion pauses or fails partway through, open **Settings → Operations and recovery** and choose **Resume folder deletion**. Completed removals stay in effect. Bearforge stops if a remaining checkout has changed or it cannot verify an earlier step. Preserve any new work and keep the pending record for inspection. A changed branch tip can prevent automatic recovery.
+
 ## Inspect workspace pull requests
 
 Bearforge lists open pull requests whose source branch and destination both belong to the managed repository.

@@ -941,6 +941,108 @@ async function checkWorkspaceRootFlows() {
     document.documentElement.scrollHeight <= innerHeight + 1, 'workspace actions keep scrolling inside the shell');
 }
 
+async function checkWorkspaceRemoval() {
+  const keep = {id:'keep', name:'Keep', folder:'D:/work/keep', worktreeCount:18};
+  const drop = {id:'drop', name:'Drop', folder:'D:/work/drop', worktreeCount:18};
+  let registered = [keep, drop];
+  let opened, pending, blocked = true;
+  const confirmations = [];
+  const dialog = by('drift-recovery-dialog');
+  const facts = by('drift-recovery-facts');
+  const confirm = by('drift-recovery-confirm');
+  const card = id => by('workspace-list').querySelector('[data-workspace=' + id + ']');
+  const visible = element => {
+    const rect = element.getBoundingClientRect();
+    return element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+  };
+  layoutResponses = {
+    list_workspaces: () => registered,
+    open_workspace: args => opened = registered.find(item => item.id === args.workspaceId),
+    workspace_status: {rows:[], warnings:[]},
+    list_recovery_operations: () => pending ? [pending] : [],
+    review_workspace_removal: ({workspaceId, expectedFolder, deleteFolder, requestId}) => {
+      check(workspaceId === opened.id && expectedFolder === opened.folder && requestId, 'review binds the displayed workspace');
+      const refused = deleteFolder && blocked;
+      return {workspaceId, folder:expectedFolder, deleteFolder, canConfirm:!refused,
+        token:refused ? undefined : (deleteFolder ? 'delete-' : 'keep-') + workspaceId,
+        blockers:refused ? ['File outside a checkout at \\\\?\\D:\\work\\keep\\notes.txt'] : [],
+        members:Array.from({length:18}, (_,i)=>({repositoryId:'repo-' + i, branch:'main', head:deleteFolder ? 'abcdef' : null,
+          path:expectedFolder + '/repo-' + i, blockers:refused && i === 17 ? ['Ignored file build.log'] : []}))};
+    },
+    confirm_recovery_repair: ({token, requestId}) => {
+      check(requestId, 'workspace removal uses the operation request');
+      confirmations.push(token);
+      if (token === 'delete-drop') {
+        pending = {kind:'remove', id:'interrupted', destination:drop.folder, workspaceId:drop.id,
+          repositoryId:null, detail:'Folder deletion paused.', canResume:true};
+        throw {code:'workspace_removal_canceled', message:'Workspace removal paused.'};
+      }
+      check(token === 'keep-keep', 'normal removal consumes only the unregister token');
+      registered = [drop];
+      return null;
+    },
+    resume_recovery_repair: ({kind, id, requestId}) => {
+      check(kind === 'remove' && id === pending.id && requestId, 'resume names the exact deletion checkpoint');
+      pending = null;
+      registered = [];
+      return null;
+    },
+  };
+  async function review(id) {
+    await until(()=>card(id), 'saved workspace for removal');
+    card(id).click();
+    const action = by('remove-workspace');
+    await until(()=>action.checkVisibility() && !action.disabled, 'workspace removal action');
+    action.focus();
+    await pressKey('Enter');
+    await until(()=>dialog.open && !confirm.hidden && !confirm.disabled, 'normal workspace removal review');
+    check(confirm.textContent === 'Remove workspace' && facts.textContent.includes('registrations will stay') &&
+      facts.textContent.includes(opened.folder + '/repo-17') && document.activeElement === by('drift-recovery-close'),
+      'a new review always defaults to keeping files and Git registrations');
+    by('change-removal-mode').focus();
+    await pressKey('Enter');
+    await until(()=>facts.textContent.includes('permanently deletes'), 'explicit folder deletion review');
+    const end = facts.lastElementChild.lastElementChild;
+    end.scrollIntoView({block:'nearest'});
+    check(facts.scrollTop > 0 && visible(end) && visible(by('drift-recovery-close')) &&
+      dialog.scrollWidth <= dialog.clientWidth + 1, 'last repository evidence and controls remain reachable');
+  }
+  click('show-workspaces');
+  await review('keep');
+  check(confirm.hidden && facts.textContent.includes('at D:\\work\\keep\\notes.txt') && facts.textContent.includes('Ignored file build.log')
+    && !confirmations.length, 'unsafe deletion identifies both workspace and checkout blockers and cannot run');
+  click('change-removal-mode');
+  await until(()=>!confirm.hidden && confirm.textContent === 'Remove workspace', 'new keep-folder review');
+  click('drift-recovery-confirm');
+  await until(()=>!dialog.open && !card('keep') && card('drop') && by('removal-feedback').textContent.includes('kept at'),
+    'unregister returns to the remaining workspace list');
+  check(document.activeElement === by('workspaces-title') && by('workspace-feature').hidden &&
+    !localStorage.getItem('bearforge.lastOpenedWorkspace'), 'removal restores focus and clears recent selection');
+  click('dismiss-removal');
+  blocked = false;
+  await review('drop');
+  check(visible(confirm) && confirm.textContent === 'Delete folder and contents' && confirmations.length === 1,
+    'deletion requires a separate visible confirmation after inspection');
+  click('drift-recovery-confirm');
+  await until(()=>by('drift-recovery-resume-hint').checkVisibility() && by('drift-recovery-error').textContent.includes('paused'),
+    'pending deletion and native error remain visible');
+  check(by('drift-recovery-error').dataset.errorCode === 'workspace_removal_canceled' &&
+    document.activeElement === by('drift-recovery-error') && visible(by('drift-recovery-close')),
+    'pause preserves the native error code and moves focus to the error');
+  click('drift-recovery-close');
+  click('show-settings');
+  click('settings-operations');
+  const resume = () => by('operation-list').querySelector('[data-resume-id=interrupted]:enabled');
+  await until(resume, 'recorded deletion available');
+  check(resume().textContent === 'Resume folder deletion' && by('operation-list').textContent.includes(drop.folder),
+    'the pending deletion names the action and path');
+  resume().click();
+  await until(()=>!resume() && by('recovery-feedback').textContent.includes('folder deleted'), 'resumed deletion outcome');
+  click('show-workspaces');
+  await until(()=>!card('drop') && by('workspace-list-state').checkVisibility(), 'deletion refreshes the workspace library');
+  layoutResponses = null;
+}
+
 async function run() {
   await until(()=>by('workspace-list')?.children.length,'initial workspace cards');
   orphanedConnection = 'removed';
@@ -1691,6 +1793,7 @@ async function run() {
     by('review-catalog-storage-backup').checkVisibility() && by('recheck-repositories').checkVisibility() &&
     by('storage-advisories').hidden,'empty catalog keeps storage backup and Check again controls available');
   await checkWorkspaceRootFlows();
+  await checkWorkspaceRemoval();
   await report('passed');
 }
 window.addEventListener('DOMContentLoaded',()=>run().catch(error=>report(error.stack || String(error))));

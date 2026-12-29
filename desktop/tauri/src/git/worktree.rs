@@ -6,11 +6,13 @@ mod recovery_refs;
 mod recovery_write;
 pub(crate) use recovery_write::RecoveryWrite;
 mod ref_case;
+mod removal;
 use super::{
     Git, GitRead, RemoteUrl,
     local_clone::{CLONE_TIMEOUT, git_path, run_clone_with_hint, run_git_write},
     strip_line_end,
 };
+pub(crate) use removal::RemovalEvidence;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,

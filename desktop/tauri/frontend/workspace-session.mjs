@@ -6,6 +6,11 @@ export function displayFolder(path) {
   return path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i, '');
 }
 
+// Native diagnostics can name several verbatim Windows paths in one sentence.
+export function displayPathMessage(message) {
+  return message.replace(/\\\\\?\\(?:UNC\\|[a-z]:\\)/gi, displayFolder);
+}
+
 const issueTitles = {
   workspace: { missing: 'Workspace folder missing', replaced: 'Folder replaced', inaccessible: 'Folder inaccessible' },
   workspace_root: { missing: 'Workspace Root missing', replaced: 'Workspace Root replaced', inaccessible: 'Workspace Root inaccessible' },
@@ -199,6 +204,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
       }
     } catch (error) {
       if (request === listRequest) {
+        state.workspaces = [];
         state.listError = messageFor(error, 'Could not read saved workspaces.');
         state.listErrorCode = error?.code ?? '';
       }
@@ -357,6 +363,23 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
     onChange();
   }
 
+  function forgetWorkspace(workspaceId) {
+    // Older library reads and streamed rows must not bring back a removed
+    // workspace, even if the post-operation refresh fails.
+    ++listRequest;
+    state.listing = false;
+    state.workspaces = state.workspaces.filter(item => item.id !== workspaceId);
+    latestFolders.delete(workspaceId);
+    if (state.lastOpenedId === workspaceId) {
+      state.lastOpenedId = null;
+      state.recentAttention = [];
+      try { storage?.removeItem(recentKey); }
+      catch { /* The removed workspace stays cleared in this session. */ }
+    }
+    if (state.workspace?.id === workspaceId || state.openingId === workspaceId) closeWorkspace();
+    else onChange();
+  }
+
   async function choose() {
     if (state.workspaceActionPending || state.openingId) return;
     state.choosing = true;
@@ -505,7 +528,7 @@ export function createWorkspaceSession(invoke, onChange = () => {}, storage, cre
   }
 
   return {
-    state, dismissNotice, dismissCreationRecovery, loadWorkspaces, openRegistered, closeWorkspace, choose, confirmCreation, cancelCreation,
+    state, dismissNotice, dismissCreationRecovery, loadWorkspaces, openRegistered, closeWorkspace, forgetWorkspace, choose, confirmCreation, cancelCreation,
     openNamedCreation, cancelNamedCreation, checkNamedRoot, createNamedWorkspace, refresh,
   };
 }

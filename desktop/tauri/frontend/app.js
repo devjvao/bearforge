@@ -26,6 +26,7 @@ const search = elements['workspace-search'];
 const preferences = {
   getItem: key => window.localStorage.getItem(key),
   setItem: (key, value) => window.localStorage.setItem(key, value),
+  removeItem: key => window.localStorage.removeItem(key),
 };
 const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
 const session = createWorkspaceSession(invoke, render, preferences,
@@ -43,9 +44,9 @@ const workspaceRootControls = {
   confirm: 'confirm-workspace-root', cancel: 'cancel-workspace-root',
   chooseLabel: 'Choose Workspace Root', changeLabel: 'Change Workspace Root',
 };
-const driftReview = createDriftRecoverySession(invoke, render, async review => {
-  const result = await repairs.run('confirm_recovery_repair', { token: review.token }, review);
-  if (result === undefined) throw new Error(repairs.state.feedback || 'Could not start the reviewed repair.');
+const driftReview = createDriftRecoverySession(invoke, render, async (review, kind) => {
+  const result = await repairs.run('confirm_recovery_repair', { token: review.token }, { ...review, kind });
+  if (result === undefined) throw repairs.state.repairError ?? new Error(repairs.state.feedback || 'Could not start the reviewed repair.');
 }, () => !recovery.active());
 const renderDriftReview = bindDriftRecoveryView(elements, driftReview, {
   active: () => repairs.state.requestId !== null,
@@ -88,9 +89,12 @@ const additions = createWorktreeAddSession(invoke, render, async (workspaceId, r
   }
   await Promise.all([checkingWorkspace, session.loadWorkspaces(), refreshRepositoryCatalog()]);
 }, () => selectionGeneration);
-const repairs = createOperationSession('repair', invoke, render, async (workspaceId, repositoryId, succeeded, generation) => {
+const repairs = createOperationSession('repair', invoke, render, async (workspaceId, repositoryId, succeeded, generation, kind) => {
   let checkingWorkspace;
-  if (session.state.workspace?.id === workspaceId) {
+  if (kind === 'remove' && succeeded) {
+    if (preferredWorktree?.workspaceId === workspaceId) preferredWorktree = undefined;
+    session.forgetWorkspace(workspaceId);
+  } else if (session.state.workspace?.id === workspaceId) {
     if (succeeded && repositoryId && generation === selectionGeneration) {
       preferredWorktree = { workspaceId, repositoryId, generation };
     }
@@ -655,6 +659,9 @@ function render() {
   elements['dismiss-notice'].hidden = elements.notice.hidden = !state.notice;
   elements.notice.textContent = state.notice;
   if (view === 'workspaces') {
+    const outcome = repairs.state.removing && !repairs.state.requestId && !repairs.state.failed ? repairs.state.feedback : '';
+    elements['removal-result'].hidden = !outcome;
+    elements['removal-feedback'].textContent = outcome;
     renderCreationRecovery(state);
     renderWorkspaceList(state);
   }
@@ -690,6 +697,8 @@ function render() {
     elements.refresh.textContent = issue || state.statusError ? 'Check again' : 'Refresh status';
     elements['locate-open-workspace'].hidden = !canLocateOriginal(issue);
     elements['locate-open-workspace'].disabled = state.loading || !!state.openingId;
+    elements['remove-workspace'].hidden = !!state.workspaceIssue;
+    elements['remove-workspace'].disabled = state.loading || !!state.openingId || recovery.busy();
     elements['add-worktree'].disabled = state.loading || !!state.statusError || !!state.workspaceIssue || !!state.storageIssue || recovery.busy();
     elements['status-warning'].hidden = !state.statusError || !!state.workspaceIssue;
     elements['status-warning'].textContent = state.statusError;
@@ -851,6 +860,14 @@ elements['locate-last-workspace'].addEventListener('click', () => {
 elements['locate-open-workspace'].addEventListener('click', () => {
   const { workspace, workspaceIssue } = session.state;
   if (workspace && canLocateOriginal(workspaceIssue)) void driftReview.locate(workspace.id);
+});
+elements['remove-workspace'].addEventListener('click', () => {
+  const { workspace, workspaceIssue, loading, openingId } = session.state;
+  if (workspace && !workspaceIssue && !loading && !openingId && !recovery.busy()) void driftReview.remove(workspace);
+});
+elements['dismiss-removal'].addEventListener('click', () => {
+  repairs.dismissFeedback();
+  elements['workspaces-title'].focus();
 });
 function canStartCheckoutReview() {
   const { workspace, loading, openingId, statusError, workspaceIssue } = session.state;

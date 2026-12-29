@@ -14,6 +14,7 @@ use crate::{WorkspaceError, state::valid_uuid, storage};
 pub enum RecoveryOperationKind {
     Relocate,
     Recreate,
+    Remove,
 }
 
 impl RecoveryOperationKind {
@@ -21,6 +22,7 @@ impl RecoveryOperationKind {
         match self {
             Self::Relocate => "relocate-",
             Self::Recreate => "recreate-",
+            Self::Remove => "remove-",
         }
     }
 
@@ -48,6 +50,7 @@ pub(crate) fn operation_filename(filename: &str) -> bool {
     [
         RecoveryOperationKind::Relocate,
         RecoveryOperationKind::Recreate,
+        RecoveryOperationKind::Remove,
     ]
     .into_iter()
     .any(|kind| kind.id(filename).is_some())
@@ -97,6 +100,7 @@ mod tests {
         let id = "108a86e4-d6a4-45f0-9d1a-d526f2cb7e09";
         assert!(operation_filename(&format!("relocate-{id}.json")));
         assert!(operation_filename(&format!("recreate-{id}.json")));
+        assert!(operation_filename(&format!("remove-{id}.json")));
         assert!(!operation_filename("recreate-foreign.json"));
         assert!(!operation_filename(&format!("add-{id}.json")));
         assert_eq!(

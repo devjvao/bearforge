@@ -461,13 +461,13 @@ impl Git {
         self.read_backup_index(bare, index, read, false).map(|_| ())
     }
 
-    fn read_backup_index(
+    pub(in crate::git) fn read_backup_index(
         &self,
         bare: &OpenDirectory,
         index: File,
         read: GitRead<'_>,
         report_objects: bool,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<(tempfile::TempDir, Vec<u8>), String> {
         // Git can refresh a shared index's mtime when it reads a split index.
         // Read a private snapshot without the candidate's config or index dependencies.
         let config = match self
@@ -524,7 +524,7 @@ impl Git {
         if !status.success() {
             return Err(UNVERIFIED_INDEX.into());
         }
-        Ok(output)
+        Ok((scratch, output))
     }
 
     fn verify_backup_index_objects(
@@ -535,7 +535,7 @@ impl Git {
     ) -> Result<(), String> {
         const INDEX_OBJECTS: &str =
             "Could not verify the objects referenced by the index in the selected repository.";
-        let entries = self.read_backup_index(bare, index, read, true)?;
+        let (_, entries) = self.read_backup_index(bare, index, read, true)?;
         if entries.len() as u64 > INDEX_ENTRIES_LIMIT {
             return Err(INDEX_OBJECTS.into());
         }

@@ -1,11 +1,13 @@
-import { displayFolder } from './workspace-session.mjs';
+import { displayFolder, displayPathMessage } from './workspace-session.mjs';
 
 const unavailableKinds = new Set(['missing', 'replaced', 'inaccessible']);
 const missingCheckoutKinds = new Set(['missing', 'stale_registration', 'registration_unverified']);
 const reviewText = {
-  locate: { title: 'Locate original workspace', loading: 'Choose the original workspace folder.' },
+  locate: { title: 'Locate original workspace', loading: 'Choose the original workspace folder.', confirm: 'Use original folder' },
   backup: { title: 'Review recovery backup', loading: 'Choose a backup to inspect.' },
-  recreate: { title: 'Recreate missing checkout review', loading: 'Checking the saved checkout and local Git state…' },
+  recreate: { title: 'Recreate missing checkout review', loading: 'Checking the saved checkout and local Git state…', confirm: 'Recreate checkout' },
+  remove: { title: 'Remove workspace from Bearforge?', loading: 'Checking the workspace folder and registered repositories…', confirm: 'Remove workspace' },
+  deleteFolder: { title: 'Delete the workspace folder?', loading: 'Checking files, worktrees and local history…', confirm: 'Delete folder and contents' },
 };
 
 export function canReviewRegistryBackup(code) {
@@ -132,6 +134,39 @@ function renderCheckout(body, review) {
   appendNotes(body, 'Review blockers', blockers);
 }
 
+function renderRemoval(body, review, changeMode) {
+  const deleting = review.deleteFolder;
+  body.append(element('p', deleting
+    ? 'This permanently deletes the folder and its contents, removes the Git worktree registrations and removes the workspace from Bearforge. Shared bare repositories and branch history stay intact.'
+    : 'Bearforge will stop listing this workspace. The folder, checkout files and Git worktree registrations will stay in place.',
+    deleting ? 'notice' : ''));
+  appendFacts(body, [
+    ['Workspace folder', path(review.folder)],
+    ['Registered repositories', review.members.length],
+  ]);
+  if (deleting && !review.canConfirm) {
+    body.append(element('p', 'Deletion blocked. Resolve the issues below and review again, or keep the folder.'));
+  }
+  appendNotes(body, 'Needs attention', review.blockers.map(displayPathMessage));
+  const mode = element('button', deleting ? 'Keep folder instead…' : 'Advanced · Review folder deletion…', 'button');
+  mode.id = 'change-removal-mode';
+  mode.type = 'button';
+  mode.addEventListener('click', changeMode);
+  body.append(mode);
+  // Show affected repositories first, keeping the saved order within each group.
+  const members = [...review.members].sort((a, b) => Number(b.blockers.length > 0) - Number(a.blockers.length > 0));
+  for (const member of members) {
+    const section = element('section', '', 'drift-recovery-member');
+    section.append(element('h3', member.repositoryId));
+    const facts = [['Checkout', path(member.path)], ['Saved branch', member.branch]];
+    if (deleting) facts.push(['Commit', member.head ?? 'Unverified']);
+    appendFacts(section, facts);
+    appendNotes(section, 'Needs attention', member.blockers.map(displayPathMessage));
+    body.append(section);
+  }
+  return mode;
+}
+
 function renderBackup(body, review) {
   const facts = [['Saved location', path(review.savedPath)], ['Selected backup', path(review.observedPath)]];
   if (typeof review.identityMatch === 'boolean') facts.push(['Directory identity', directoryIdentityText(review.identityMatch)]);
@@ -180,6 +215,7 @@ export function bindDriftRecoveryView(elements, session, operation = {}) {
 
   let shownReview;
   let shownTarget;
+  let changeMode;
   let opener;
   let wasApplying = false;
   return () => {
@@ -212,30 +248,45 @@ export function bindDriftRecoveryView(elements, session, operation = {}) {
       wasApplying = false;
       if (shownReview) facts.replaceChildren();
       shownReview = undefined;
+      changeMode = undefined;
       return;
     }
 
     const locating = target.kind === 'locate';
     const backup = target.kind === 'backup';
-    const text = Object.hasOwn(reviewText, target.kind) ? reviewText[target.kind] : reviewText.recreate;
+    const removing = target.kind === 'remove';
+    const deleting = removing && target.deleteFolder === true;
+    const text = reviewText[deleting ? 'deleteFolder' : target.kind];
     by('title').textContent = text.title;
     by('loading').hidden = !loading && !applying;
-    by('loading').textContent = applying ? operation.progress?.() || 'Applying the reviewed repair…' : text.loading;
+    by('loading').textContent = applying ? operation.progress?.() || (removing ? 'Removing the workspace…' : 'Applying the reviewed repair…') : text.loading;
     by('error').hidden = !error;
     by('error').textContent = error;
+    if (removing) by('error').dataset.errorCode = session.state.errorCode;
     by('resume-hint').hidden = !error || !operation.pending?.(target);
+    by('resume-hint').textContent = removing
+      ? 'Resume the pending deletion under Operations and recovery.'
+      : 'Resume the pending repair under Operations and recovery.';
     facts.hidden = !review;
     by('close').disabled = !!applying;
-    by('confirm').hidden = backup || !review?.canConfirm || !review.token;
+    by('confirm').hidden = backup || review?.canConfirm !== true || !review.token;
     by('confirm').disabled = !!applying || session.canApply?.() === false;
-    by('confirm').textContent = locating ? 'Use original folder' : 'Recreate checkout';
+    by('confirm').textContent = text.confirm ?? '';
+    by('confirm').className = deleting ? 'button button-delete' : 'button button-primary';
+    by('pause').textContent = removing ? 'Pause removal' : 'Pause repair';
     by('pause').hidden = !applying || !operation.pause || !operation.active?.();
     by('pause').disabled = by('pause').hidden || operation.canPause?.() === false || !!operation.pausing?.();
     if (shownReview !== review) {
       facts.replaceChildren();
+      facts.scrollTop = 0;
+      changeMode = undefined;
       if (review) {
         if (backup) renderBackup(facts, review);
         else if (locating) renderLocate(facts, review);
+        else if (removing) changeMode = renderRemoval(facts, review, () => {
+          by('close').focus();
+          void session.changeRemovalMode();
+        });
         else renderCheckout(facts, review);
         appendNotes(facts, 'What survives', review.preserves);
         appendNotes(facts, 'What a replacement cannot recover', review.cannotRecover);
@@ -243,6 +294,8 @@ export function bindDriftRecoveryView(elements, session, operation = {}) {
       }
       shownReview = review;
     }
+    if (changeMode) changeMode.hidden = applying || !!error;
+    if (removing && wasApplying && error) by('error').focus();
     shownTarget = target;
     wasApplying = applying;
     if (!dialog.open) {

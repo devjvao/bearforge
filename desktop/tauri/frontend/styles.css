@@ -347,7 +347,12 @@ dialog {
 #drift-recovery-dialog[open] { display: flex; flex-direction: column; overflow: auto; }
 #drift-recovery-dialog > :is(p, div) { margin-top: 12px; }
 #drift-recovery-dialog > :not(#drift-recovery-facts) { flex-shrink: 0; }
-#drift-recovery-facts { min-height: 0; overflow: auto; }
+#drift-recovery-facts { min-height: 4rem; overflow: auto; }
+#drift-recovery-error { max-height: 26vh; overflow: auto; }
+#change-removal-mode { margin-block: 10px 4px; color: var(--accent-ink); }
+#change-removal-mode:focus-visible, #drift-recovery-facts:focus-visible { outline-offset: -2px; }
+.button.button-delete { color: var(--danger-bg); background: var(--danger); border-color: var(--danger); }
+.button.button-delete:not(:disabled):hover { background: var(--text); }
 #drift-recovery-dialog h3 { margin-top: 12px; }
 .drift-recovery-fact-list > div { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 8px; padding: 5px 0; }
 .drift-recovery-fact-list dt { color: var(--muted); }
@@ -480,7 +485,7 @@ wa-button.primary:not([disabled]):hover::part(button), .button.button-primary:no
   tbody tr.selected th { box-shadow: none; }
   .row-button { min-height: var(--control-height); }
   .dialog-actions > button { flex: 1 1 110px; }
-  .dialog-actions > .button-primary { flex-basis: 100%; }
+  .dialog-actions > :is(.button-primary, .button-delete) { flex-basis: 100%; }
 }
 
 .workspace-tabs { margin-block: var(--section-gap); }

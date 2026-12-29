@@ -5,7 +5,7 @@ use std::sync::{
 
 use bearforge_tauri::{
     CheckoutRecoveryReview, RecoveryBackupReview, RecoveryOperation, RecoveryOperationKind,
-    WorkspaceRelocationReview,
+    WorkspaceRelocationReview, WorkspaceRemovalReview,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State, ipc::InvokeError};
@@ -19,6 +19,7 @@ const REPAIR_CANCELED: &str = "The recovery review was canceled or replaced.";
 enum RepairReview {
     Relocate(WorkspaceRelocationReview),
     Recreate(CheckoutRecoveryReview),
+    Remove(WorkspaceRemovalReview),
 }
 
 #[derive(Default)]
@@ -36,9 +37,7 @@ fn repair_requests(state: &DesktopState) -> Result<MutexGuard<'_, RepairRequests
 
 #[tauri::command]
 pub(crate) fn begin_recovery_review(state: State<'_, DesktopState>) -> Result<String, String> {
-    let mut repair = repair_requests(&state)?;
-    repair.review = None;
-    Ok(repair.requests.begin())
+    Ok(repair_requests(&state)?.begin())
 }
 
 #[tauri::command]
@@ -73,35 +72,49 @@ pub(crate) struct RepairChoice {
     token: Option<String>,
 }
 
-fn resolve_review(
-    state: &DesktopState,
-    request_id: String,
-    result: Result<Option<RepairReview>, InvokeError>,
-) -> Result<Option<RepairChoice>, InvokeError> {
-    let mut slot = repair_requests(state)?;
-    if !slot.requests.is_current(&request_id) {
-        return Err(REPAIR_CANCELED.into());
+impl RepairRequests {
+    fn begin(&mut self) -> String {
+        self.review = None;
+        self.requests.begin()
     }
-    slot.requests.finish(&request_id);
-    let Some(review) = result? else {
-        return Ok(None);
-    };
-    let (summary, can_confirm) = match &review {
-        RepairReview::Relocate(review) => (serde_json::to_value(review), review.can_confirm()),
-        RepairReview::Recreate(review) => {
-            (serde_json::to_value(review.summary()), review.can_confirm())
+
+    fn take(&mut self, token: &str) -> Result<RepairReview, InvokeError> {
+        if !self.review.as_ref().is_some_and(|(id, _)| id == token) {
+            return Err("Review the operation again before confirming.".into());
         }
-    };
-    let mut summary = summary.map_err(|_| "Could not display the recovery review.")?;
-    summary["canConfirm"] = can_confirm.into();
-    let token = can_confirm.then(|| request_id.clone());
-    if can_confirm {
-        slot.review = Some((request_id, review));
+        Ok(self.review.take().expect("matching review").1)
     }
-    Ok(Some(RepairChoice {
-        review: summary,
-        token,
-    }))
+
+    fn resolve_review(
+        &mut self,
+        request_id: String,
+        result: Result<Option<RepairReview>, InvokeError>,
+    ) -> Result<Option<RepairChoice>, InvokeError> {
+        if !self.requests.is_current(&request_id) {
+            return Err(REPAIR_CANCELED.into());
+        }
+        self.requests.finish(&request_id);
+        let Some(review) = result? else {
+            return Ok(None);
+        };
+        let (summary, can_confirm) = match &review {
+            RepairReview::Relocate(review) => (serde_json::to_value(review), review.can_confirm()),
+            RepairReview::Recreate(review) => {
+                (serde_json::to_value(review.summary()), review.can_confirm())
+            }
+            RepairReview::Remove(review) => (serde_json::to_value(review), review.can_confirm()),
+        };
+        let mut summary = summary.map_err(|_| "Could not display the recovery review.")?;
+        summary["canConfirm"] = can_confirm.into();
+        let token = can_confirm.then(|| request_id.clone());
+        if can_confirm {
+            self.review = Some((request_id, review));
+        }
+        Ok(Some(RepairChoice {
+            review: summary,
+            token,
+        }))
+    }
 }
 
 #[tauri::command]
@@ -129,7 +142,7 @@ pub(crate) async fn choose_workspace_relocation(
     .await
     .map_err(|error| error.to_string().into())
     .and_then(|result| result);
-    resolve_review(&state, request_id, result)
+    repair_requests(&state)?.resolve_review(request_id, result)
 }
 
 #[tauri::command]
@@ -150,7 +163,38 @@ pub(crate) async fn review_missing_checkout(
     .await
     .map_err(|error| error.to_string().into())
     .and_then(|result| result);
-    resolve_review(&state, request_id, result)?.ok_or_else(|| REPAIR_CANCELED.into())
+    repair_requests(&state)?
+        .resolve_review(request_id, result)?
+        .ok_or_else(|| REPAIR_CANCELED.into())
+}
+
+#[tauri::command]
+pub(crate) async fn review_workspace_removal(
+    state: State<'_, DesktopState>,
+    workspace_id: String,
+    expected_folder: std::path::PathBuf,
+    delete_folder: bool,
+    request_id: String,
+) -> Result<RepairChoice, InvokeError> {
+    let cancel = claim_repair(&state, &request_id)?;
+    let store = state.store.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .review_workspace_removal_cancellable(
+                &workspace_id,
+                &expected_folder,
+                delete_folder,
+                &cancel,
+            )
+            .map(|review| Some(RepairReview::Remove(review)))
+            .map_err(workspace_read_error)
+    })
+    .await
+    .map_err(|error| error.to_string().into())
+    .and_then(|result| result);
+    repair_requests(&state)?
+        .resolve_review(request_id, result)?
+        .ok_or_else(|| REPAIR_CANCELED.into())
 }
 
 #[tauri::command]
@@ -172,13 +216,7 @@ pub(crate) async fn confirm_recovery_repair(
     request_id: String,
 ) -> Result<(), InvokeError> {
     let run = state.operations.start(request_id)?;
-    let review = {
-        let mut repair = repair_requests(&state)?;
-        if !repair.review.as_ref().is_some_and(|(id, _)| id == &token) {
-            return Err("Review the recovery repair again before confirming.".into());
-        }
-        repair.review.take().expect("matching review").1
-    };
+    let review = repair_requests(&state)?.take(&token)?;
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let progress = |phase: &str| run.report(phase);
@@ -188,6 +226,9 @@ pub(crate) async fn confirm_recovery_repair(
             }
             RepairReview::Recreate(review) => {
                 store.confirm_checkout_recovery(review, run.cancelled(), progress)
+            }
+            RepairReview::Remove(review) => {
+                store.confirm_workspace_removal(review, run.cancelled(), progress)
             }
         }
         .map_err(workspace_read_error)
@@ -208,6 +249,11 @@ pub(crate) async fn list_recovery_operations(
         operations.extend(
             store
                 .list_checkout_recoveries()
+                .map_err(workspace_read_error)?,
+        );
+        operations.extend(
+            store
+                .list_workspace_removals()
                 .map_err(workspace_read_error)?,
         );
         Ok(operations)
@@ -233,6 +279,9 @@ pub(crate) async fn resume_recovery_repair(
             }
             RecoveryOperationKind::Recreate => {
                 store.resume_checkout_recovery(&id, run.cancelled(), progress)
+            }
+            RecoveryOperationKind::Remove => {
+                store.resume_workspace_removal(&id, run.cancelled(), progress)
             }
         }
         .map_err(workspace_read_error)
@@ -339,4 +388,56 @@ pub(crate) async fn choose_recovery_backup(
     }
     requests.finish(&request_id);
     result?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bearforge_tauri::{FolderInspection, WorkspaceStore};
+
+    #[test]
+    fn switching_removal_modes_invalidates_prior_tokens_and_blockers_never_authorize_deletion() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let folder = base.join("workspace");
+        std::fs::create_dir(&folder).unwrap();
+        let store = WorkspaceStore::new(base.join("data"));
+        let FolderInspection::Empty(empty) = store.inspect_folder(&folder).unwrap() else {
+            panic!("expected an empty workspace");
+        };
+        let workspace = store.create_workspace(empty).unwrap();
+        let mut slot = RepairRequests::default();
+        let review = |slot: &mut RepairRequests, delete_folder| {
+            let id = slot.begin();
+            let cancel = slot.requests.claim(&id).unwrap();
+            let result = store
+                .review_workspace_removal_cancellable(
+                    &workspace.id,
+                    &workspace.folder,
+                    delete_folder,
+                    &cancel,
+                )
+                .unwrap();
+            let choice = slot
+                .resolve_review(id, Ok(Some(RepairReview::Remove(result))))
+                .unwrap()
+                .unwrap();
+            serde_json::to_value(choice).unwrap()
+        };
+        let normal = review(&mut slot, false);
+        assert_eq!(normal["deleteFolder"], false);
+        let advanced = review(&mut slot, true);
+        assert_eq!(advanced["deleteFolder"], true);
+        assert_eq!(advanced["workspaceId"], workspace.id);
+        assert!(slot.take(normal["token"].as_str().unwrap()).is_err());
+        let token = advanced["token"].as_str().unwrap();
+        assert!(matches!(slot.take(token), Ok(RepairReview::Remove(_))));
+        assert!(slot.take(token).is_err());
+        std::fs::write(folder.join("notes"), "keep").unwrap();
+        let blocked = review(&mut slot, true);
+        assert_eq!(blocked["canConfirm"], false);
+        assert!(blocked.get("token").is_none());
+        assert!(slot.review.is_none());
+        assert_eq!(review(&mut slot, false)["canConfirm"], true);
+    }
 }

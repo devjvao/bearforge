@@ -19,7 +19,7 @@ use crate::{
     workspace::physical_location,
 };
 
-use claims::Claims;
+pub(crate) use claims::Claims;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

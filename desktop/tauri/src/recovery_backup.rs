@@ -18,6 +18,7 @@ use crate::{
 };
 
 mod metadata;
+pub(crate) use metadata::verify_stores;
 
 const CANCELED: &str = "The backup review was canceled.";
 

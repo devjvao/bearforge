@@ -184,6 +184,44 @@ test('the latest registry load controls the displayed library', async () => {
   assert.equal(session.state.listing, false);
 });
 
+test('completed removal clears the workspace and recent selection before any follow-up reads', async () => {
+  const previous = Promise.withResolvers();
+  const staleStatus = Promise.withResolvers();
+  const preferences = new Map();
+  const storage = {
+    getItem: key => preferences.get(key),
+    setItem: (key, value) => preferences.set(key, value),
+    removeItem: key => preferences.delete(key),
+  };
+  const lists = [[existing, created], previous.promise];
+  const session = createWorkspaceSession(async command => {
+    if (command === 'open_workspace') return existing;
+    if (command === 'list_workspaces') {
+      if (!lists.length) throw Error('Refresh failed');
+      return lists.shift();
+    }
+    if (command === 'workspace_status') return staleStatus.promise;
+  }, undefined, storage);
+  await session.loadWorkspaces();
+  await session.openRegistered(existing.id);
+  await tick();
+  const old = session.loadWorkspaces();
+  session.forgetWorkspace(existing.id);
+  previous.resolve([existing, created]);
+  staleStatus.resolve({ rows: [{ id: 'api', status: 'dirty' }], warnings: [] });
+  await old;
+  await tick();
+  assert.deepEqual(session.state.workspaces, [created]);
+  assert.equal(session.state.workspace, null);
+  assert.equal(session.state.lastOpenedId, null);
+  assert.equal(preferences.size, 0);
+  assert.deepEqual(session.state.rows, []);
+  assert.deepEqual(session.state.recentAttention, []);
+  await session.loadWorkspaces();
+  assert.equal(session.state.listError, 'Refresh failed');
+  assert.deepEqual(session.state.workspaces, []);
+});
+
 test('recent attention contains only actual non-clean worktree observations', async () => {
   const changed = { id: 'changed', status: 'dirty' };
   const behind = { id: 'behind', status: 'clean', behind: 2 };

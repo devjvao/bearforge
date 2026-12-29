@@ -1,8 +1,10 @@
-import { messageFor } from './workspace-session.mjs';
+import { displayFolder, displayPathMessage, messageFor, pathIssueSummary } from './workspace-session.mjs';
 
 const reviewCommands = new Map([
   ['backup', 'choose_recovery_backup'],
   ['locate', 'choose_workspace_relocation'],
+  ['recreate', 'review_missing_checkout'],
+  ['remove', 'review_workspace_removal'],
 ]);
 
 const reviewRequests = {
@@ -10,8 +12,13 @@ const reviewRequests = {
   repair: { begin: 'begin_recovery_review', cancel: 'cancel_recovery_review_request' },
 };
 
+function removalError(error, folder) {
+  if (error?.issue) return displayPathMessage(pathIssueSummary(error.issue));
+  return displayFolder(folder) + ' — ' + displayPathMessage(messageFor(error, 'Could not remove the workspace. Start the review again.'));
+}
+
 export function createDriftRecoverySession(invoke, onChange = () => {}, applyRepair, canApply = () => true) {
-  const state = { target: null, loading: false, applying: false, review: null, error: '' };
+  const state = { target: null, loading: false, applying: false, review: null, error: '', errorCode: '' };
   let request = 0;
   let activeRequest = null;
   let reservation = Promise.resolve();
@@ -35,17 +42,17 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
       activeRequest = null;
     }
     ++request;
-    Object.assign(state, { target: null, loading: false, review: null, error: '' });
+    Object.assign(state, { target: null, loading: false, review: null, error: '', errorCode: '' });
     onChange();
   }
 
   async function open(kind, args) {
     if (state.target) return;
     const current = ++request;
-    Object.assign(state, { target: { kind, ...args }, loading: true, review: null, error: '' });
+    Object.assign(state, { target: { kind, ...args }, loading: true, review: null, error: '', errorCode: '' });
     onChange();
 
-    const command = reviewCommands.get(kind) ?? 'review_missing_checkout';
+    const command = reviewCommands.get(kind);
     try {
       const { begin, cancel } = reviewRequests[kind === 'backup' ? 'backup' : 'repair'];
       // Reserve in order so a delayed allocation cannot replace a newer review.
@@ -63,14 +70,16 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
         return;
       }
       activeRequest = null;
-      if (kind !== 'recreate' && review === null) {
+      if ((kind === 'backup' || kind === 'locate') && review === null) {
         close();
         return;
       }
       const matches = kind === 'backup'
         ? review?.scope === args.scope && (!args.repositoryId ||
           (review.repositoryId ?? review.repositories?.[0]?.repositoryId) === args.repositoryId)
-        : review?.workspaceId === args.workspaceId && (kind !== 'recreate' || review.repositoryId === args.repositoryId);
+        : review?.workspaceId === args.workspaceId &&
+          (kind !== 'recreate' || review.repositoryId === args.repositoryId) &&
+          (kind !== 'remove' || (review.folder === args.expectedFolder && review.deleteFolder === args.deleteFolder));
       if (!matches) {
         await revoke(review?.token);
         throw new Error('Could not match the selected recovery target. Start the review again.');
@@ -78,7 +87,10 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
       state.review = review;
     } catch (error) {
       if (current !== request) return;
-      state.error = messageFor(error, 'Could not review recovery. Start the review again.');
+      state.errorCode = error?.code ?? '';
+      state.error = kind === 'remove'
+        ? removalError(error, args.expectedFolder)
+        : messageFor(error, 'Could not review recovery. Start the review again.');
     } finally {
       if (current === request) {
         activeRequest = null;
@@ -88,9 +100,21 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
     }
   }
 
+  function changeRemovalMode() {
+    const { target, review, applying, error } = state;
+    if (target?.kind !== 'remove' || !review || applying || error) return;
+    // Replace the token and all evidence without closing the dialog. A review
+    // for keeping the folder must never enable the deletion confirmation.
+    void revoke(review.token);
+    state.target = null;
+    return open('remove', {
+      workspaceId: target.workspaceId, expectedFolder: target.expectedFolder, deleteFolder: !target.deleteFolder,
+    });
+  }
+
   async function confirm() {
     const { review, target, applying } = state;
-    if (!target || target.kind === 'backup' || applying || !review?.canConfirm || !review.token || !applyRepair || !canApply()) return;
+    if (!target || target.kind === 'backup' || applying || review?.canConfirm !== true || !review.token || !applyRepair || !canApply()) return;
     state.applying = true;
     state.error = '';
     onChange();
@@ -102,7 +126,10 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
     } catch (error) {
       void revoke(review.token);
       state.review = { ...review, token: null };
-      state.error = messageFor(error, 'Could not finish recovery. Open Operations and recovery to check for a pending repair.');
+      state.errorCode = error?.code ?? '';
+      state.error = target.kind === 'remove'
+        ? removalError(error, target.expectedFolder)
+        : messageFor(error, 'Could not finish recovery. Open Operations and recovery to check for a pending repair.');
       state.applying = false;
       onChange();
     }
@@ -112,6 +139,8 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
     state,
     locate: workspaceId => open('locate', { workspaceId }),
     recreate: (workspaceId, repositoryId) => open('recreate', { workspaceId, repositoryId }),
+    remove: workspace => open('remove', { workspaceId: workspace.id, expectedFolder: workspace.folder, deleteFolder: false }),
+    changeRemovalMode,
     backup: (scope, repositoryId) => open('backup', { scope, ...(repositoryId ? { repositoryId } : {}) }),
     canApply,
     confirm,

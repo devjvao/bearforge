@@ -519,10 +519,11 @@ fn workspace_read_error(error: WorkspaceError) -> InvokeError {
             }
             response.into()
         }
-        None if matches!(
-            error.code(),
-            "invalid_registry" | "registry_missing" | "registry_io"
-        ) =>
+        None if error.code().starts_with("workspace_removal_")
+            || matches!(
+                error.code(),
+                "invalid_registry" | "registry_missing" | "registry_io"
+            ) =>
         {
             serde_json::json!({ "code": error.code(), "message": message }).into()
         }
@@ -775,6 +776,7 @@ fn main() {
             open_workspace,
             desktop_recovery::choose_workspace_relocation,
             desktop_recovery::review_missing_checkout,
+            desktop_recovery::review_workspace_removal,
             desktop_recovery::begin_recovery_backup_review,
             desktop_recovery::choose_recovery_backup,
             desktop_recovery::cancel_recovery_backup_review,
@@ -934,6 +936,14 @@ mod tests {
         let store = WorkspaceStore::new(fixture.path().to_owned());
         let error = store.list_workspaces().unwrap_err();
         assert_eq!(workspace_read_error(error).0["code"], "registry_io");
+    }
+
+    #[test]
+    fn removal_refusals_keep_their_code_and_path_over_ipc() {
+        let error = WorkspaceError::new("workspace_removal_blocked", "Untracked file in api");
+        let response = workspace_read_error(error).0;
+        assert_eq!(response["code"], "workspace_removal_blocked");
+        assert_eq!(response["message"], "Untracked file in api");
     }
 
     fn empty_choice() -> (tempfile::TempDir, FolderInspection) {
