@@ -1725,8 +1725,13 @@ async function run() {
   rebuildButton.click();
   await until(()=>by('rebuild-confirmation').checkVisibility(), 'missing repository rebuild review');
   check(by('confirm-clone').disabled && by('clone-review-destination').textContent === 'D:/bare/tools.git', 'rebuild destination and history warning');
+  const rebuildActionsVisible = () => by('cancel-clone').getBoundingClientRect().top >= 0 &&
+    by('confirm-clone').getBoundingClientRect().bottom <= innerHeight;
+  check(rebuildActionsVisible(), 'rebuild actions are visible when the review opens');
+  by('rebuild-checked').scrollIntoView({ block: 'nearest' });
   click('rebuild-checked');
-  check(!by('confirm-clone').disabled && by('clone-dialog').scrollWidth <= by('clone-dialog').clientWidth + 1, 'rebuild confirmation fits');
+  check(!by('confirm-clone').disabled && rebuildActionsVisible() &&
+    by('clone-dialog').scrollWidth <= by('clone-dialog').clientWidth + 1, 'rebuild confirmation fits after scrolling to the warning');
   click('cancel-clone');
   await until(()=>document.activeElement===rebuildButton,'return to rebuild opener');
   set('repository-filter','');

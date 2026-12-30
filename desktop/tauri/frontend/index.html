@@ -538,14 +538,16 @@
             </div>
           </div>
           <p id="clone-progress" class="subtle" role="status" hidden></p>
-          <dl id="clone-summary" class="operation-summary" hidden>
-            <div><dt>Repository ID</dt><dd id="clone-review-id"></dd></div>
-            <div><dt>Source</dt><dd id="clone-review-source" class="mono"></dd></div>
-            <div><dt>Bare destination</dt><dd id="clone-review-destination" class="mono"></dd></div>
-          </dl>
-          <div id="rebuild-confirmation" hidden>
-            <p class="notice">A new clone cannot recover local commits, private refs or external worktrees. Restore the original folder or a backup if you need them.</p>
-            <label><input type="checkbox" id="rebuild-checked"> I checked for external worktrees and understand that the original folder will no longer be registered.</label>
+          <div id="clone-review-details" tabindex="0" role="region" aria-labelledby="clone-title">
+            <dl id="clone-summary" class="operation-summary" hidden>
+              <div><dt>Repository ID</dt><dd id="clone-review-id"></dd></div>
+              <div><dt>Source</dt><dd id="clone-review-source" class="mono"></dd></div>
+              <div><dt>Bare destination</dt><dd id="clone-review-destination" class="mono"></dd></div>
+            </dl>
+            <div id="rebuild-confirmation" hidden>
+              <p class="notice">A new clone cannot recover local commits, private refs or external worktrees. Restore the original folder or a backup if you need them.</p>
+              <label><input type="checkbox" id="rebuild-checked"> I checked for external worktrees and understand that the original folder will no longer be registered.</label>
+            </div>
           </div>
           <p id="clone-review-status" role="status" hidden></p>
           <p id="clone-form-error" class="notice" role="alert" hidden></p>

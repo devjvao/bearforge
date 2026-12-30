@@ -328,8 +328,8 @@ dialog {
 #add-dialog { width: min(37rem, calc(100% - 24px)); overflow-wrap: anywhere; }
 #add-dialog[open], #add-form { display: flex; flex-direction: column; }
 #add-form { min-height: 0; }
-#add-body { min-height: 0; overflow: auto; padding-inline: 5px; margin-inline: -5px; }
-#add-body:focus-visible { outline-offset: -2px; }
+#add-body, #clone-review-details { min-height: 0; overflow: auto; padding-inline: 5px; margin-inline: -5px; }
+:is(#add-body, #clone-review-details):focus-visible { outline-offset: -2px; }
 #add-form > :not(#add-body) { flex-shrink: 0; }
 .add-repository-list { margin: 0; padding: 0 5px; min-inline-size: 0; max-height: 10rem; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); }
 .add-repository-list label { display: flex; align-items: center; gap: 8px; padding: 6px 4px; }
@@ -380,6 +380,13 @@ dialog {
 }
 .clone-source-picker { display: flex; gap: 8px; }
 .clone-source-picker button { flex: none; }
+#clone-review-details:has(#clone-summary[hidden]) { display: none; }
+#clone-dialog[open]:has(#clone-summary:not([hidden])),
+#clone-form:has(#clone-summary:not([hidden])) { display: flex; flex-direction: column; min-height: 0; }
+#clone-form > :not(#clone-review-details) { flex-shrink: 0; }
+#rebuild-confirmation label { display: flex; gap: 6px; align-items: flex-start; }
+#clone-review-status, #abandon-status { margin-top: 8px; color: var(--muted); }
+#abandon-description { margin-top: 8px; }
 .operation-summary dt, .recovery-row dt { font-size: 12px; color: var(--muted); }
 .operation-summary dd, .recovery-row dd { margin: 2px 0 0; overflow-wrap: anywhere; }
 #abandon-dialog[open] { display: flex; flex-direction: column; max-height: 94dvh; }
