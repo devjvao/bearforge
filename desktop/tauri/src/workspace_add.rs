@@ -886,7 +886,11 @@ fn apply(
         progress("Preparing branch");
         check_cancel(cancel)?;
         record.verify_checkpoint(pending)?;
-        plan.locations(registry, git, cancel)?;
+        let current = plan.locations(registry, git, cancel)?;
+        review_git(
+            git.validate_checkout_config_at(&current.bare, cancel),
+            cancel,
+        )?;
         require_vacant(&s.destination)?;
         review_git(
             git.require_branch_available_cancellable(bare, &s.branch, &s.destination, cancel),

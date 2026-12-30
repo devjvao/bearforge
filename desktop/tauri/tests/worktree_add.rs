@@ -301,6 +301,11 @@ fn advisories_recognize_the_added_checkout_by_its_pending_identity() {
 
 const POINTER: &str = "version https://git-lfs.github.com/spec/v1\noid sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nsize 3\n";
 
+fn track_assets(f: &Setup) {
+    git(&f.bare, &["fetch", "origin"]);
+    git(&f.bare, &["branch", "--track", "assets", "origin/assets"]);
+}
+
 fn lfs_fixture(f: &Setup, local: bool) -> String {
     git(&f.seed, &["checkout", "-qb", "assets"]);
     fs::create_dir(f.seed.join("nested")).unwrap();
@@ -319,7 +324,7 @@ fn lfs_fixture(f: &Setup, local: bool) -> String {
     git(&f.seed, &["add", "."]);
     git(&f.seed, &["commit", "-qm", "tracked LFS pointer"]);
     if local {
-        git(&f.seed, &["push", "../Bare storage/api.git", "assets"]);
+        track_assets(f);
     }
     // The cached LFS payload exists even though Add checks out the pointer.
     let cache = f.bare.join("lfs/objects/ba/78");
@@ -463,7 +468,7 @@ fn attribute_changes_outside_the_display_sample_invalidate_pointer_consent() {
     }
     git(&f.seed, &["add", "."]);
     git(&f.seed, &["commit", "-qm", "asset pointers"]);
-    git(&f.seed, &["push", "../Bare storage/api.git", "assets"]);
+    track_assets(&f);
     let attributes = f.bare.join("info/attributes");
     fs::create_dir_all(attributes.parent().unwrap()).unwrap();
     fs::write(&attributes, "11.bin -filter\n").unwrap();
@@ -1627,6 +1632,12 @@ fn resume_before_membership_checks_the_upstream_without_losing_user_edits() {
             "refs/heads/other",
         ],
     );
+    let include = "includeIf.onbranch:release.path";
+    git(&f.bare, &["config", include, "release.config"]);
+    assert!(f.store.resume_worktree_add(&id, &cancel, |_| {}).is_err());
+    assert_eq!(catalog, f.registry());
+    assert_eq!(f.pending().len(), 1);
+    git(&f.bare, &["config", "--unset", include]);
     f.store.resume_worktree_add(&id, &cancel, |_| {}).unwrap();
     assert!(f.pending().is_empty());
     assert_eq!(fs::read(checkout.join("notes")).unwrap(), b"keep");
@@ -1691,6 +1702,8 @@ fn a_local_branch_without_an_upstream_needs_explicit_preservation_when_origin_ma
     let old = git(&f.bare, &["rev-parse", "main"]);
     let config = fs::read(f.bare.join("config")).unwrap();
     let before = f.registry();
+    // Equal tips are not evidence of tracking either.
+    assert!(f.store.review_worktree_add(&f.id, "api", "main").is_err());
     git(&f.seed, &["commit", "--allow-empty", "-qm", "remote only"]);
     git(&f.bare, &["fetch", "origin"]);
     assert!(f.store.review_worktree_add(&f.id, "api", "main").is_err());
@@ -1824,6 +1837,39 @@ fn cli_parity_origin_add_rechecks_tracking_before_creating_a_branch() {
 }
 
 #[test]
+fn add_refuses_a_conditional_include_introduced_during_branch_preparation() {
+    let f = Setup::new();
+    f.origin_branch("review");
+    let branch = f.review("review");
+    let before = f.registry();
+    let refs = git(&f.bare, &["show-ref"]);
+    let result = f
+        .store
+        .confirm_worktree_add(branch, &AtomicBool::new(false), |phase| {
+            if phase == "Preparing branch" {
+                // Inactive on the bare HEAD, active in the proposed checkout.
+                git(
+                    &f.bare,
+                    &[
+                        "config",
+                        "includeIf.onbranch:review.path",
+                        "worktree.config",
+                    ],
+                );
+            }
+        });
+    assert!(result.is_err());
+    assert_eq!(git(&f.bare, &["show-ref"]), refs);
+    assert!(
+        !command(&f.bare, &["config", "--get", "branch.review.remote"])
+            .status
+            .success()
+    );
+    assert!(!f.workspace.join("api").exists());
+    assert_eq!(f.registry(), before);
+}
+
+#[test]
 fn cli_parity_local_add_rejects_multiple_merge_targets() {
     let f = Setup::new();
     f.origin_branch("other");
@@ -1901,6 +1947,45 @@ fn add_rechecks_case_aliases_even_when_packed_heads_have_the_same_tip() {
     } else {
         f.confirm(review);
     }
+}
+
+#[test]
+fn case_distinct_tags_alone_require_safe_ref_storage() {
+    let f = Setup::new();
+    let old = git(&f.seed, &["rev-parse", "HEAD"]);
+    git(&f.seed, &["commit", "--allow-empty", "-qm", "new release"]);
+    let new = git(&f.seed, &["rev-parse", "HEAD"]);
+    fs::write(
+        f.seed.join(".git/packed-refs"),
+        format!(
+            "# pack-refs with: peeled fully-peeled sorted\n{old} refs/tags/V1\n{new} refs/tags/v1\n"
+        ),
+    )
+    .unwrap();
+    let insensitive = f.bare.with_file_name("API.git").is_dir();
+    let review = f.store.review_clone(&f.seed, "tagged").unwrap();
+    let bare = f.bare.with_file_name("tagged.git");
+    let clone = f
+        .store
+        .confirm_clone(review, &AtomicBool::new(false), |_| {});
+    if insensitive
+        && !command(
+            &f.root,
+            &["init", "--bare", "--ref-format=reftable", "probe.git"],
+        )
+        .status
+        .success()
+    {
+        assert!(clone.unwrap_err().to_string().contains("reftable"));
+        assert!(!bare.exists());
+        return;
+    }
+    clone.unwrap();
+    if insensitive {
+        assert_eq!(git(&bare, &["rev-parse", "--show-ref-format"]), "reftable");
+    }
+    assert_eq!(git(&bare, &["rev-parse", "refs/tags/V1"]), old);
+    assert_eq!(git(&bare, &["rev-parse", "refs/tags/v1"]), new);
 }
 
 #[test]

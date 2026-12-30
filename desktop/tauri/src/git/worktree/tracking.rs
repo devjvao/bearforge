@@ -46,9 +46,9 @@ impl Git {
         cmd.arg("-C").arg(bare).args([
             "config",
             "--null",
-            "--includes",
+            "--no-includes",
             "--get-regexp",
-            r"^(remote\.origin\.fetch|branch\..*\.(remote|merge))$",
+            r"^(include\.path|includeif\..*\.path|remote\.origin\.fetch|branch\..*\.(remote|merge))$",
         ]);
         let result = Self::read_command_output_cancellable(cmd, "config", cancel)?;
         if !matches!(result.status.code(), Some(0 | 1)) {
@@ -61,6 +61,11 @@ impl Git {
         for entry in result.stdout.split(|b| *b == 0).filter(|v| !v.is_empty()) {
             let mut parts = entry.splitn(2, |b| *b == b'\n');
             let name = parts.next().unwrap_or_default();
+            // A new include can be inactive on the bare HEAD and supply a
+            // different upstream as soon as the reviewed branch is attached.
+            if name.starts_with(b"include") {
+                return Err("Git config includes prevent verifying the branch's upstream. Review those settings before adding a worktree.".into());
+            }
             let (seen, expected) = if name == b"remote.origin.fetch" {
                 (&mut fetch, FETCH_HEADS)
             } else if name == remote_key.as_bytes() {
