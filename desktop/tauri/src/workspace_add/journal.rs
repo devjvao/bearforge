@@ -199,6 +199,15 @@ impl Record {
             || s.branch.is_empty()
             || s.branch.chars().any(char::is_control)
             || p.origin.is_empty()
+            || p.tracking.as_ref().is_some_and(|t| {
+                !t.valid()
+                    || s.offline
+                    || (s.branch_source == super::BranchSource::Origin
+                        && t.previous != s.previous_commit)
+            })
+            || (s.previous_commit.is_some()
+                && (s.branch_source != super::BranchSource::Origin || p.tracking.is_none()))
+            || (s.offline && s.branch_source != super::BranchSource::Local)
             || p.grant.as_ref().is_some_and(|g| {
                 s.branch_source != super::BranchSource::Origin
                     || !valid_uuid(&g.connection_id)
@@ -292,9 +301,37 @@ impl Record {
             destination: s.destination.clone(),
             detail: detail.to_owned(),
             can_resume: true,
+            can_archive: true,
             registered: registry.and_then(|registry| self.registration(registry)),
         }
     }
+}
+
+pub(crate) fn archive_entries(
+    pending: &BoundPending<'_>,
+    filename: &str,
+    id: &str,
+    registry: &Registry,
+) -> Result<Vec<crate::operation_archive::ArchiveEntry>, WorkspaceError> {
+    let record = pending.read_record::<Record>(filename)?.validate(id)?;
+    let registered = record.registration(registry).ok_or_else(stale)?;
+    let s = record.plan.summary;
+    let root = storage::open_directory(&s.workspace_folder).map_err(storage_error)?;
+    if root.identity != record.plan.workspace_identity {
+        return Err(stale());
+    }
+    let staging = match record.phase {
+        Phase::Reserved { reservation } => Some(reservation.name),
+        _ => None,
+    };
+    Ok(vec![crate::operation_archive::ArchiveEntry::observe(
+        &root,
+        s.repository_id,
+        Some(s.branch),
+        s.destination,
+        staging,
+        registered,
+    )?])
 }
 
 pub(crate) fn pending_advisory_checkout(
@@ -364,6 +401,7 @@ pub(super) fn list(data: &Path) -> Result<Vec<WorktreeAddOperation>, WorkspaceEr
                     destination: PathBuf::new(),
                     detail: error.to_string(),
                     can_resume: false,
+                    can_archive: false,
                     registered: None,
                 },
             },

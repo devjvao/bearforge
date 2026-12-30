@@ -264,11 +264,7 @@ impl WorkspaceStore {
         if cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return Err(conflict("Repository discovery was canceled."));
         }
-        let rows = candidates(found, &registry, &connection)?;
-        Ok(Discovery {
-            connection_id: connection_id.to_owned(),
-            rows,
-        })
+        Discovery::from_provider(&connection, &registry, found)
     }
 
     pub fn review_import(
@@ -332,6 +328,19 @@ impl WorkspaceStore {
     }
 }
 
+impl Discovery {
+    pub(crate) fn from_provider(
+        connection: &Connection,
+        registry: &Registry,
+        found: Vec<DiscoveredRepository>,
+    ) -> Result<Self, WorkspaceError> {
+        Ok(Self {
+            connection_id: connection.id.clone(),
+            rows: candidates(found, registry, connection)?,
+        })
+    }
+}
+
 fn candidates(
     found: Vec<DiscoveredRepository>,
     registry: &Registry,
@@ -349,15 +358,52 @@ fn candidates(
         let disabled_reason = check_origin(connection, &registered, &repo.clone_url)
             .err()
             .map(|error| error.to_string());
+        let repository_id = if connection.provider == crate::connections::Provider::BitbucketServer
+        {
+            // Data Center slugs are unique within a project. Keep existing
+            // registrations untouched and offer an editable, portable flat ID.
+            let normalized: String = repo
+                .full_name
+                .chars()
+                .map(|c| match c {
+                    'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' => c.to_ascii_lowercase(),
+                    _ => '-',
+                })
+                .collect();
+            let name = normalized.trim_matches(['.', '-', '_']);
+            if valid_repository_id(name) {
+                name.to_owned()
+            } else {
+                // The server discovery ID is an unsigned integer.
+                format!("repo-{}", repo.id)
+            }
+        } else {
+            repo.name.to_ascii_lowercase()
+        };
         rows.push(ImportCandidate {
             id: repo.id,
             full_name: repo.full_name,
-            repository_id: repo.name.to_ascii_lowercase(),
+            repository_id,
             clone_url: repo.clone_url,
             disabled_reason,
         });
     }
     rows.sort_by(|a, b| a.full_name.cmp(&b.full_name));
+    if connection.provider == crate::connections::Provider::BitbucketServer {
+        // Different project/slug pairs may still normalize to the same ID.
+        // Allocate in display order so API pagination cannot change the names.
+        let mut used: HashSet<_> = registry.repository_ids().cloned().collect();
+        for row in rows.iter_mut().filter(|row| row.disabled_reason.is_none()) {
+            let base = row.repository_id.clone();
+            let mut index = 2;
+            while !used.insert(row.repository_id.clone()) {
+                let suffix = format!("-{index}");
+                let end = base.len().min(64 - suffix.len());
+                row.repository_id = format!("{}{suffix}", &base[..end]);
+                index += 1;
+            }
+        }
+    }
     Ok(rows)
 }
 
@@ -587,5 +633,57 @@ mod tests {
             1,
             "scan once for the entire confirmation"
         );
+    }
+
+    #[test]
+    fn cli_parity_data_center_projects_keep_distinct_default_ids() {
+        let c = Connection {
+            id: uuid::Uuid::new_v4().to_string(),
+            provider: Provider::BitbucketServer,
+            installation: "https://dc.example:8443/stash".into(),
+            username: "example".into(),
+            workspace: "".into(),
+            name: "DC".into(),
+            account: "example".into(),
+            git_repositories: vec![],
+        };
+        let found = ["TEST", "OPS"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, project)| DiscoveredRepository {
+                id: (i + 1).to_string(),
+                name: "Service1".into(),
+                full_name: format!("{project}/Service1"),
+                clone_url: format!(
+                    "{}/scm/{}/Service1.git",
+                    c.installation,
+                    project.to_lowercase()
+                ),
+            })
+            .collect();
+        let rows = candidates(found, &Registry::default(), &c).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.disabled_reason.is_none()));
+        assert_eq!(rows[0].repository_id, "ops-service1");
+        assert_eq!(rows[1].repository_id, "test-service1");
+
+        let found = [
+            "OPS-TEAM/Service1",
+            "OPS/Team-Service1",
+            "OPS/TEAM-SERVICE1",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, full_name)| DiscoveredRepository {
+            id: (i + 1).to_string(),
+            name: full_name.split_once('/').unwrap().1.into(),
+            full_name: full_name.into(),
+            clone_url: format!("{}/scm/{full_name}.git", c.installation),
+        })
+        .collect();
+        let rows = candidates(found, &Registry::default(), &c).unwrap();
+        let names: HashSet<_> = rows.iter().map(|r| r.repository_id.as_str()).collect();
+        assert!(names.iter().all(|id| valid_repository_id(id)));
+        assert_eq!(names.len(), 3);
     }
 }

@@ -161,6 +161,27 @@ test('closing a review suppresses stale errors and later results from another wo
   ]);
 });
 
+test('a missing Git link has a separate release review and requires checking for a moved checkout', async () => {
+  assert.ok(canReviewMissingCheckout({ issue: { asset:'checkout', kind:'invalid_git' } }));
+  const applied = [];
+  const base = { workspaceId:'saved', repositoryId:'api' };
+  const session = createDriftRecoverySession(async (command, args) => {
+    if (command === 'begin_recovery_review') return 'request';
+    if (command === 'review_missing_checkout') return {...base, canReviewRelease:true, canConfirm:false};
+    assert.equal(command, 'review_checkout_release');
+    assert.deepEqual(args, {...base, requestId:'request'});
+    return {...base, token:'release', canConfirm:true, retainedPath:'/saved/git/metadata'};
+  }, () => {}, async (review, kind) => applied.push([review.token, kind]));
+  await session.recreate('saved', 'api');
+  await session.confirm();
+  await session.reviewRelease();
+  await session.confirm();
+  assert.deepEqual(applied, []);
+  session.acknowledgeMissing(true);
+  await session.confirm();
+  assert.deepEqual(applied, [['release', 'release']]);
+});
+
 test('a ready recovery review submits its token only once', async () => {
   const pending = Promise.withResolvers();
   const applied = [];

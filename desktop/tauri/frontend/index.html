@@ -373,7 +373,8 @@
                 <div id="add-repository-options"></div>
               </fieldset>
               <div id="add-branches" class="add-branches"></div>
-              <p id="add-branch-hint" class="subtle" hidden>If a branch is missing locally and on origin, Bearforge creates it from the bare repository’s current commit (HEAD).</p>
+              <label class="add-local-choice"><input id="add-local-only" type="checkbox"> Local branches only (offline)</label>
+              <p id="add-branch-hint" class="subtle" hidden>By default, Bearforge checks origin and reviews any fast-forward. A branch missing locally and on origin starts at the bare repository’s current commit (HEAD). Offline mode keeps an existing local branch as it is.</p>
             </div>
             <p id="add-catalog-status" role="status" class="subtle" hidden></p>
             <dl id="add-summary" class="operation-summary" hidden>
@@ -501,8 +502,9 @@
       </dialog>
       <dialog id="abandon-dialog" aria-labelledby="abandon-title">
         <h2 id="abandon-title">Abandon this clone?</h2>
-        <p>Bearforge will retire the operation record. All files and catalog entries will be preserved.</p>
-        <dl id="abandon-paths" class="operation-summary"></dl>
+        <p id="abandon-description">Bearforge will retire the operation record. All files and catalog entries will be preserved.</p>
+        <p id="abandon-status" role="status"></p>
+        <dl id="abandon-paths" class="operation-summary" tabindex="0"></dl>
         <div class="dialog-actions"><button type="button" id="cancel-abandon" class="button" autofocus>Cancel</button><button type="button" id="confirm-abandon" class="button button-primary">Abandon clone</button></div>
       </dialog>
       <dialog id="clone-dialog" aria-labelledby="clone-title">
@@ -541,6 +543,11 @@
             <div><dt>Source</dt><dd id="clone-review-source" class="mono"></dd></div>
             <div><dt>Bare destination</dt><dd id="clone-review-destination" class="mono"></dd></div>
           </dl>
+          <div id="rebuild-confirmation" hidden>
+            <p class="notice">A new clone cannot recover local commits, private refs or external worktrees. Restore the original folder or a backup if you need them.</p>
+            <label><input type="checkbox" id="rebuild-checked"> I checked for external worktrees and understand that the original folder will no longer be registered.</label>
+          </div>
+          <p id="clone-review-status" role="status" hidden></p>
           <p id="clone-form-error" class="notice" role="alert" hidden></p>
           <div class="dialog-actions">
             <button id="cancel-clone" class="button" type="button">Cancel</button>

@@ -198,8 +198,8 @@ pub(super) fn collect_pages(
                 .map(|s| validate_next(provider, &first, &url, s))
                 .transpose()?,
             Provider::BitbucketCloud => {
-                cloud_number(&v, "page", 1)?;
-                cloud_number(&v, "pagelen", 1)?;
+                let page = cloud_number(&v, "page", 1)?;
+                let length = cloud_number(&v, "pagelen", 1)?;
                 if let Some(size) = cloud_number(&v, "size", 0)? {
                     cloud_size = Some(size);
                 }
@@ -209,6 +209,14 @@ pub(super) fn collect_pages(
                         // page. An earlier size may be outgrown as the collection changes.
                         if cloud_size.is_some_and(|size| size > total as u64) {
                             return Err(INVALID.into());
+                        }
+                        // Repeated raw rows can satisfy the total while the last
+                        // page's own position proves that more rows are due.
+                        if let (Some(size), Some(page), Some(length)) = (cloud_size, page, length) {
+                            let offset = (page - 1).checked_mul(length).ok_or(INVALID)?;
+                            if size.saturating_sub(offset) > entries.len() as u64 {
+                                return Err(INVALID.into());
+                            }
                         }
                         None
                     }

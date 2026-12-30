@@ -200,6 +200,7 @@ fn resuming_a_new_local_branch_uses_its_created_tip_with_origin_offline() {
 fn an_unborn_local_head_refuses_creation_without_writing_refs_or_a_worktree() {
     let f = Setup::new();
     git(&f.bare, &["update-ref", "-d", "refs/heads/main"]);
+    let before = git(&f.bare, &["show-ref"]);
     let registry = f.registry();
     assert!(
         f.store
@@ -207,7 +208,7 @@ fn an_unborn_local_head_refuses_creation_without_writing_refs_or_a_worktree() {
             .is_err()
     );
     assert_eq!(f.registry(), registry);
-    assert!(git(&f.bare, &["for-each-ref", "--format=%(refname)"]).is_empty());
+    assert_eq!(git(&f.bare, &["show-ref"]), before);
     assert!(f.pending().is_empty());
     assert!(!f.workspace.join("api").exists());
 }

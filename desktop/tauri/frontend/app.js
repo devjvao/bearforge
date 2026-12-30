@@ -16,7 +16,7 @@ import { createAdvisorySession } from './advisory-session.mjs';
 import { bindAdvisoryView } from './advisory-view.mjs';
 import { createDriftRecoverySession } from './drift-recovery-session.mjs';
 import { backupGuidance, bindDriftRecoveryView, canLocateOriginal, canReviewMissingCheckout, canReviewRegistryBackup } from './drift-recovery-view.mjs';
-import { loadRepositoryLibrary, setRecoveryBackupOpener, setRepositoryRegistryAvailabilityListener, setRepositoryStorageIssue, setRepositoryWorkspaceOpener } from './repository-library.mjs';
+import { loadRepositoryLibrary, setRecoveryBackupOpener, setRepositoryRebuildOpener, setRepositoryRegistryAvailabilityListener, setRepositoryStorageIssue, setRepositoryWorkspaceOpener } from './repository-library.mjs';
 import { createWorkspaceSession, displayFolder, messageFor, needsAttention, pathIssueSummary, pathIssueTitle, workspaceLibrary } from './workspace-session.mjs';
 
 const elements = Object.fromEntries([...document.querySelectorAll('[id]')].map(element => [element.id, element]));
@@ -95,7 +95,10 @@ const repairs = createOperationSession('repair', invoke, render, async (workspac
     if (preferredWorktree?.workspaceId === workspaceId) preferredWorktree = undefined;
     session.forgetWorkspace(workspaceId);
   } else if (session.state.workspace?.id === workspaceId) {
-    if (succeeded && repositoryId && generation === selectionGeneration) {
+    if (kind === 'release' && succeeded) {
+      advisoryScan.invalidateScope('workspace', workspaceId);
+      preferredWorktree = undefined;
+    } else if (succeeded && repositoryId && generation === selectionGeneration) {
       preferredWorktree = { workspaceId, repositoryId, generation };
     }
     checkingWorkspace = session.refresh();
@@ -242,7 +245,7 @@ function recoveryFocusTargets(target, succeeded) {
       .find(button => button.dataset.workspace === target.workspaceId);
     return [card, heading];
   }
-  if (target?.kind === 'recreate' && visibleView === 'detail' &&
+  if (['recreate', 'release'].includes(target?.kind) && visibleView === 'detail' &&
       session.state.workspace?.id === target.workspaceId && !session.state.loading) {
     const row = [...elements['repository-rows'].rows]
       .find(item => item.dataset.repository === target.repositoryId);
@@ -763,6 +766,9 @@ setRepositoryWorkspaceOpener((workspaceId, repositoryId) => {
   void openWorkspace(workspaceId, repositoryId);
 });
 setRecoveryBackupOpener(openBackupReview);
+setRepositoryRebuildOpener(id => {
+  if (!recovery.active()) void clones.rebuild(id);
+});
 
 for (const name of ['repositories', 'connections', 'settings']) {
   elements['show-' + name].addEventListener('click', () => navigate(name));

@@ -21,6 +21,7 @@ let pendingCatalogFocus;
 let onRegistryAvailabilityChange;
 let openWorkspace;
 let openBackup;
+let openRebuild;
 const filter = document.getElementById('repository-filter');
 const by = id => document.getElementById(id);
 const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
@@ -64,6 +65,15 @@ function repositoryRow(entry, connections) {
       backup.textContent = 'Review bare backup';
       backup.addEventListener('click', () => openBackup?.('repository', entry.id));
       row.append(backup);
+      if (!entry.previousIssue && entry.issue.asset === 'bare' && entry.issue.kind === 'missing' && entry.workspaceCount === 0) {
+        const rebuild = document.createElement('button');
+        rebuild.type = 'button';
+        rebuild.className = 'button';
+        rebuild.dataset.rebuild = entry.id;
+        rebuild.textContent = 'Review rebuild';
+        rebuild.addEventListener('click', () => openRebuild?.(entry.id));
+        row.append(rebuild);
+      }
     }
   }
   return row;
@@ -98,7 +108,7 @@ function catalogAction(element) {
   if (pendingCatalogFocus?.fallback === element) return pendingCatalogFocus.action;
   const repositoryId = element?.closest('.catalog-row')?.dataset.repositoryId;
   if (!repositoryId) return;
-  const kind = ['workspaceId', 'reassign', 'reviewBackup'].find(key => element.dataset[key]);
+  const kind = ['workspaceId', 'reassign', 'reviewBackup', 'rebuild'].find(key => element.dataset[key]);
   if (kind) return {repositoryId, kind, id:element.dataset[kind]};
 }
 
@@ -155,6 +165,10 @@ export function setRepositoryRegistryAvailabilityListener(listener) {
 
 export function setRecoveryBackupOpener(open) {
   openBackup = open;
+}
+
+export function setRepositoryRebuildOpener(open) {
+  openRebuild = open;
 }
 
 storageBackup.addEventListener('click', () => openBackup?.('storage'));

@@ -30,6 +30,7 @@ fn reassigned_private_repository_can_fetch_and_attach_a_remote_only_branch() {
 struct Catalog {
     _tmp: tempfile::TempDir,
     store: WorkspaceStore,
+    bare: std::path::PathBuf,
     accounts: ConnectionStore,
     old: Connection,
     new: Connection,
@@ -39,8 +40,20 @@ impl Catalog {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let store = WorkspaceStore::new(root.clone());
-        let accounts = ConnectionStore::new(&root);
+        let data = root.join("data");
+        let store = WorkspaceStore::new(data.clone());
+        let storage = root.join("bare");
+        fs::create_dir(&storage).unwrap();
+        store
+            .confirm_bare_storage(store.review_bare_storage(&storage).unwrap())
+            .unwrap();
+        let bare = storage.join("api.git");
+        git(
+            &storage,
+            &["init", "-q", "--bare", "--template=", "api.git"],
+        );
+        git(&bare, &["remote", "add", "origin", URL]);
+        let accounts = ConnectionStore::new(&data);
         let old = github();
         let mut new = github();
         new.name = "Replacement".into();
@@ -55,16 +68,17 @@ impl Catalog {
         );
         accounts.publish(&db).unwrap();
         drop(lock);
-        let mut catalog = Registry::default();
+        let mut catalog = Registry::read(&data).unwrap();
         catalog.register_repository(
             "api".into(),
             URL.into(),
-            storage::open_directory(&root).unwrap().identity,
+            storage::open_directory(&bare).unwrap().identity,
             Some(old.id.clone()),
         );
-        catalog.publish(&root, || Ok(())).unwrap();
+        catalog.publish(&data, || Ok(())).unwrap();
         Self {
             _tmp: tmp,
+            bare,
             store,
             accounts,
             old,
@@ -179,4 +193,98 @@ fn failed_catalog_publication_preserves_the_prior_association_and_grant() {
     );
     assert_eq!(fs::read(path).unwrap(), before);
     assert_eq!(f.accounts.binding_for(&f.new.id, URL).unwrap(), binding);
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    use std::process::Command;
+    let mut cmd = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    let output = cmd
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn cli_parity_reassignment_checks_the_actual_first_origin_before_access() {
+    let f = Catalog::new();
+    f.accounts
+        .authorize_git_with(&f.new.id, URL, |_| Ok(()))
+        .unwrap();
+    let review = f.store.repository_reassignment_options("api").unwrap();
+    let other = "https://forge.example/enterprise/team/other.git";
+    git(&f.bare, &["remote", "set-url", "origin", other]);
+    git(&f.bare, &["config", "--add", "remote.origin.url", URL]);
+    assert_eq!(git(&f.bare, &["remote", "get-url", "origin"]), other);
+    let mut checked = false;
+    let result = f.store.reassign_repository_with(
+        "api",
+        &review.previous_connection_id,
+        &review.origin,
+        &f.new.id,
+        |_, _| {
+            checked = true;
+            Ok(())
+        },
+    );
+    let saved = Registry::read(f.store.data_dir()).unwrap();
+    assert!(
+        !checked && result.is_err(),
+        "checked access={checked}, reassignment={result:?}"
+    );
+    assert_eq!(
+        saved.repository_connection_id("api"),
+        Some(f.old.id.as_str())
+    );
+    assert!(f.store.repository_reassignment_options("api").is_err());
+}
+
+#[test]
+fn changed_origin_during_verification_stops_catalog_publication() {
+    let f = Catalog::new();
+    f.accounts
+        .authorize_git_with(&f.new.id, URL, |_| Ok(()))
+        .unwrap();
+    let before = fs::read(f.store.data_dir().join("state.json")).unwrap();
+    let result = f
+        .store
+        .reassign_repository_with("api", &f.old.id, URL, &f.new.id, |_, _| {
+            git(
+                &f.bare,
+                &[
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "https://forge.example/enterprise/team/other.git",
+                ],
+            );
+            Ok(())
+        });
+    assert!(result.is_err());
+    assert_eq!(
+        fs::read(f.store.data_dir().join("state.json")).unwrap(),
+        before
+    );
 }

@@ -1,11 +1,12 @@
 import { displayFolder, displayPathMessage } from './workspace-session.mjs';
 
 const unavailableKinds = new Set(['missing', 'replaced', 'inaccessible']);
-const missingCheckoutKinds = new Set(['missing', 'stale_registration', 'registration_unverified']);
+const missingCheckoutKinds = new Set(['missing', 'stale_registration', 'registration_unverified', 'invalid_git']);
 const reviewText = {
   locate: { title: 'Locate original workspace', loading: 'Choose the original workspace folder.', confirm: 'Use original folder' },
   backup: { title: 'Review recovery backup', loading: 'Choose a backup to inspect.' },
   recreate: { title: 'Recreate missing checkout review', loading: 'Checking the saved checkout and local Git state…', confirm: 'Recreate checkout' },
+  release: { title: 'Release this checkout?', loading: 'Checking the registration, index and private Git history…', confirm: 'Release checkout' },
   remove: { title: 'Remove workspace from Bearforge?', loading: 'Checking the workspace folder and registered repositories…', confirm: 'Remove workspace' },
   deleteFolder: { title: 'Delete the workspace folder?', loading: 'Checking files, worktrees and local history…', confirm: 'Delete folder and contents' },
 };
@@ -132,6 +133,24 @@ function renderCheckout(body, review) {
   const blockers = [...(review.blockers ?? [])];
   if (review.confirmationUnavailable) blockers.push(review.confirmationUnavailable);
   appendNotes(body, 'Review blockers', blockers);
+}
+
+function renderRelease(body, review, acknowledge) {
+  body.append(element('p', 'If you moved the checkout, cancel and restore it to the saved path. Releasing it will invalidate its old Git link.', 'notice'));
+  appendFacts(body, [
+    ['Repository', review.repositoryId], ['Saved checkout', path(review.savedPath)],
+    ['Branch kept', review.expectedBranch], ['Commit', review.expectedHead],
+    ['Registration retained at', path(review.retainedPath)],
+  ]);
+  body.append(element('p', 'Bearforge will remove this workspace member and free its branch for Add worktree. ' +
+    (review.residualFiles ? 'Existing files stay in place. Move them to a safe location before reusing the folder.' : 'The missing checkout will stay absent.')));
+  const label = element('label');
+  const check = element('input');
+  check.type = 'checkbox';
+  check.id = 'checked-missing-checkout';
+  check.addEventListener('change', () => acknowledge(check.checked));
+  label.append(check, ' I checked for a moved checkout and will no longer use its old Git link.');
+  body.append(label);
 }
 
 function renderRemoval(body, review, changeMode) {
@@ -270,7 +289,7 @@ export function bindDriftRecoveryView(elements, session, operation = {}) {
     facts.hidden = !review;
     by('close').disabled = !!applying;
     by('confirm').hidden = backup || review?.canConfirm !== true || !review.token;
-    by('confirm').disabled = !!applying || session.canApply?.() === false;
+    by('confirm').disabled = !!applying || session.canApply?.() === false || (target.kind === 'release' && !session.state.checkedMissing);
     by('confirm').textContent = text.confirm ?? '';
     by('confirm').className = deleting ? 'button button-delete' : 'button button-primary';
     by('pause').textContent = removing ? 'Pause removal' : 'Pause repair';
@@ -283,6 +302,7 @@ export function bindDriftRecoveryView(elements, session, operation = {}) {
       if (review) {
         if (backup) renderBackup(facts, review);
         else if (locating) renderLocate(facts, review);
+        else if (target.kind === 'release') renderRelease(facts, review, session.acknowledgeMissing);
         else if (removing) changeMode = renderRemoval(facts, review, () => {
           by('close').focus();
           void session.changeRemovalMode();
@@ -291,6 +311,16 @@ export function bindDriftRecoveryView(elements, session, operation = {}) {
         appendNotes(facts, 'What survives', review.preserves);
         appendNotes(facts, 'What a replacement cannot recover', review.cannotRecover);
         appendNotes(facts, 'Restore guidance', review.guidance);
+        if (target.kind === 'recreate' && review.canReviewRelease) {
+          changeMode = element('button', 'Review releasing this checkout…', 'button');
+          changeMode.id = 'review-checkout-release';
+          changeMode.type = 'button';
+          changeMode.addEventListener('click', () => {
+            by('close').focus();
+            void session.reviewRelease();
+          });
+          facts.append(changeMode);
+        }
       }
       shownReview = review;
     }

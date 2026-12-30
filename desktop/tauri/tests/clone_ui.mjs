@@ -2,6 +2,27 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createCloneSession } from '../frontend/clone-session.mjs';
 
+test('a rebuild uses only the native saved origin and awaits explicit confirmation even for HTTPS', async () => {
+  const calls = [];
+  const session = createCloneSession(async (command, args) => {
+    calls.push([command, args]);
+    if (command === 'review_repository_rebuild') return {token:'review',repositoryId:'api',rebuild:true,sourceKind:'remote',source:'https://example.test/api.git'};
+    if (command === 'confirm_repository_clone') return null;
+    if (command === 'list_clone_operations') return [];
+    if (command === 'get_operation_progress') return '';
+    throw Error(command);
+  });
+  await session.rebuild('api');
+  assert.equal(session.state.form, 'review');
+  await session.confirm();
+  assert.deepEqual(calls, [['review_repository_rebuild', {repositoryId:'api'}]]);
+  session.acknowledgeRebuild(true);
+  await session.confirm();
+  assert.equal(calls[1][0], 'confirm_repository_clone');
+  assert.equal(calls[1][1].token, 'review');
+  assert.equal(session.state.form, 'closed');
+});
+
 const review = { token: 'review1', repositoryId: 'api', sourceKind: 'remote', source: 'git@github.com:org/api.git', destination: 'D:/bare/api.git' };
 const op = { id: 'op1', repositoryId: 'api', source: review.source, destination: review.destination, detail: 'Clone interrupted', canResume: true };
 function deferred() {

@@ -105,6 +105,16 @@ impl WorkspaceStore {
         entries: &[WorktreeAddBatchSelection],
         cancel: &AtomicBool,
     ) -> Result<WorktreeAddBatchReview, WorkspaceError> {
+        self.review_worktree_add_batch_with_mode(workspace_id, entries, false, cancel)
+    }
+
+    pub fn review_worktree_add_batch_with_mode(
+        &self,
+        workspace_id: &str,
+        entries: &[WorktreeAddBatchSelection],
+        offline: bool,
+        cancel: &AtomicBool,
+    ) -> Result<WorktreeAddBatchReview, WorkspaceError> {
         check_cancel(cancel)?;
         if entries.len() < 2 {
             return Err(conflict(
@@ -140,7 +150,11 @@ impl WorkspaceStore {
                 ReviewChecks {
                     expected: None,
                     cancel,
-                    origin: OriginReview::Advertise,
+                    origin: if offline {
+                        OriginReview::Offline
+                    } else {
+                        OriginReview::Advertise
+                    },
                 },
             )
             .map_err(|error| error.with_context(&entry.repository_id))?;

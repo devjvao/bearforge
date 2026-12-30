@@ -14,6 +14,7 @@ use crate::{WorkspaceError, state::valid_uuid, storage};
 pub enum RecoveryOperationKind {
     Relocate,
     Recreate,
+    Release,
     Remove,
 }
 
@@ -22,6 +23,7 @@ impl RecoveryOperationKind {
         match self {
             Self::Relocate => "relocate-",
             Self::Recreate => "recreate-",
+            Self::Release => "release-",
             Self::Remove => "remove-",
         }
     }
@@ -50,6 +52,7 @@ pub(crate) fn operation_filename(filename: &str) -> bool {
     [
         RecoveryOperationKind::Relocate,
         RecoveryOperationKind::Recreate,
+        RecoveryOperationKind::Release,
         RecoveryOperationKind::Remove,
     ]
     .into_iter()
@@ -57,8 +60,12 @@ pub(crate) fn operation_filename(filename: &str) -> bool {
 }
 
 pub(crate) fn fingerprint(bytes: &[u8]) -> String {
+    digest_hex(&Sha256::digest(bytes))
+}
+
+pub(crate) fn digest_hex(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
+    for byte in bytes {
         write!(&mut output, "{byte:02x}").expect("writing to a string cannot fail");
     }
     output

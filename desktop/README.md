@@ -63,6 +63,8 @@ Provider API access supports discovery and pull-request inspection. Clone can us
 
 If you remove the connection used by a managed repository, open **Repositories** and choose **Reassign connection** on that repository. Select an account for the same installation. If the account needs a Git grant for the displayed HTTPS URL, choose **Authorize Git access**. Choose **Verify and reassign** to check access and save the new connection.
 
+Bearforge verifies the registered bare folder and its single saved `origin` before checking access and again before saving the account. If the URL changed or Git reports multiple URLs, check the repository and restore its original configuration before retrying.
+
 ## Clone a repository
 
 Open **Repositories → Clone repository**. **Remote URL** accepts an HTTPS URL such as `https://github.com/owner/api.git`, an SSH address such as `git@github.com:owner/api.git`, or an SSH URL such as `ssh://git@host.example:2222/team/api.git`. Check the suggested repository ID and the absolute destination, such as `D:\Bearforge\repositories\api.git`. For HTTPS, select **Clone**. Bearforge contacts the host and registers the verified bare clone with the pasted URL as its `origin`.
@@ -73,13 +75,17 @@ SSH uses an existing key or agent and a host key already trusted by OpenSSH. Rev
 
 Choose **Local folder** for an offline repository or one with unpublished commits. Select the root of a working tree or a bare repository. The new bare clone has the selected folder as its `origin` and contains committed Git history. Working files and uncommitted edits stay in the original checkout. For future operations against the upstream server, choose its URL.
 
+Clone and Import create only the advertised default branch locally. For example, if the default is `trunk`, the bare repository’s `HEAD` points to `refs/heads/trunk` and that branch tracks `origin/trunk`. All advertised branches are available under `refs/remotes/origin/`, along with `origin/HEAD` when that name is free. The clone includes tags, even those reachable only from another branch. An empty repository has no local branches yet. A nonempty origin with no usable default needs its `HEAD` corrected before retrying.
+
+On a case-insensitive drive, names such as `Feature` and `feature` can otherwise share a ref file. For a new clone with conflicting spellings, Bearforge uses Git’s reftable backend and verifies the exact names and commits. If Git lacks reftable support, update Git or use compatible storage. Existing repositories keep their branches and storage format. Add refuses ambiguous refs in those repositories. Folder deletion and release of a missing checkout require verifiable private Git history and are unavailable for reftable repositories.
+
 If Git refuses a remote URL or denies access and leaves an empty stage, open **Clone repository** again to correct the URL or use SSH.
 
 To stop an active clone, choose **Pause clone**. After a pause or interruption, open **Settings → Operations and recovery**. **Resume clone** checks the recorded operation and completes any remaining work. If publication already succeeded, Bearforge verifies the clone before finishing registration. An occupied destination is preserved. Bearforge checks the 2 MiB catalog limit before starting a clone. If an older version paused at that limit, choose **Resume clone**. Bearforge reports the path of any repository or staging data it preserves and releases the operation so you can continue using the app.
 
 To release a paused standalone clone so you can start another operation, choose **Abandon** in recovery. Review the source, destination, and staging paths before confirming. Bearforge clears the pending operation, keeps any files and existing catalog entries, and reports the paths it kept.
 
-Windows is the verified desktop platform for this workflow. On Linux or macOS, an abrupt app exit during the Git transfer can leave a hidden staging folder in bare storage. Recovery uses a fresh folder if the previous Git process may still be writing.
+If an interrupted transfer left files in staging, Resume preserves the old folder and retries in a fresh one. On Linux and macOS, this also applies when the previous Git process may still be writing.
 
 ## Import several repositories
 
@@ -88,15 +94,22 @@ Windows is the verified desktop platform for this workflow. On Linux or macOS, a
 3. Select **Review selection** to see each repository and its absolute bare destination. **Back** keeps the search, selections, and local IDs so you can resolve destination conflicts and review again. If the selection exceeds the import size limit, uncheck some repositories and review again. Your search and selections stay available. Closing Import or switching connections stops further discovery pages. Choosing another connection starts a new selection.
 4. Confirm with **Clone … repositories** to save Git access for each reviewed repository as its import begins. These grants remain on the connection after the import, including when a later Git transfer fails. You can retry a failed transfer from **Clone repository** using the grant for its exact HTTPS URL. To remove a grant, use **Connections → Git access → Revoke**. Bearforge reports the outcome for each clone. Completed repositories appear in the library, including when another clone in the batch fails.
 
+Bitbucket Server and Data Center suggestions include the project, so `OPS/Service1` and `TEST/Service1` become `ops-service1` and `test-service1`. You can edit these IDs before review. Existing folders keep their names.
+
 Import confirmation requires Git on `PATH`. If Git is unavailable, restore it and confirm a fresh review. Use **Pause import** to stop between steps. Open **Settings → Operations and recovery → Resume import** to continue interrupted work with the reviewed local destinations. To check out one of the imported repositories, add it to a workspace.
 
 ## Add a repository to a workspace
 
 Open a workspace and select **Worktrees → Add worktree**. Choose one or more managed repositories and enter the exact branch name for each, such as `feature/invoices`. If a repository is missing from the list, clone it from **Repositories** first. Each workspace can contain one checkout of a given managed repository.
 
-Bearforge uses the existing local branch when available. Otherwise it checks the exact name on `origin`. If the remote branch exists, Bearforge uses its tip. If the remote confirms the branch is missing, Bearforge creates a local branch from the managed bare repository’s `HEAD`. One review shows the branch, checkout path, and exact starting commit for each selected repository.
+By default, Add checks the exact branch on `origin`. Review shows the checkout path and proposed commit for each repository. Checking origin can require network access. Review leaves the local refs and objects unchanged.
 
-A new branch needs a starting commit. It stays local with no upstream. If Bearforge cannot check `origin` for a branch that is missing locally, it reports the lookup error so you can retry. An occupied folder or a branch already in use stops the add. If the reviewed commit changes before confirmation, review again. Bearforge also checks for filename collisions on case-insensitive volumes and external Git content filters.
+- For a remote-only branch, confirmation creates the local branch at the reviewed commit and sets the same-name upstream. For example, adding `feature/report` creates a branch tracking `origin/feature/report`.
+- If a local branch already tracks the matching remote branch, Add keeps local commits that are ahead. A branch that is behind can fast-forward after confirmation. When the commit is unavailable locally, Bearforge verifies ancestry after fetching it. Diverged history, conflicting upstream settings and changed review evidence stop the operation.
+- If the branch is absent both locally and on origin, Add creates an untracked local branch at the bare repository’s current `HEAD`. This requires a starting commit.
+- Choose **Local branches only (offline)** to use existing local commits and keep their upstream settings without contacting origin. Use this option if you deliberately left a local branch untracked and a branch of the same name exists on origin.
+
+An occupied folder or a branch already in use stops the add. If the reviewed commit changes before confirmation, review again. Bearforge also checks for filename collisions on case-insensitive volumes and external Git content filters.
 
 Confirm to create `<workspace>/<repository-id>` as a linked Git worktree. It shares history with the managed bare clone and has its own working files. The member appears in **Worktrees** with its branch and Git status. A pause requested while Git writes the checkout takes effect after that step finishes. After an interruption, open **Settings → Operations and recovery** and resume the Add. Bearforge verifies the checkout before completing registration. If Git fails before registering a checkout and the reserved folder is gone, you can review another branch immediately. On Windows, Bearforge also releases an empty folder it can verify it created. On Linux and macOS, if that folder remains, the recovery message shows which empty folder to move aside before choosing Resume. For a failure saved by an older version, choose **Resume adding worktree** to run the same check. A replaced folder or partial checkout stays available for inspection.
 
@@ -107,6 +120,14 @@ When a reviewed tree contains Git LFS pointers, Add shows the affected file coun
 If the Add paused after checkout verification and before registration, you can resume after making commits or edits in the worktree. Keep the reviewed branch checked out and its reviewed commit in the branch's history. Resume preserves your changes while registering the worktree.
 
 Refreshing worktree status verifies the managed bare repository and linked checkout against their saved identity and Git registration. Rows appear as their checks finish. Leaving the workspace or refreshing again stops the superseded scan from starting more checks. Status stays local and reports staged submodule revision changes from the parent index. If inspecting a tracked file would require an external clean filter, such as Git LFS, the affected worktree shows an inspection error.
+
+## Recover an interrupted operation or a missing folder
+
+For a paused Import or Add, try **Resume** in **Settings → Operations and recovery** first. To stop permanently, choose **Stop and archive…** and review the paths and registrations. Confirmation saves the record in `operations/archived` under desktop app data and removes it from the pending list. Archived operations cannot resume. Completed rows, files, Git refs and registrations remain. An incomplete checkout may still reserve its branch or folder.
+
+If a checkout moved, restore the original folder to its saved path. If the checkout or its `.git` link was lost, select the worktree and choose **Review missing checkout**. When Git still has one matching registration, **Review releasing this checkout…** checks its lock, index, branch and private history. Only confirm **Release checkout** when you have checked for moved files and will no longer use the old Git link. This action removes that one workspace member and retains the registration under `.bearforge-released` inside the bare repository. The branch and remaining files stay in place. Preserve and move any residual files before using **Add worktree** at that path again.
+
+For a missing bare repository, prefer restoring the original folder or a verified backup. If no saved workspace uses it, **Repositories → Review rebuild** can clone from the saved origin into the vacant path and register the new folder under the same ID. Check for external worktrees first. Rebuilding cannot recover local-only history or reconnect those worktrees. Bearforge refuses to replace an occupied path or rebuild a repository still used by a saved workspace.
 
 ## Remove a workspace
 
@@ -122,11 +143,13 @@ If deletion pauses or fails partway through, open **Settings → Operations and 
 
 Bearforge lists open pull requests whose source branch and destination both belong to the managed repository.
 
-Open a workspace and select **Pull requests**. Leave the connection set to **Match repository origins** to use the connection associated with a repository or a single matching account. If several accounts match, choose the intended account. The connection must match the hosting installation for each repository it inspects.
+Open a workspace and select **Pull requests**. **Match repository origins** uses the repository’s saved connection. An unbound repository can use a single matching account. If the saved connection was removed, explicitly choose an account for the inspection or reassign the repository. The connection must match the hosting installation for each repository it inspects.
 
 Choose **Inspect pull requests**. Bearforge verifies each registered checkout and reads its current branch, then looks up open pull requests originating from that repository and branch. Each row shows its observation time, the matches, or the reason it could not be inspected. Each match shows the checked-out branch, its target branch, and its state. Choose **Open** next to the pull request title to view it in your default browser. A workspace built using **Clone repository** and **Add worktree** can be inspected this way.
 
 **Refresh pull requests** runs a new lookup. Switching workspaces or connections during an inspection stops subsequent requests for the previous selection. **Refresh status** reads local Git state and leaves the timestamped provider observations in place.
+
+If Bitbucket Cloud reports an incomplete final page during discovery or inspection, or GitHub returns an unknown pull request state, Bearforge reports an error. Retry the request before relying on the results.
 
 ## Build on Windows
 

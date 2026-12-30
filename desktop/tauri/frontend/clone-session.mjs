@@ -16,8 +16,38 @@ export function createCloneSession(invoke, onChange = () => {}, reloadCatalog = 
     if (state.form !== 'closed' || state.requestId) return;
     formRequest++;
     state.form = 'edit';
+    state.rebuilding = false;
     state.sourceKind = 'remote';
     state.formError = '';
+    onChange();
+  }
+
+  async function rebuild(repositoryId) {
+    if (state.form !== 'closed' || state.requestId) return;
+    const current = ++formRequest;
+    Object.assign(state, {form:'reviewing', rebuilding:true, rebuildChecked:false, review:null, formError:''});
+    onChange();
+    try {
+      const result = await invoke('review_repository_rebuild', {repositoryId});
+      if (current !== formRequest || result?.repositoryId !== repositoryId || result.rebuild !== true || !result.token) {
+        if (result?.token) await invoke('cancel_clone_review', {token:result.token});
+        if (current !== formRequest) return;
+        throw new Error('The selected repository changed. Review the missing repository again.');
+      }
+      state.review = result;
+      state.sourceKind = result.sourceKind;
+      state.form = 'review';
+    } catch (error) {
+      if (current !== formRequest) return;
+      state.form = 'blocked';
+      state.formError = messageFor(error, 'Could not review this missing repository.');
+    }
+    onChange();
+  }
+
+  function acknowledgeRebuild(value) {
+    if (!state.rebuilding || !state.review || state.form !== 'review') return;
+    state.rebuildChecked = value === true;
     onChange();
   }
 
@@ -123,13 +153,14 @@ export function createCloneSession(invoke, onChange = () => {}, reloadCatalog = 
 
   function confirm() {
     if (state.form !== 'review' || !state.review || state.requestId) return;
+    if (state.rebuilding && !state.rebuildChecked) return;
     const review = state.review;
     state.form = 'closed';
     state.review = null;
     return operation.run('confirm_repository_clone', { token: review.token }, review);
   }
 
-  return { state, open, close: () => discard('closed'), edit: () => discard('edit'), setSourceKind, chooseSource, review, confirm, continueWith,
+  return { state, open, rebuild, acknowledgeRebuild, close: () => discard('closed'), edit: () => discard('edit'), setSourceKind, chooseSource, review, confirm, continueWith,
     pause: operation.pause, dismissFeedback: operation.dismissFeedback, loadOperations: operation.loadOperations, resume: operation.resume,
     reviewAbandon: operation.reviewAbandon, cancelAbandon: operation.cancelAbandon, confirmAbandon: operation.confirmAbandon };
 }

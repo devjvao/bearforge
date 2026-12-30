@@ -1,6 +1,13 @@
 use super::{Connection, ConnectionStore, registry::Database};
-use crate::{WorkspaceStore, bare_storage::check_pending_operations, state::Registry};
+use crate::{
+    WorkspaceError, WorkspaceStore,
+    bare_storage::check_pending_operations,
+    git::Git,
+    state::Registry,
+    storage::{self, OpenDirectory},
+};
 use serde::Serialize;
+use std::{ffi::OsStr, sync::atomic::AtomicBool};
 
 #[derive(Serialize)]
 pub struct ReassignmentAccount {
@@ -49,6 +56,50 @@ fn checked_origin<'a>(
     Ok(origin)
 }
 
+struct ManagedOrigin {
+    storage: OpenDirectory,
+    bare: OpenDirectory,
+    git: Git,
+}
+
+impl ManagedOrigin {
+    fn open(registry: &Registry, id: &str, origin: &str) -> Result<Self, String> {
+        let storage = registry
+            .bare_storage
+            .as_ref()
+            .ok_or("Configure bare storage before reassigning a repository.")?
+            .open()
+            .map_err(|e| e.to_string())?;
+        let bare = storage.open_child(OsStr::new(&format!("{id}.git")));
+        storage
+            .verify_location()
+            .map_err(|_| "Bare storage moved or was replaced.")?;
+        let bare = bare.map_err(|_| "The managed bare repository is missing or unavailable.")?;
+        if registry.repository_identity(id) != Some(&bare.identity) {
+            return Err(
+                "The managed repository's saved directory identity could not be verified.".into(),
+            );
+        }
+        let checked = Self {
+            storage,
+            bare,
+            git: Git::find().ok_or("Git is unavailable.")?,
+        };
+        checked.recheck(origin)?;
+        Ok(checked)
+    }
+
+    fn recheck(&self, origin: &str) -> Result<(), String> {
+        let matches =
+            self.git
+                .managed_origin_matches_at(&self.bare, origin, &AtomicBool::new(false))?;
+        if !self.storage.is_current() || !self.bare.is_current() || !matches {
+            return Err("The repository changed or has multiple origin URLs. Restore its saved origin and review reassignment again.".into());
+        }
+        Ok(())
+    }
+}
+
 impl WorkspaceStore {
     pub fn repository_reassignment_options(
         &self,
@@ -57,6 +108,7 @@ impl WorkspaceStore {
         let registry = Registry::read(self.data_dir()).map_err(|e| e.to_string())?;
         let db = ConnectionStore::new(self.data_dir()).read()?;
         let (old, origin) = orphaned_origin(&registry, &db, repository_id)?;
+        ManagedOrigin::open(&registry, repository_id, origin)?;
         let mut accounts: Vec<_> = db
             .saved
             .values()
@@ -94,7 +146,13 @@ impl WorkspaceStore {
             previous,
             expected,
         )?;
-        connections.authorize_git(next, origin).map(|_| ())
+        let managed = ManagedOrigin::open(&registry, repository_id, origin)?;
+        connections
+            .authorize_git_with(next, origin, |connection| {
+                ConnectionStore::verify_git_access(connection, origin)?;
+                managed.recheck(origin)
+            })
+            .map(|_| ())
     }
 
     pub fn reassign_repository(
@@ -124,7 +182,10 @@ impl WorkspaceStore {
         let data = self.data_dir();
         let _registry_lock = Registry::lock(data).map_err(|e| e.to_string())?;
         check_pending_operations(data).map_err(|e| e.to_string())?;
-        let mut registry = Registry::read(data).map_err(|e| e.to_string())?;
+        let directory = storage::open_directory(data).map_err(|e| e.to_string())?;
+        let (mut registry, revision) =
+            Registry::read_with_revision_open_allow_uninitialized(&directory)
+                .map_err(|e| e.to_string())?;
         // Match clone/import lock ordering. Hold the selected grant and secret
         // stable through the Git read and the catalog's atomic publication.
         let connections = ConnectionStore::new(data);
@@ -138,10 +199,28 @@ impl WorkspaceStore {
         if !saved.grants.contains_key(origin) {
             return Err("Authorize Git access for this exact repository first.".into());
         }
+        let managed = ManagedOrigin::open(&registry, repository_id, origin)?;
         verify(&saved.connection, origin)?;
         registry
             .set_repository_connection(repository_id, next)
             .map_err(|e| e.to_string())?;
-        registry.publish(data, || Ok(())).map_err(|e| e.to_string())
+        registry
+            .publish_open_rechecked(
+                &directory,
+                || Ok(()),
+                || {
+                    if Registry::read_revision_open(&directory)? != revision {
+                        return Err(WorkspaceError::new(
+                            "reassignment_changed",
+                            "The catalog changed. Review reassignment again.",
+                        ));
+                    }
+                    managed
+                        .recheck(expected)
+                        .map_err(|message| WorkspaceError::new("reassignment_changed", message))
+                },
+            )
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 }

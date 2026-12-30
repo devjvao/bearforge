@@ -120,11 +120,11 @@ fn read_row(
             )
         }
     };
-    if !v["state"]
-        .as_str()
-        .ok_or(INVALID)?
-        .eq_ignore_ascii_case("open")
-    {
+    let state = v["state"].as_str().ok_or(INVALID)?;
+    if !state.eq_ignore_ascii_case("open") {
+        if c.provider == Provider::Github && !state.eq_ignore_ascii_case("closed") {
+            return Err(INVALID.into());
+        }
         return Ok(None);
     }
     let number = number.as_u64().filter(|i| *i > 0).ok_or(INVALID)?;

@@ -7,6 +7,10 @@ use std::{
 
 struct Collision(Vec<u8>, Vec<u8>);
 
+pub(in crate::git) fn ref_names_collide(names: &[u8]) -> io::Result<bool> {
+    Ok(case_collision(b"", names)?.is_some())
+}
+
 impl Git {
     pub(crate) fn checkout_path_conflict_cancellable(
         &self,
@@ -222,7 +226,7 @@ fn invalid_windows_component(name: &[u8]) -> bool {
         })
 }
 
-fn probe_case_sensitive(workspace: &Path) -> io::Result<bool> {
+pub(in crate::git) fn probe_case_sensitive(workspace: &Path) -> io::Result<bool> {
     let probe = tempfile::Builder::new()
         .prefix(".bearforge-case-")
         .tempfile_in(workspace)?;

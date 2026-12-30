@@ -334,7 +334,8 @@ dialog {
 .add-repository-list { margin: 0; padding: 0 5px; min-inline-size: 0; max-height: 10rem; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); }
 .add-repository-list label { display: flex; align-items: center; gap: 8px; padding: 6px 4px; }
 .operation-fields .add-repository-list label:not(:first-child) { margin-top: 0; border-top: 1px solid var(--border); }
-.add-repository-list input[type="checkbox"] { flex: none; width: 1rem; height: 1rem; }
+.add-local-choice { display: flex; align-items: center; gap: 8px; }
+.add-repository-list input[type="checkbox"], #add-local-only { flex: none; width: 1rem; height: 1rem; }
 .add-branches { display: grid; gap: 8px; }
 .add-branches label { display: grid; gap: 4px; }
 #add-batch-summary { margin-block: 14px; }
@@ -381,6 +382,9 @@ dialog {
 .clone-source-picker button { flex: none; }
 .operation-summary dt, .recovery-row dt { font-size: 12px; color: var(--muted); }
 .operation-summary dd, .recovery-row dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+#abandon-dialog[open] { display: flex; flex-direction: column; max-height: 94dvh; }
+#abandon-paths { overflow: auto; min-height: 4rem; }
+#abandon-dialog .dialog-actions { margin-top: 0; }
 .notification-line { display: flex; align-items: center; gap: 10px; }
 .notification-line:has(> p[hidden]) { display: none; }
 .notification-line > p { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; }

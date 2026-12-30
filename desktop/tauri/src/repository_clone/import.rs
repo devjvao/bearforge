@@ -43,6 +43,7 @@ pub struct ImportResult {
     pub id: String,
     pub rows: Vec<ImportRowResult>,
     pub can_resume: bool,
+    pub can_archive: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -95,7 +96,48 @@ pub(super) fn pending_advisory_destinations(
         .collect())
 }
 
+pub(crate) fn archive_entries(
+    pending: &operation_file::BoundPending<'_>,
+    filename: &str,
+    id: &str,
+    registry: &Registry,
+) -> Result<Vec<crate::operation_archive::ArchiveEntry>, WorkspaceError> {
+    let batch = pending.read_record::<Batch>(filename)?.validate(id)?;
+    if registry.bare_storage.as_ref() != Some(&batch.storage) || !batch.can_archive() {
+        return Err(conflict(
+            "Storage changed or Git may still be writing. Resume the import before archiving.",
+        ));
+    }
+    let root = batch.storage.open()?;
+    batch
+        .rows
+        .into_iter()
+        .map(|row| {
+            let staging = row.child.and_then(|child| match child.phase {
+                Phase::Cloning { stage, .. } | Phase::Ready { stage } => Some(stage.name),
+                Phase::Planned => None,
+            });
+            let s = row.selection;
+            let registered = registry.repository_record(&s.repository_id).is_some();
+            crate::operation_archive::ArchiveEntry::observe(
+                &root,
+                s.repository_id,
+                None,
+                s.destination,
+                staging,
+                registered,
+            )
+        })
+        .collect()
+}
+
 impl Batch {
+    fn can_archive(&self) -> bool {
+        self.rows
+            .iter()
+            .all(|row| row.child.as_ref().is_none_or(Record::can_abandon))
+    }
+
     fn new(review: &ImportReview) -> Self {
         Self {
             version: 1,
@@ -179,7 +221,8 @@ impl Batch {
             }
             if let Some(child) = &row.child {
                 child.validate(&child.id)?;
-                if child.storage != batch.storage
+                if child.rebuild.is_some()
+                    || child.storage != batch.storage
                     || child.repository_id != s.repository_id
                     || child.source.origin() != s.clone_url
                     || s.grant.is_none()
@@ -194,6 +237,7 @@ impl Batch {
     fn summary(&self) -> ImportResult {
         ImportResult {
             id: self.id.clone(),
+            can_archive: self.can_archive(),
             rows: self
                 .rows
                 .iter()
@@ -372,6 +416,7 @@ impl WorkspaceStore {
                     id: id.into(),
                     rows: vec![],
                     can_resume: false,
+                    can_archive: false,
                     detail: Some(e.to_string()),
                 },
             });

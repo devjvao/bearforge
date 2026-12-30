@@ -1,4 +1,5 @@
 mod advisory;
+mod clone_layout;
 mod https_probe;
 mod local_clone;
 mod pipe;
@@ -10,7 +11,9 @@ use crate::connections::GitGrantBinding;
 pub(crate) use https_probe::{probe_anonymous_https, probe_authenticated_https};
 pub(crate) use remote_clone::{RemoteUrl, verify_https_access};
 pub use worktree::RecoveryRegistration;
-pub(crate) use worktree::{RecoveryWrite, RemovalEvidence, ReviewedOriginBranch};
+pub(crate) use worktree::{
+    BranchTracking, MissingRegistration, RecoveryWrite, RemovalEvidence, ReviewedOriginBranch,
+};
 
 use std::{
     ffi::OsStr,

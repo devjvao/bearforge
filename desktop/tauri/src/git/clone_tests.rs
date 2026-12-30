@@ -44,6 +44,7 @@ fn local_clone_has_independent_objects_and_the_exact_reviewed_origin() {
     let root = tmp.path().canonicalize().unwrap();
     let source = root.join("source with spaces");
     let bare = root.join("staged repository.git");
+    fs::create_dir(&bare).unwrap();
     fs::create_dir(&source).unwrap();
     fixture_git(&source, &["init", "--initial-branch=main"]);
     fixture_git(
@@ -176,6 +177,7 @@ fn clone_ignores_ambient_configuration_and_directory_overrides() {
         let git = Git::find().unwrap();
         let source = root.join("source");
         let bare = root.join("stage.git");
+        fs::create_dir(&bare).unwrap();
         git.validate_clone_source(&source).unwrap();
         git.clone_local_bare(&source, &bare, &AtomicBool::new(false))
             .unwrap();

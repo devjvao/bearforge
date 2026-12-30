@@ -26,6 +26,10 @@ pub(super) struct Record {
     pub source: CloneSource,
     pub storage: StorageBinding,
     pub phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild: Option<super::Rebuild>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +68,8 @@ impl Record {
             source,
             storage,
             phase: Phase::Planned,
+            rebuild: None,
+            layout: None,
         }
     }
 
@@ -144,6 +150,11 @@ impl Record {
             || record.id != id
             || !valid_repository_id(&record.repository_id)
             || !stage_valid
+            || record.layout.as_ref().is_some_and(|digest| {
+                !matches!(record.phase, Phase::Ready { .. })
+                    || digest.len() != 64
+                    || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            })
             || !record.storage.folder.is_absolute()
             || !record.source.valid_for_storage(&record.storage.folder)
         {

@@ -2,10 +2,13 @@ mod https;
 pub use https::HttpsCloneOutcome;
 mod abandon;
 mod import;
+pub(crate) use import::archive_entries;
 mod journal;
+mod rebuild;
 use crate::storage::publication;
 pub use abandon::{CloneAbandonDetails, CloneAbandonReview};
 pub use import::ImportResult;
+use rebuild::Rebuild;
 mod source;
 use source::CloneSource;
 pub use source::CloneSourceKind;
@@ -55,9 +58,14 @@ pub struct CloneReview {
     storage: StorageBinding,
     registry_revision: Vec<u8>,
     offered_accounts: Option<Vec<crate::connections::CloneAccount>>,
+    rebuild: Option<Rebuild>,
 }
 
 impl CloneReview {
+    pub fn is_rebuild(&self) -> bool {
+        self.rebuild.is_some()
+    }
+
     pub fn repository_id(&self) -> &str {
         &self.repository_id
     }
@@ -165,6 +173,7 @@ impl WorkspaceStore {
             storage: binding.clone(),
             registry_revision,
             offered_accounts: None,
+            rebuild: None,
         })
     }
 
@@ -192,8 +201,14 @@ impl WorkspaceStore {
                 "The registry changed after review. Review the clone again.",
             ));
         }
-        let _storage = review.storage.open()?;
-        check_vacancy(&registry, &review.repository_id, &review.destination)?;
+        let storage = review.storage.open()?;
+        if let Some(rebuild) = &review.rebuild {
+            let data = storage::open_directory(data).map_err(file_error)?;
+            rebuild.verify(&registry, &review.repository_id, &review.source, &data)?;
+            rebuild::check_absent(&storage, &review.destination)?;
+        } else {
+            check_vacancy(&registry, &review.repository_id, &review.destination)?;
+        }
         check_capacity(&registry, &review.repository_id, &review.source)?;
         Ok(registry)
     }
@@ -215,6 +230,7 @@ impl WorkspaceStore {
             review.source.clone(),
             review.storage.clone(),
         );
+        record.rebuild.clone_from(&review.rebuild);
         check_cancel(cancel)?;
         record.save(data, true)?;
         self.run_clone(
@@ -271,10 +287,17 @@ impl WorkspaceStore {
         let data = self.data_dir();
         let storage = record.storage.open()?;
         let destination = record.destination();
+        let app_data = storage::open_directory(data).map_err(file_error)?;
+        let already_registered = matches!(&record.phase, Phase::Ready { stage }
+            if registry.repository_identity(&record.repository_id) == Some(&stage.identity));
+        let rebuilding = record.rebuild.as_ref().filter(|_| !already_registered);
+        if let Some(rebuild) = rebuilding {
+            rebuild.verify(registry, &record.repository_id, &record.source, &app_data)?;
+        }
         let stage = match &record.phase {
             Phase::Ready { stage } => stage.clone(),
             _ => {
-                check_vacancy(registry, &record.repository_id, &destination)?;
+                record.check_vacancy(registry, &storage)?;
                 prepare_stage(record, data, git, cancel, progress, journal)?
             }
         };
@@ -286,7 +309,7 @@ impl WorkspaceStore {
         let staged = storage.path.join(&stage.name);
         let in_staging = exists(&staged)?;
         let verified = if in_staging {
-            check_vacancy(registry, &record.repository_id, &destination)?;
+            record.check_vacancy(registry, &storage)?;
             stage.open(&storage.path)?
         } else {
             let opened = storage::open_directory(&destination).map_err(file_error)?;
@@ -301,7 +324,11 @@ impl WorkspaceStore {
             .source
             .verify_clone(git, &verified.path)
             .map_err(git_error)?;
-        let registration = match registry.repository_origin(&record.repository_id) {
+        let rebuilding = record.rebuild.as_ref().filter(|_| !already_registered);
+        let registration = match registry
+            .repository_origin(&record.repository_id)
+            .filter(|_| rebuilding.is_none())
+        {
             Some(origin)
                 if origin == source
                     && registry.repository_connection_id(&record.repository_id)
@@ -347,6 +374,11 @@ impl WorkspaceStore {
             progress("Publishing bare repository");
             check_cancel(cancel)?;
             record.storage.open()?;
+            record.verify_layout(git, &verified, cancel)?;
+            if let Some(rebuild) = rebuilding {
+                rebuild.verify(registry, &record.repository_id, &record.source, &app_data)?;
+                rebuild::check_absent(&storage, &destination)?;
+            }
             drop(verified);
             publication::publish(&staged, &destination, &stage.identity).map_err(file_error)?;
             let published = storage::open_directory(&destination).map_err(file_error)?;
@@ -367,14 +399,31 @@ impl WorkspaceStore {
         progress("Registering bare repository");
         check_cancel(cancel)?;
         if let Some(next) = registration {
-            next.publish(data, || {
-                record.storage.open()?;
-                let checked = storage::open_directory(&destination).map_err(file_error)?;
-                if checked.identity != published.identity {
-                    return Err(conflict("The published clone was replaced."));
-                }
-                Ok(())
-            })?;
+            record.verify_layout(git, &published, cancel)?;
+            next.publish_open_rechecked(
+                &app_data,
+                || {
+                    record.storage.open()?;
+                    let checked = storage::open_directory(&destination).map_err(file_error)?;
+                    if checked.identity != published.identity {
+                        return Err(conflict("The published clone was replaced."));
+                    }
+                    Ok(checked)
+                },
+                || {
+                    check_cancel(cancel)?;
+                    if let Some(rebuild) = rebuilding {
+                        rebuild.verify(
+                            registry,
+                            &record.repository_id,
+                            &record.source,
+                            &app_data,
+                        )?;
+                    }
+                    storage.verify_location().map_err(file_error)?;
+                    published.verify_location().map_err(file_error)
+                },
+            )?;
             *registry = next;
         }
         progress("Finishing operation");
@@ -409,33 +458,31 @@ fn prepare_stage(
 ) -> Result<Stage, WorkspaceError> {
     let _source = record.source.verify(git)?;
     let storage = &record.storage.folder;
-    let (stage, clear_previous) = match &record.phase {
+    let stage = match &record.phase {
         Phase::Cloning {
             stage,
             child_running,
         } if exists(&storage.join(&stage.name))? => {
             let old = stage.open(storage)?;
-            // POSIX permits renaming an open directory and Git may outlive the
-            // desktop. Preserve an unfinished stage instead of clearing it by path.
-            if cfg!(unix) && (*child_running || !crate::workspace::is_empty(&old.path)?) {
+            // A partial fetch or a file added after interruption is not ours
+            // to discard. On POSIX a writer can also outlive the desktop.
+            if (cfg!(unix) && *child_running) || !crate::workspace::is_empty(&old.path)? {
                 progress(&format!(
                     "Retaining interrupted staging at {}",
                     old.path.display()
                 ));
                 drop(old);
-                (record.begin_staging(journal)?, false)
+                record.begin_staging(journal)?
             } else {
-                (stage.clone(), cfg!(windows))
+                stage.clone()
             }
         }
-        _ => (record.begin_staging(journal)?, false),
+        _ => record.begin_staging(journal)?,
     };
     let staged = stage.open(&record.storage.folder)?;
     progress("Cloning into staging");
     check_cancel(cancel)?;
-    if clear_previous {
-        clear_owned_stage(&staged)?;
-    }
+    staged.verify_location().map_err(file_error)?;
     record.phase = Phase::Cloning {
         stage: stage.clone(),
         child_running: true,
@@ -456,12 +503,16 @@ fn prepare_stage(
         }
         return Err(git_error(error));
     }
+    let layout = git
+        .clone_layout_fingerprint(&staged.path, cancel)
+        .map_err(git_error)?;
     progress("Verifying staged clone");
     stage.open(&record.storage.folder)?;
     record
         .source
         .verify_clone(git, &staged.path)
         .map_err(git_error)?;
+    record.layout = Some(layout);
     record.phase = Phase::Ready {
         stage: stage.clone(),
     };
@@ -499,21 +550,6 @@ fn finish_empty_remote_failure(
     journal.finish(record)
 }
 
-fn clear_owned_stage(dir: &OpenDirectory) -> Result<(), WorkspaceError> {
-    for entry in fs::read_dir(&dir.path).map_err(file_error)? {
-        let path = entry.map_err(file_error)?.path();
-        let metadata = fs::symlink_metadata(&path).map_err(file_error)?;
-        if metadata.is_dir() && storage::is_link(&metadata) {
-            fs::remove_dir(path).map_err(file_error)?;
-        } else if metadata.is_dir() {
-            fs::remove_dir_all(path).map_err(file_error)?;
-        } else {
-            fs::remove_file(path).map_err(file_error)?;
-        }
-    }
-    Ok(())
-}
-
 fn find_git() -> Result<Git, WorkspaceError> {
     Git::find().ok_or_else(|| WorkspaceError::new("git_unavailable", "Git is unavailable on PATH."))
 }
@@ -546,7 +582,7 @@ fn check_resume_capacity(
         return Err(error);
     }
     let storage = record.storage.open()?;
-    check_vacancy(registry, &record.repository_id, &record.destination())?;
+    record.check_vacancy(registry, &storage)?;
     let mut error = error;
     if let Phase::Cloning { stage, .. } = &record.phase
         && exists(&storage.path.join(&stage.name))?
@@ -563,6 +599,46 @@ fn check_resume_capacity(
     }
     journal.finish(record)?;
     Err(error)
+}
+
+impl Record {
+    fn verify_layout(
+        &self,
+        git: &Git,
+        directory: &OpenDirectory,
+        cancel: &AtomicBool,
+    ) -> Result<(), WorkspaceError> {
+        directory.verify_location().map_err(file_error)?;
+        if !git
+            .managed_origin_matches_at(directory, &self.source.origin(), cancel)
+            .map_err(git_error)?
+        {
+            return Err(conflict(
+                "The clone origin changed. Restore the reviewed origin before continuing.",
+            ));
+        }
+        if let Some(expected) = &self.layout {
+            let actual = git.clone_layout_fingerprint(&directory.path, cancel);
+            check_cancel(cancel)?;
+            if actual.map_err(git_error)? != *expected {
+                return Err(conflict(
+                    "The verified clone's refs, HEAD or upstream configuration changed. Preserve the directory and review the pending operation.",
+                ));
+            }
+        }
+        directory.verify_location().map_err(file_error)
+    }
+
+    fn check_vacancy(
+        &self,
+        registry: &Registry,
+        storage: &OpenDirectory,
+    ) -> Result<(), WorkspaceError> {
+        if self.rebuild.is_some() {
+            return rebuild::check_absent(storage, &self.destination());
+        }
+        check_vacancy(registry, &self.repository_id, &self.destination())
+    }
 }
 
 fn check_vacancy(registry: &Registry, id: &str, destination: &Path) -> Result<(), WorkspaceError> {

@@ -4,6 +4,7 @@ const reviewCommands = new Map([
   ['backup', 'choose_recovery_backup'],
   ['locate', 'choose_workspace_relocation'],
   ['recreate', 'review_missing_checkout'],
+  ['release', 'review_checkout_release'],
   ['remove', 'review_workspace_removal'],
 ]);
 
@@ -49,7 +50,7 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
   async function open(kind, args) {
     if (state.target) return;
     const current = ++request;
-    Object.assign(state, { target: { kind, ...args }, loading: true, review: null, error: '', errorCode: '' });
+    Object.assign(state, { target: { kind, ...args }, loading: true, review: null, error: '', errorCode: '', checkedMissing: false });
     onChange();
 
     const command = reviewCommands.get(kind);
@@ -78,7 +79,7 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
         ? review?.scope === args.scope && (!args.repositoryId ||
           (review.repositoryId ?? review.repositories?.[0]?.repositoryId) === args.repositoryId)
         : review?.workspaceId === args.workspaceId &&
-          (kind !== 'recreate' || review.repositoryId === args.repositoryId) &&
+          (!['recreate', 'release'].includes(kind) || review.repositoryId === args.repositoryId) &&
           (kind !== 'remove' || (review.folder === args.expectedFolder && review.deleteFolder === args.deleteFolder));
       if (!matches) {
         await revoke(review?.token);
@@ -112,9 +113,24 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
     });
   }
 
+  function reviewRelease() {
+    const { target, review, applying, error } = state;
+    if (target?.kind !== 'recreate' || !review?.canReviewRelease || applying || error) return;
+    void revoke(review.token);
+    state.target = null;
+    return open('release', {workspaceId:target.workspaceId, repositoryId:target.repositoryId});
+  }
+
+  function acknowledgeMissing(value) {
+    if (state.target?.kind !== 'release' || !state.review || state.applying) return;
+    state.checkedMissing = value === true;
+    onChange();
+  }
+
   async function confirm() {
     const { review, target, applying } = state;
     if (!target || target.kind === 'backup' || applying || review?.canConfirm !== true || !review.token || !applyRepair || !canApply()) return;
+    if (target.kind === 'release' && !state.checkedMissing) return;
     state.applying = true;
     state.error = '';
     onChange();
@@ -141,6 +157,8 @@ export function createDriftRecoverySession(invoke, onChange = () => {}, applyRep
     recreate: (workspaceId, repositoryId) => open('recreate', { workspaceId, repositoryId }),
     remove: workspace => open('remove', { workspaceId: workspace.id, expectedFolder: workspace.folder, deleteFolder: false }),
     changeRemovalMode,
+    reviewRelease,
+    acknowledgeMissing,
     backup: (scope, repositoryId) => open('backup', { scope, ...(repositoryId ? { repositoryId } : {}) }),
     canApply,
     confirm,

@@ -61,6 +61,9 @@ function recoveryDetails(kind, record, workspaceName) {
     if (record.kind === 'remove') {
       return { title: 'Delete workspace folder', fields: [['Workspace', workspaceName(record.workspaceId)], ['Folder to delete', destination]] };
     }
+    if (record.kind === 'release') {
+      return { title: 'Release checkout · ' + record.repositoryId, fields: [['Workspace', workspaceName(record.workspaceId)], ['Checkout folder', destination]] };
+    }
     const title = record.kind === 'relocate' ? 'Relocate workspace'
       : ['Recreate checkout', record.repositoryId].filter(Boolean).join(' · ');
     return { title, fields: [['Workspace', workspaceName(record.workspaceId)], ['Destination', destination]] };
@@ -112,12 +115,13 @@ function recoveryRow(kind, record, workspaceName) {
       ? 'Resume folder deletion' : resumeLabels[kind] ?? resumeLabels.clone;
     row.append(button);
   }
-  if (kind === 'clone' && record.canAbandon) {
+  if (kind === 'clone' ? record.canAbandon : record.canArchive) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'button';
     button.dataset.abandonId = record.id;
-    button.textContent = 'Abandon clone…';
+    button.dataset.workflow = kind;
+    button.textContent = kind === 'clone' ? 'Abandon clone…' : 'Stop and archive…';
     row.append(button);
   }
   return row;
@@ -157,16 +161,17 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
   });
   elements['refresh-operations'].addEventListener('click', load);
   const abandonDialog = elements['abandon-dialog'];
-  let abandonOpener;
+  let abandonOpener, abandonKind;
   function cancelAbandon() {
-    if (clones.state.abandon?.confirming) return;
-    void clones.cancelAbandon();
+    const session = sessions[abandonKind];
+    if (!session || session.state.abandon?.confirming) return;
+    void session.cancelAbandon();
     const opener = [...list.querySelectorAll('[data-abandon-id]')].find(button => button.dataset.abandonId === abandonOpener);
     if (opener && !opener.disabled) opener.focus();
     else elements['settings-operations'].focus();
   }
   elements['cancel-abandon'].addEventListener('click', cancelAbandon);
-  elements['confirm-abandon'].addEventListener('click', clones.confirmAbandon);
+  elements['confirm-abandon'].addEventListener('click', () => void sessions[abandonKind]?.confirmAbandon());
   abandonDialog.addEventListener('cancel', event => {
     event.preventDefault();
     cancelAbandon();
@@ -175,7 +180,8 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
     const abandon = event.target.closest('button[data-abandon-id]');
     if (abandon && !abandon.disabled && !active()) {
       abandonOpener = abandon.dataset.abandonId;
-      void clones.reviewAbandon(abandon.dataset.abandonId);
+      abandonKind = abandon.dataset.workflow;
+      void sessions[abandonKind].reviewAbandon(abandonOpener);
       return;
     }
     const button = event.target.closest('button[data-resume-id]');
@@ -257,19 +263,36 @@ export function bindRecoveryView(elements, clones, additions, imports, workspace
       displayedRecords = states.map(state => state.operations);
       displayedWorkspaces = workspaces;
     }
-    const abandon = clones.state.abandon;
+    const abandon = sessions[abandonKind]?.state.abandon;
     for (const button of list.querySelectorAll('button')) button.disabled = !!running || loading || !!issue || !!abandon;
     if (abandon) {
       const review = abandon.review;
       const paths = elements['abandon-paths'];
-      if (review) {
+      const archive = abandonKind !== 'clone';
+      const titles = { clone:'Abandon this clone?', add:'Stop adding this worktree?', import:'Stop this import?' };
+      elements['abandon-title'].textContent = titles[abandonKind];
+      elements['abandon-description'].textContent = archive
+        ? 'You cannot resume after archiving. All files, catalog entries and Git changes stay in place. A linked worktree can still reserve its branch.'
+        : 'Bearforge will retire the operation record. All files and catalog entries will be preserved.';
+      elements['confirm-abandon'].textContent = archive ? 'Stop and archive' : 'Abandon clone';
+      elements['abandon-status'].textContent = review ? 'Review ready.' : 'Checking the paused operation…';
+      if (review && archive) {
+        paths.replaceChildren(fieldPair('Operation ID', review.id), fieldPair('Archive', displayFolder(review.archive)),
+          ...review.entries.flatMap(entry => {
+            const label = [entry.repositoryId, entry.branch, entry.registered ? 'Registered' : 'Unregistered',
+              entry.present ? 'Folder present' : 'Folder absent'].filter(Boolean).join(' · ');
+            const fields = [fieldPair(label, displayFolder(entry.destination))];
+            if (entry.staging) fields.push(fieldPair(entry.stagingPresent ? 'Staging (present)' : 'Staging (absent)', displayFolder(entry.staging)));
+            return fields;
+          }));
+      } else if (review) {
         paths.replaceChildren(fieldPair('Operation ID', review.id), fieldPair('Repository', review.repositoryId),
           fieldPair('Source', review.sourceKind === 'remote' ? review.source : displayFolder(review.source)),
           fieldPair('Bare destination' + (review.destinationPresent ? ' (present)' : ' (absent)'), displayFolder(review.destination)),
           review.staging ? fieldPair('Staging folder' + (review.stagingPresent ? ' (present)' : ' (absent)'), displayFolder(review.staging))
             : fieldPair('Staging folder', 'None recorded'),
           fieldPair('Catalog entry', review.registered ? 'Registered' : 'None'));
-      } else paths.textContent = 'Checking the paused clone…';
+      } else paths.replaceChildren();
       elements['confirm-abandon'].disabled = !review || abandon.confirming;
       elements['cancel-abandon'].disabled = abandon.confirming;
       if (!abandonDialog.open) abandonDialog.showModal();

@@ -41,6 +41,7 @@ impl Repos {
         fixture(&origin, &["add", "tracked.txt"]);
         Self::commit(&origin);
         let bare = root.join("api.git");
+        fs::create_dir(&bare).unwrap();
         let git = Git::find().unwrap();
         git.clone_local_bare(&origin, &bare, &AtomicBool::new(false))
             .unwrap();
@@ -598,6 +599,7 @@ fn recovery_checkout_preserves_git_conversions_and_unprovisioned_gitlinks() {
     );
     fixture(&f.origin, &["update-ref", "refs/heads/main", &expected]);
     let bare = f.root.join("converted.git");
+    fs::create_dir(&bare).unwrap();
     f.git.clone_local_bare(&f.origin, &bare, &cancel).unwrap();
     #[cfg(windows)]
     fixture(&bare, &["config", "core.symlinks", "false"]);
@@ -1474,12 +1476,12 @@ impl Git {
         operation_id: &str,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
-        self.pin_origin_branch(bare, target, operation_id, cancel)?;
+        self.pin_origin_branch(bare, target, None, operation_id, cancel)?;
         self.create_pinned_origin_branch(
             bare,
-            workspace,
-            target.name,
-            target.commit,
+            &workspace.join("checkout"),
+            target,
+            None,
             operation_id,
             cancel,
         )

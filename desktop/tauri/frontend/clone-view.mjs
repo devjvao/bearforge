@@ -36,6 +36,7 @@ export function bindCloneView(elements, session, storage, openAdd) {
   const add = elements['clone-add-connection'];
   let shownKind, shownAccounts, shownForm;
   let storageNotice;
+  let opener;
   let suggestId = true;
 
   function updateEditor() {
@@ -98,19 +99,23 @@ export function bindCloneView(elements, session, storage, openAdd) {
     void session.close();
   });
   elements['confirm-clone'].addEventListener('click', session.confirm);
+  elements['rebuild-checked'].addEventListener('change', event => session.acknowledgeRebuild(event.target.checked));
 
   function renderClone() {
     const state = session.state;
     if (state.form === 'closed') {
       if (dialog.open) {
         dialog.close();
-        elements['clone-repository'].focus();
+        const fallback = state.rebuilding ? elements['repositories-title'] : elements['clone-repository'];
+        const original = opener?.isConnected && !opener.disabled && opener.getClientRects().length ? opener : null;
+        (state.rebuilding && !state.requestId ? original ?? fallback : fallback).focus();
       }
       shownForm = 'closed';
       return;
     }
 
     const opened = !dialog.open;
+    if (opened) opener = document.activeElement;
     const reset = opened || shownKind !== state.sourceKind;
     if (reset) {
       form.reset();
@@ -130,10 +135,16 @@ export function bindCloneView(elements, session, storage, openAdd) {
     source.placeholder = local ? 'Absolute folder path' : 'https://github.com/owner/repo.git';
     choose.hidden = !local;
     source.disabled = repository.disabled = choose.disabled = state.form !== 'edit';
-    elements['clone-title'].textContent = reviewed ? 'Review bare clone' : 'Clone repository';
-    elements['clone-inputs'].hidden = reviewed;
+    elements['clone-title'].textContent = state.rebuilding ? 'Rebuild missing repository?' : reviewed ? 'Review bare clone' : 'Clone repository';
+    elements['clone-inputs'].hidden = reviewed || state.rebuilding;
     elements['clone-summary'].hidden = !reviewed;
     elements['confirm-clone'].hidden = !reviewed;
+    elements['rebuild-confirmation'].hidden = !reviewed || !state.rebuilding;
+    elements['rebuild-checked'].checked = state.rebuildChecked === true;
+    elements['confirm-clone'].disabled = state.rebuilding && !state.rebuildChecked;
+    elements['confirm-clone'].textContent = state.rebuilding ? 'Rebuild repository' : 'Clone repository';
+    elements['clone-review-status'].hidden = !state.rebuilding || state.form === 'blocked';
+    elements['clone-review-status'].textContent = reviewed ? 'Review ready.' : 'Checking the saved repository…';
     if (reviewed) {
       elements['clone-review-id'].textContent = state.review.repositoryId;
       elements['clone-review-source'].textContent = sourceText(state.review.source, state.review.sourceKind ?? state.sourceKind);
@@ -151,7 +162,7 @@ export function bindCloneView(elements, session, storage, openAdd) {
       shownAccounts = state.accounts;
     }
     access.disabled = !needsAccount || !hasAccounts;
-    submit.hidden = reviewed || running || (needsAccount && !hasAccounts);
+    submit.hidden = state.rebuilding || reviewed || running || (needsAccount && !hasAccounts);
     submit.disabled = needsAccount ? !access.value : state.form !== 'edit';
     elements['cancel-clone'].textContent = running ? 'Pause clone' : 'Cancel';
     elements['clone-progress'].hidden = !running;
@@ -159,7 +170,8 @@ export function bindCloneView(elements, session, storage, openAdd) {
     elements['clone-form-error'].hidden = needsAccount || !state.formError;
     elements['clone-form-error'].textContent = state.formError;
     if (opened) dialog.showModal();
-    if (reset) source.focus();
+    if (state.rebuilding && (reset || shownForm !== state.form)) elements['cancel-clone'].focus();
+    else if (reset) source.focus();
     else if (shownForm !== state.form) {
       if (needsAccount) (hasAccounts ? access : add).focus();
       else if (reviewed || running) elements['cancel-clone'].focus();

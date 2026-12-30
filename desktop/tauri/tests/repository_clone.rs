@@ -88,6 +88,59 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn fresh_clone_preserves_remote_head_namespace_and_an_empty_default() {
+    for empty in [false, true] {
+        let f = Fixture::new();
+        let source = f.root().join("other");
+        git(f.root(), &["init", "-q", "-b", "release", "other"]);
+        if !empty {
+            git(
+                &source,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "tip",
+                ],
+            );
+            git(&source, &["branch", "HEAD/review"]);
+        }
+        let review = f.store.review_clone(&source, "other").unwrap();
+        f.store
+            .confirm_clone(review, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        let bare = f.bare.join("other.git");
+        assert_eq!(git(&bare, &["symbolic-ref", "HEAD"]), "refs/heads/release");
+        assert_eq!(
+            git(
+                &bare,
+                &["for-each-ref", "--format=%(refname)", "refs/heads/"]
+            ),
+            if empty { "" } else { "refs/heads/release" }
+        );
+        assert_eq!(
+            git(
+                &bare,
+                &["for-each-ref", "--format=%(refname)", "refs/remotes/"]
+            ),
+            if empty {
+                ""
+            } else {
+                "refs/remotes/origin/HEAD/review\nrefs/remotes/origin/release"
+            }
+        );
+        assert_eq!(
+            git(&bare, &["config", "--get-all", "remote.origin.fetch"]),
+            "+refs/heads/*:refs/remotes/origin/*"
+        );
+    }
+}
+
+#[test]
 fn review_is_read_only_and_confirm_registers_a_real_bare_clone() {
     let f = Fixture::new();
     let registry = f.store.data_dir().join("state.json");
@@ -146,6 +199,94 @@ fn advisories_recognize_the_published_clone_by_its_pending_identity() {
     );
     assert_eq!(replacement.advisories[0].path, destination);
     assert_eq!(fs::read(journal).unwrap(), checkpoint);
+}
+
+#[test]
+fn rebuild_missing_unused_repository_reuses_saved_origin_and_resumes_publication() {
+    let f = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    git(&f.source, &["branch", "feature"]);
+    git(&f.source, &["branch", "-m", "trunk"]);
+    f.store.confirm_clone(f.review(), &cancel, |_| {}).unwrap();
+    let bare = f.bare.join("api.git");
+    assert!(f.store.review_repository_rebuild("api").is_err());
+    let saved = f.root().join("saved");
+    fs::rename(&bare, &saved).unwrap();
+    let catalog = f.store.data_dir().join("state.json");
+    let before = fs::read(&catalog).unwrap();
+    assert!(f.store.review_clone(&f.source, "api").is_err());
+    let review = f.store.review_repository_rebuild("api").unwrap();
+    assert_eq!(review.source().as_ref(), f.source.to_string_lossy());
+    assert_eq!(review.destination(), bare);
+    assert!(!bare.exists());
+    assert_eq!(before, fs::read(&catalog).unwrap());
+    let pause = AtomicBool::new(false);
+    let error = f
+        .store
+        .confirm_clone(review, &pause, |phase| {
+            if phase == "Registering bare repository" {
+                pause.store(true, Ordering::Release);
+            }
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), "clone_cancelled");
+    let pending = f.store.list_clone_operations().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(before, fs::read(&catalog).unwrap());
+    let restarted = WorkspaceStore::new(f.store.data_dir().to_owned());
+    restarted
+        .resume_clone(&pending[0].id, &cancel, |_| {})
+        .unwrap();
+    assert_ne!(before, fs::read(&catalog).unwrap());
+    assert!(restarted.list_clone_operations().unwrap().is_empty());
+    let rows = restarted.list_repositories().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].issue.is_none());
+    assert_eq!(
+        git(
+            &bare,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"]
+        ),
+        "refs/heads/trunk"
+    );
+    assert_eq!(git(&bare, &["symbolic-ref", "HEAD"]), "refs/heads/trunk");
+    assert!(saved.join("HEAD").is_file());
+}
+
+#[test]
+fn rebuild_missing_repository_refuses_a_returning_folder_or_a_linked_workspace() {
+    let f = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    f.store.confirm_clone(f.review(), &cancel, |_| {}).unwrap();
+    let bare = f.bare.join("api.git");
+    let retained = f.root().join("retained");
+    let catalog = f.store.data_dir().join("state.json");
+    let before = fs::read(&catalog).unwrap();
+    fs::rename(&bare, &retained).unwrap();
+    let review = f.store.review_repository_rebuild("api").unwrap();
+    fs::rename(&retained, &bare).unwrap();
+    assert!(
+        f.store
+            .confirm_clone(review, &cancel, |_| panic!("clone started"))
+            .is_err()
+    );
+    assert_eq!(before, fs::read(&catalog).unwrap());
+    let workspace = f.root().join("work");
+    fs::create_dir(&workspace).unwrap();
+    let FolderInspection::Empty(folder) = f.store.inspect_folder(&workspace).unwrap() else {
+        panic!()
+    };
+    let id = f.store.create_workspace(folder).unwrap().id;
+    let review = f.store.review_worktree_add(&id, "api", "main").unwrap();
+    f.store
+        .confirm_worktree_add(review, &cancel, |_| {})
+        .unwrap();
+    let before = fs::read(&catalog).unwrap();
+    fs::rename(&bare, &retained).unwrap();
+    assert!(f.store.review_repository_rebuild("api").is_err());
+    assert_eq!(before, fs::read(&catalog).unwrap());
+    assert!(workspace.join("api/.git").is_file() && !bare.exists());
+    assert!(f.store.list_clone_operations().unwrap().is_empty());
 }
 
 #[test]
@@ -311,6 +452,33 @@ fn resumes_an_interrupted_stage_and_handles_publication_idempotently() {
         assert_eq!(fresh.list_repositories().unwrap().len(), 1);
         assert_eq!(fs::read_dir(&f.bare).unwrap().count(), 1);
     }
+}
+
+#[test]
+fn retry_retains_interrupted_staging_with_unverified_files() {
+    let f = Fixture::new();
+    let id = f.pause("Cloning into staging");
+    let old = fs::read_dir(&f.bare)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(old.join("unverified"), b"keep").unwrap();
+    let warned = AtomicBool::new(false);
+    f.store
+        .resume_clone(&id, &AtomicBool::new(false), |step| {
+            if step.starts_with("Retaining interrupted staging")
+                && step.contains(old.file_name().unwrap().to_str().unwrap())
+            {
+                warned.store(true, Ordering::Release);
+            }
+        })
+        .unwrap();
+    assert_eq!(fs::read(old.join("unverified")).unwrap(), b"keep");
+    assert!(warned.load(Ordering::Acquire));
+    assert!(!f.bare.join("api.git/unverified").exists());
+    assert!(f.store.list_clone_operations().unwrap().is_empty());
 }
 
 #[test]
@@ -799,6 +967,67 @@ fn an_unreachable_remote_can_be_corrected_after_a_clean_git_failure() {
             .review_remote_clone("git@example.invalid:team/api.git", "api")
             .is_ok()
     );
+}
+
+#[test]
+fn ready_clone_rechecks_reviewed_refs_and_tracking_before_registration() {
+    for change in ["additional branch", "symbolic HEAD", "upstream"] {
+        let f = Fixture::new();
+        let id = f.pause("Publishing bare repository");
+        let pending = f
+            .store
+            .data_dir()
+            .join(format!("operations/pending/{id}.json"));
+        let before = fs::read(&pending).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        let stage = f
+            .bare
+            .join(record["phase"]["stage"]["name"].as_str().unwrap());
+        match change {
+            "additional branch" => git(&stage, &["branch", "injected"]),
+            "symbolic HEAD" => git(&stage, &["symbolic-ref", "HEAD", "refs/heads/other"]),
+            _ => git(
+                &stage,
+                &["config", "--add", "branch.main.merge", "refs/heads/another"],
+            ),
+        };
+        let result = f.store.resume_clone(&id, &AtomicBool::new(false), |_| {});
+        assert!(result.is_err(), "{change}");
+        assert!(stage.exists() && !f.bare.join("api.git").exists());
+        assert_eq!(fs::read(&pending).unwrap(), before);
+        assert!(f.store.list_repositories().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn registration_rechecks_the_published_origin_after_the_last_progress_update() {
+    let f = Fixture::new();
+    let registry = fs::read(f.store.data_dir().join("state.json")).unwrap();
+    let published = f.bare.join("api.git");
+    let result = f
+        .store
+        .confirm_clone(f.review(), &AtomicBool::new(false), |step| {
+            if step == "Registering bare repository" {
+                git(
+                    &published,
+                    &[
+                        "config",
+                        "remote.origin.url",
+                        "https://example.invalid/wrong.git",
+                    ],
+                );
+            }
+        });
+    assert!(result.is_err());
+    assert_eq!(
+        git(&published, &["config", "remote.origin.url"]),
+        "https://example.invalid/wrong.git"
+    );
+    assert_eq!(
+        registry,
+        fs::read(f.store.data_dir().join("state.json")).unwrap()
+    );
+    assert_eq!(f.store.list_clone_operations().unwrap().len(), 1);
 }
 
 #[test]

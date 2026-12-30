@@ -2,9 +2,16 @@ import { displayFolder } from './workspace-session.mjs';
 
 const branchSources = {
   local: 'Local · use the existing branch',
-  origin: 'Origin · create a local branch at the reviewed commit',
+  origin: 'Origin · create a local branch tracking the reviewed branch',
   newLocal: 'Local HEAD · create a new local branch at the reviewed commit',
 };
+
+function branchDescription(entry) {
+  if (entry.offline) return 'Offline · keep the current local commit and tracking settings';
+  if (entry.previousCommit === entry.commit) return 'Origin · keep this commit and set matching tracking';
+  if (entry.previousCommit) return `Origin · fast-forward from ${entry.previousCommit.slice(0,12)} only if all local commits are preserved`;
+  return branchSources[entry.branchSource];
+}
 
 function pointerWarning(pointers) {
   if (pointers?.kind === 'pointers') {
@@ -25,7 +32,7 @@ function reviewRow(entry) {
   facts.className = 'operation-summary';
   const fields = [
     ['Branch', entry.branch, 'mono'],
-    ['Branch source', branchSources[entry.branchSource]],
+    ['Branch source', branchDescription(entry)],
     ['Reviewed commit', entry.commit, 'mono'],
     ['Checkout folder', displayFolder(entry.destination), 'mono'],
   ];
@@ -147,7 +154,7 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
     const entries = [...branches.querySelectorAll('input')].map(input => ({
       repositoryId: input.dataset.repositoryId, branch: input.value,
     }));
-    void session.reviewEntries(entries);
+    void session.reviewEntries(entries, elements['add-local-only'].checked);
   });
   elements['confirm-add'].addEventListener('click', () => session.hasPointers() ? session.acceptPointers() : session.confirm());
   elements['retry-add-catalog'].addEventListener('click', session.loadRepositories);
@@ -191,6 +198,7 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
       branchFields.clear();
       branches.replaceChildren();
       filter.value = '';
+      elements['add-local-only'].checked = false;
       shownRepositories = null;
       dialog.showModal();
     }
@@ -204,7 +212,7 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
         showBranches();
       }
     }
-    filter.disabled = elements['add-repository-list'].disabled = !editing;
+    filter.disabled = elements['add-repository-list'].disabled = elements['add-local-only'].disabled = !editing;
     if (hasOptions) for (const input of branches.querySelectorAll('input')) input.disabled = !editing;
     if (hasOptions && !reviewed && editing && (repositoriesChanged || returnedToEdit)) {
       if (shownRepositories.length === 1 && selected.size === 1) branches.querySelector('input').focus();
@@ -248,7 +256,7 @@ export function bindWorktreeAddView(elements, session, openRepositories) {
       elements['add-review-workspace'].textContent = displayFolder(reviewed.workspaceFolder);
       elements['add-review-repository'].textContent = reviewed.repositoryId;
       elements['add-review-branch'].textContent = reviewed.branch;
-      elements['add-review-source'].textContent = branchSources[reviewed.branchSource];
+      elements['add-review-source'].textContent = branchDescription(reviewed);
       elements['add-review-commit'].textContent = reviewed.commit;
       elements['add-review-destination'].textContent = displayFolder(reviewed.destination);
     }

@@ -113,6 +113,129 @@ pub(super) fn after_account_change(
     git(&seed, &["update-server-info"]);
     let tip = git(&seed, &["rev-parse", "HEAD"]);
 
+    with_private_origin(&root, &seed, &store, false, |accounts, old, url| {
+        let managed = bare.join("api.git");
+        git(&managed, &["remote", "set-url", "origin", url]);
+        let mut registry = Registry::read(store.data_dir()).unwrap();
+        registry.register_repository(
+            "api".into(),
+            url.to_owned(),
+            storage::open_directory(&managed).unwrap().identity,
+            Some(old.id.clone()),
+        );
+        registry.publish(store.data_dir(), || Ok(())).unwrap();
+        assert!(
+            store
+                .review_worktree_add(&workspace.id, "api", "private-topic")
+                .is_err()
+        );
+        let updated = change(&store, accounts, old, url);
+        let _new_secret = TestCredential(updated.id);
+        let review = store
+            .review_worktree_add(&workspace.id, "api", "private-topic")
+            .unwrap();
+        store.confirm_worktree_add(review, &cancel, |_| {}).unwrap();
+        let checkout = work.join("api");
+        assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(
+            fs::read(checkout.join("private-work")).unwrap(),
+            b"remote only"
+        );
+    });
+}
+
+#[test]
+fn provider_import_tracks_all_branches_but_checks_out_a_nondefault_only_on_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let seed = root.join("seed");
+    git(&root, &["init", "-q", "--initial-branch=trunk", "seed"]);
+    git(&seed, &["commit", "--allow-empty", "-qm", "default"]);
+    git(&seed, &["branch", "main"]);
+    git(&seed, &["switch", "-qc", "feature/report"]);
+    fs::write(seed.join("report"), b"topic only").unwrap();
+    git(&seed, &["add", "report"]);
+    git(&seed, &["commit", "-qm", "feature"]);
+    let tip = git(&seed, &["rev-parse", "HEAD"]);
+    git(&seed, &["tag", "report-tag"]);
+    git(&seed, &["switch", "trunk"]);
+    git(&seed, &["update-server-info"]);
+    let store = WorkspaceStore::new(root.join("state"));
+    let bare = root.join("bare");
+    fs::create_dir(&bare).unwrap();
+    store
+        .confirm_bare_storage(store.review_bare_storage(&bare).unwrap())
+        .unwrap();
+    let cancel = AtomicBool::new(false);
+    with_private_origin(&root, &seed, &store, true, |_, account, url| {
+        let discovered = crate::Discovery::from_provider(
+            account,
+            &Registry::read(store.data_dir()).unwrap(),
+            vec![DiscoveredRepository {
+                id: "123".into(),
+                name: "api".into(),
+                full_name: "team/api".into(),
+                clone_url: url.into(),
+            }],
+        )
+        .unwrap();
+        let review = store
+            .review_import(
+                &discovered,
+                &[crate::ImportSelection {
+                    id: "123".to_owned(),
+                    repository_id: "api".to_owned(),
+                }],
+            )
+            .unwrap();
+        let result = store.confirm_import(review, &cancel, |_| {}).unwrap();
+        let rows = serde_json::to_value(result).unwrap();
+        assert_eq!(rows["rows"][0]["status"], "completed", "{rows}");
+        let managed = bare.join("api.git");
+        let names = |namespace| {
+            git(
+                &managed,
+                &["for-each-ref", "--format=%(refname)", namespace],
+            )
+        };
+        assert_eq!(names("refs/heads"), "refs/heads/trunk");
+        assert_eq!(
+            names("refs/remotes"),
+            "refs/remotes/origin/HEAD\nrefs/remotes/origin/feature/report\nrefs/remotes/origin/main\nrefs/remotes/origin/trunk"
+        );
+        assert_eq!(git(&managed, &["symbolic-ref", "HEAD"]), "refs/heads/trunk");
+        assert_eq!(
+            git(&managed, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+            "refs/remotes/origin/trunk"
+        );
+        assert_eq!(git(&managed, &["rev-parse", "report-tag"]), tip);
+        let work = root.join("work");
+        fs::create_dir(&work).unwrap();
+        let FolderInspection::Empty(review) = store.inspect_folder(&work).unwrap() else {
+            panic!()
+        };
+        let workspace = store.create_workspace(review).unwrap();
+        let review = store
+            .review_worktree_add(&workspace.id, "api", "feature/report")
+            .unwrap();
+        assert_eq!(names("refs/heads"), "refs/heads/trunk");
+        store.confirm_worktree_add(review, &cancel, |_| {}).unwrap();
+        assert_eq!(git(&work.join("api"), &["rev-parse", "@{upstream}"]), tip);
+        assert_eq!(fs::read(work.join("api/report")).unwrap(), b"topic only");
+        assert_eq!(
+            names("refs/heads"),
+            "refs/heads/feature/report\nrefs/heads/trunk"
+        );
+    });
+}
+
+fn with_private_origin(
+    root: &Path,
+    seed: &Path,
+    store: &WorkspaceStore,
+    active: bool,
+    test: impl FnOnce(&ConnectionStore, &Connection, &str),
+) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let installation = format!(
@@ -143,9 +266,13 @@ pub(super) fn after_account_change(
         }
     }
     let _cleanup = Cleanup(&accounts);
+    let mut connection = input(Provider::Github, &installation);
+    if active {
+        connection.token = ACTIVE_TOKEN.into();
+    }
     let old = accounts
         .save_with(
-            input(Provider::Github, &installation),
+            connection,
             &Fixture::new(&[(r#"{"id":12,"login":"fixture"}"#, None)]),
         )
         .unwrap();
@@ -153,16 +280,6 @@ pub(super) fn after_account_change(
     accounts
         .authorize_git_with(&old.id, &url, |_| Ok(()))
         .unwrap();
-    let managed = bare.join("api.git");
-    git(&managed, &["remote", "set-url", "origin", &url]);
-    let mut registry = Registry::read(store.data_dir()).unwrap();
-    registry.register_repository(
-        "api".into(),
-        url.clone(),
-        storage::open_directory(&managed).unwrap().identity,
-        Some(old.id.clone()),
-    );
-    registry.publish(store.data_dir(), || Ok(())).unwrap();
     let expected = old.git_credential(ACTIVE_TOKEN);
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -214,23 +331,7 @@ pub(super) fn after_account_change(
                 "unauthenticated Git: {}",
                 String::from_utf8_lossy(&probe.stderr)
             );
-            assert!(
-                store
-                    .review_worktree_add(&workspace.id, "api", "private-topic")
-                    .is_err()
-            );
-            let updated = change(&store, &accounts, &old, &url);
-            let _new_secret = TestCredential(updated.id);
-            let review = store
-                .review_worktree_add(&workspace.id, "api", "private-topic")
-                .unwrap();
-            store.confirm_worktree_add(review, &cancel, |_| {}).unwrap();
-            let checkout = work.join("api");
-            assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), tip);
-            assert_eq!(
-                fs::read(checkout.join("private-work")).unwrap(),
-                b"remote only"
-            );
+            test(&accounts, &old, &url);
         });
     });
 }

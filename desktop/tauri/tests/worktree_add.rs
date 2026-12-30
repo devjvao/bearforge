@@ -147,10 +147,54 @@ impl Setup {
 }
 
 #[test]
+fn archive_blocked_add_keeps_worktree_and_edits_and_rejects_replaced_checkpoint() {
+    let f = Setup::new();
+    let id = f.pause("main", "Registering workspace member");
+    let checkout = f.workspace.join("api");
+    fs::write(checkout.join("notes.txt"), b"keep me").unwrap();
+    let refs = git(&f.bare, &["show-ref"]);
+    let worktrees = git(&f.bare, &["worktree", "list", "--porcelain"]);
+    let registry = f.registry();
+    let review = || {
+        f.store
+            .review_operation_archive(bearforge_tauri::ArchiveKind::Add, &id)
+            .unwrap()
+    };
+    let stale = review();
+    assert_eq!(stale.summary().entries[0].destination, checkout);
+    let pending = f
+        .store
+        .data_dir()
+        .join(format!("operations/pending/add-{id}.json"));
+    let bytes = fs::read(&pending).unwrap();
+    fs::rename(&pending, f.root.join("prior")).unwrap();
+    fs::write(&pending, &bytes).unwrap();
+    assert!(f.store.confirm_operation_archive(stale).is_err());
+    assert_eq!(fs::read(&pending).unwrap(), bytes);
+    assert!(f.store.review_clone(&f.seed, "another").is_err());
+    let path = f.store.confirm_operation_archive(review()).unwrap();
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert_eq!(fs::read(checkout.join("notes.txt")).unwrap(), b"keep me");
+    assert_eq!(git(&f.bare, &["show-ref"]), refs);
+    assert_eq!(
+        git(&f.bare, &["worktree", "list", "--porcelain"]),
+        worktrees
+    );
+    assert_eq!(f.registry(), registry);
+    assert!(f.pending().is_empty());
+    f.store.review_clone(&f.seed, "another").unwrap();
+}
+
+#[test]
 fn local_branch_attaches_offline_and_a_restart_reads_the_registered_worktree() {
     let f = Setup::new();
     fs::rename(&f.seed, f.root.join("offline")).unwrap();
-    let review = f.review("main");
+    assert!(f.store.review_worktree_add(&f.id, "api", "main").is_err());
+    let review = f
+        .store
+        .review_worktree_add_with_mode(&f.id, "api", "main", true, &AtomicBool::new(false))
+        .unwrap();
+    assert!(review.summary().offline);
     assert_eq!(
         serde_json::to_value(review.summary()).unwrap()["branchSource"],
         "local"
@@ -517,9 +561,12 @@ fn origin_preview_pins_without_fetching_and_confirmation_creates_just_the_named_
         b"origin only"
     );
     assert_eq!(
-        git(&f.bare, &["for-each-ref", "--format=%(refname)"])
-            .lines()
-            .count(),
+        git(
+            &f.bare,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"]
+        )
+        .lines()
+        .count(),
         2
     );
     assert!(f.pending().is_empty());
@@ -528,6 +575,7 @@ fn origin_preview_pins_without_fetching_and_confirmation_creates_just_the_named_
 #[test]
 fn unreachable_origin_and_invalid_inputs_never_start_an_operation() {
     let f = Setup::new();
+    let initial_refs = git(&f.bare, &["show-ref"]);
     f.origin_branch("release-more");
     let before = f.registry();
     for branch in ["", "HEAD", "-f", "bad..ref", "main~1", "@{-1}"] {
@@ -555,10 +603,7 @@ fn unreachable_origin_and_invalid_inputs_never_start_an_operation() {
     assert_eq!(f.registry(), before);
     assert!(f.pending().is_empty());
     assert!(!f.workspace.join("api").exists());
-    assert_eq!(
-        git(&f.bare, &["for-each-ref", "--format=%(refname)"]),
-        "refs/heads/main"
-    );
+    assert_eq!(git(&f.bare, &["show-ref"]), initial_refs);
 }
 
 #[test]
@@ -889,11 +934,15 @@ fn resuming_an_add_verifies_each_effect_and_preserves_post_publication_commits()
         assert_eq!(fresh.workspace_status(&f.id).unwrap().rows.len(), 1);
         assert!(fresh.list_worktree_add_operations().unwrap().is_empty());
         assert_eq!(
-            git(&f.bare, &["for-each-ref", "--format=%(refname)"])
-                .lines()
-                .count(),
+            git(
+                &f.bare,
+                &["for-each-ref", "--format=%(refname)", "refs/heads/"]
+            )
+            .lines()
+            .count(),
             2
         );
+        assert!(git(&f.bare, &["for-each-ref", "refs/bearforge/"]).is_empty());
     }
 }
 
@@ -1494,3 +1543,447 @@ mod inspection;
 
 #[path = "worktree_add/local_creation.rs"]
 mod local_creation;
+
+#[test]
+fn cli_parity_fresh_clone_keeps_only_the_advertised_default_local() {
+    let f = Setup::new();
+    git(&f.seed, &["branch", "-m", "trunk"]);
+    git(&f.seed, &["branch", "main"]);
+    let default = git(&f.seed, &["rev-parse", "HEAD"]);
+    let topic = f.origin_branch("feature/report");
+    git(&f.seed, &["tag", "topic-only"]);
+    git(&f.seed, &["checkout", "-q", "trunk"]);
+    let clone = f.store.review_clone(&f.seed, "multi").unwrap();
+    f.store
+        .confirm_clone(clone, &AtomicBool::new(false), |_| {})
+        .unwrap();
+    let bare = f.bare.with_file_name("multi.git");
+    assert_eq!(git(&bare, &["symbolic-ref", "HEAD"]), "refs/heads/trunk");
+    assert_eq!(
+        git(
+            &bare,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"]
+        ),
+        "refs/heads/trunk"
+    );
+    assert_eq!(
+        git(&bare, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+        "refs/remotes/origin/trunk"
+    );
+    for (name, expected) in [
+        ("trunk", &default),
+        ("main", &default),
+        ("feature/report", &topic),
+    ] {
+        assert_eq!(
+            &git(
+                &bare,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/remotes/origin/{name}")
+                ]
+            ),
+            expected
+        );
+    }
+    assert_eq!(git(&bare, &["rev-parse", "refs/tags/topic-only"]), topic);
+    assert_eq!(
+        git(
+            &bare,
+            &["for-each-ref", "--format=%(upstream)", "refs/heads/trunk"]
+        ),
+        "refs/remotes/origin/trunk"
+    );
+}
+
+#[test]
+fn resume_before_membership_checks_the_upstream_without_losing_user_edits() {
+    let f = Setup::new();
+    f.origin_branch("release");
+    let id = f.pause("release", "Registering workspace member");
+    let checkout = f.workspace.join("api");
+    fs::write(checkout.join("notes"), b"keep").unwrap();
+    git(
+        &f.bare,
+        &[
+            "config",
+            "--add",
+            "branch.release.merge",
+            "refs/heads/other",
+        ],
+    );
+    let catalog = f.registry();
+    let cancel = AtomicBool::new(false);
+    assert!(f.store.resume_worktree_add(&id, &cancel, |_| {}).is_err());
+    assert_eq!(catalog, f.registry());
+    assert_eq!(f.pending().len(), 1);
+    git(
+        &f.bare,
+        &[
+            "config",
+            "--unset",
+            "branch.release.merge",
+            "refs/heads/other",
+        ],
+    );
+    f.store.resume_worktree_add(&id, &cancel, |_| {}).unwrap();
+    assert!(f.pending().is_empty());
+    assert_eq!(fs::read(checkout.join("notes")).unwrap(), b"keep");
+}
+
+#[test]
+fn add_refuses_a_divergent_uncached_origin_without_advancing_any_public_ref() {
+    let f = Setup::new();
+    let local = git(
+        &f.bare,
+        &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "local"],
+    );
+    git(&f.bare, &["update-ref", "refs/heads/main", &local]);
+    git(&f.seed, &["commit", "--allow-empty", "-qm", "independent"]);
+    let refs = git(&f.bare, &["show-ref"]);
+    let catalog = f.registry();
+    let review = f.review("main");
+    let result = f
+        .store
+        .confirm_worktree_add(review, &AtomicBool::new(false), |_| {});
+    assert!(result.unwrap_err().to_string().contains("diverged"));
+    assert_eq!(refs, git(&f.bare, &["show-ref"]));
+    assert_eq!(catalog, f.registry());
+    assert!(!f.workspace.join("api").exists() && f.pending().is_empty());
+}
+
+#[test]
+fn add_advances_only_the_reviewed_matching_tracking_branch() {
+    for cached in [true, false] {
+        let f = Setup::new();
+        let old = git(&f.bare, &["rev-parse", "HEAD"]);
+        fs::write(f.seed.join("tracked.txt"), b"advanced").unwrap();
+        git(&f.seed, &["commit", "-qam", "advanced"]);
+        let latest = git(&f.seed, &["rev-parse", "HEAD"]);
+        if cached {
+            git(&f.bare, &["fetch", "origin"]);
+        }
+        let refs = git(&f.bare, &["show-ref"]);
+        let review = f.review("main");
+        assert_eq!(review.summary().commit, latest);
+        assert_eq!(git(&f.bare, &["show-ref"]), refs);
+        assert_eq!(git(&f.bare, &["rev-parse", "HEAD"]), old);
+        assert_eq!(
+            command(&f.bare, &["cat-file", "-e", &latest])
+                .status
+                .success(),
+            cached
+        );
+        f.confirm(review);
+        let checkout = f.workspace.join("api");
+        assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), latest);
+        assert_eq!(git(&checkout, &["rev-parse", "@{upstream}"]), latest);
+        assert_eq!(fs::read(checkout.join("tracked.txt")).unwrap(), b"advanced");
+        assert!(git(&f.bare, &["for-each-ref", "refs/bearforge/"]).is_empty());
+    }
+}
+
+#[test]
+fn a_local_branch_without_an_upstream_needs_explicit_preservation_when_origin_matches() {
+    let f = Setup::new();
+    git(&f.bare, &["branch", "--unset-upstream", "main"]);
+    let old = git(&f.bare, &["rev-parse", "main"]);
+    let config = fs::read(f.bare.join("config")).unwrap();
+    let before = f.registry();
+    git(&f.seed, &["commit", "--allow-empty", "-qm", "remote only"]);
+    git(&f.bare, &["fetch", "origin"]);
+    assert!(f.store.review_worktree_add(&f.id, "api", "main").is_err());
+    assert_eq!(f.registry(), before);
+    assert!(f.pending().is_empty());
+    let local = f
+        .store
+        .review_worktree_add_with_mode(&f.id, "api", "main", true, &AtomicBool::new(false))
+        .unwrap();
+    f.confirm(local);
+    assert_eq!(git(&f.workspace.join("api"), &["rev-parse", "HEAD"]), old);
+    assert_eq!(fs::read(f.bare.join("config")).unwrap(), config);
+}
+
+#[test]
+fn add_does_not_infer_a_fast_forward_from_shallow_or_promisor_history() {
+    let f = Setup::new();
+    let old = git(&f.bare, &["rev-parse", "HEAD"]);
+    git(&f.seed, &["commit", "--allow-empty", "-qm", "new"]);
+    git(&f.bare, &["fetch", "origin"]);
+    let refs = git(&f.bare, &["show-ref"]);
+    let prior = f.registry();
+    let refused = || {
+        assert!(f.store.review_worktree_add(&f.id, "api", "main").is_err());
+        assert_eq!(git(&f.bare, &["show-ref"]), refs);
+        assert_eq!(f.registry(), prior);
+        assert!(!f.workspace.join("api").exists() && f.pending().is_empty());
+    };
+    fs::write(f.bare.join("shallow"), format!("{old}\n")).unwrap();
+    refused();
+    fs::remove_file(f.bare.join("shallow")).unwrap();
+    git(&f.bare, &["config", "remote.origin.promisor", "true"]);
+    refused();
+    git(&f.bare, &["config", "--unset", "remote.origin.promisor"]);
+    git(&f.bare, &["config", "extensions.partialClone", "origin"]);
+    refused();
+}
+
+#[test]
+fn add_keeps_local_commits_and_stops_on_divergence_or_a_moved_remote() {
+    let f = Setup::new();
+    let local = git(
+        &f.bare,
+        &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "local"],
+    );
+    git(&f.bare, &["update-ref", "refs/heads/main", &local]);
+    let ahead = f.review("main");
+    assert_eq!(ahead.summary().commit, local);
+    git(&f.seed, &["commit", "--allow-empty", "-qm", "unrelated"]);
+    assert!(
+        f.store
+            .confirm_worktree_add(ahead, &AtomicBool::new(false), |_| {})
+            .is_err()
+    );
+    git(&f.bare, &["fetch", "origin"]);
+    let refs = git(&f.bare, &["show-ref"]);
+    assert!(f.store.review_worktree_add(&f.id, "api", "main").is_err());
+    assert_eq!(git(&f.bare, &["show-ref"]), refs);
+    assert!(!f.workspace.join("api").exists());
+    assert!(f.pending().is_empty());
+}
+
+#[test]
+fn cli_parity_origin_branch_created_after_import_tracks_its_own_tip() {
+    let f = Setup::new();
+    let tip = f.origin_branch("feature/late");
+    let refs = git(&f.bare, &["show-ref"]);
+    let review = f.review("feature/late");
+    assert_eq!(review.summary().commit, tip);
+    assert_eq!(git(&f.bare, &["show-ref"]), refs);
+    f.confirm(review);
+    let checkout = f.workspace.join("api");
+    assert_eq!(
+        git(&checkout, &["symbolic-ref", "HEAD"]),
+        "refs/heads/feature/late"
+    );
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(
+        git(
+            &checkout,
+            &[
+                "for-each-ref",
+                "--format=%(upstream)",
+                "refs/heads/feature/late"
+            ]
+        ),
+        "refs/remotes/origin/feature/late"
+    );
+    assert_eq!(git(&checkout, &["rev-parse", "@{upstream}"]), tip);
+}
+
+#[test]
+fn cli_parity_origin_add_rechecks_tracking_before_creating_a_branch() {
+    let f = Setup::new();
+    f.origin_branch("review");
+    git(
+        &f.bare,
+        &[
+            "config",
+            "--replace-all",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    git(&f.bare, &["fetch", "origin"]);
+    let review = f.review("review");
+    let prior = f.registry();
+    git(&f.bare, &["config", "branch.review.remote", "origin"]);
+    git(
+        &f.bare,
+        &["config", "branch.review.merge", "refs/heads/main"],
+    );
+    let result = f
+        .store
+        .confirm_worktree_add(review, &AtomicBool::new(false), |_| {});
+    assert!(
+        result.is_err(),
+        "attached a branch tracking origin/main after review"
+    );
+    assert_eq!(f.registry(), prior);
+    assert!(!f.workspace.join("api").exists());
+    assert!(
+        !command(&f.bare, &["show-ref", "--verify", "refs/heads/review"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        git(&f.bare, &["config", "--get-all", "branch.review.merge"]),
+        "refs/heads/main"
+    );
+}
+
+#[test]
+fn cli_parity_local_add_rejects_multiple_merge_targets() {
+    let f = Setup::new();
+    f.origin_branch("other");
+    git(
+        &f.bare,
+        &[
+            "config",
+            "--replace-all",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    git(&f.bare, &["fetch", "origin"]);
+    git(
+        &f.bare,
+        &["config", "--replace-all", "branch.main.remote", "origin"],
+    );
+    git(
+        &f.bare,
+        &[
+            "config",
+            "--replace-all",
+            "branch.main.merge",
+            "refs/heads/other",
+        ],
+    );
+    git(
+        &f.bare,
+        &["config", "--add", "branch.main.merge", "refs/heads/main"],
+    );
+    let prior = f.registry();
+    assert!(
+        f.store.review_worktree_add(&f.id, "api", "main").is_err(),
+        "review accepted two upstream merge targets"
+    );
+    assert_eq!(f.registry(), prior);
+    assert!(f.pending().is_empty());
+    assert!(!f.workspace.join("api").exists());
+}
+
+#[test]
+fn add_rechecks_case_aliases_even_when_packed_heads_have_the_same_tip() {
+    let f = Setup::new();
+    let review = f.review("main");
+    let prior = f.registry();
+    git(&f.bare, &["pack-refs", "--all"]);
+    let packed = f.bare.join("packed-refs");
+    let tip = git(&f.bare, &["rev-parse", "HEAD"]);
+    let refs = fs::read_to_string(&packed).unwrap().replace(
+        &format!("{tip} refs/heads/main\n"),
+        &format!("{tip} refs/heads/Main\n{tip} refs/heads/main\n"),
+    );
+    fs::write(&packed, &refs).unwrap();
+    let heads = f.bare.join("refs/heads");
+    fs::create_dir_all(&heads).unwrap();
+    // A real loose ref permits a read-only volume check on overlay filesystems.
+    fs::write(heads.join("alias-probe"), format!("{tip}\n")).unwrap();
+    let aliases = heads.join("Alias-probe").is_file();
+    if aliases {
+        for name in ["Main", "main"] {
+            assert!(
+                f.store.review_worktree_add(&f.id, "api", name).is_err(),
+                "{name}"
+            );
+        }
+        assert!(
+            f.store
+                .confirm_worktree_add(review, &AtomicBool::new(false), |_| {})
+                .is_err()
+        );
+        assert_eq!(f.registry(), prior);
+        assert!(f.pending().is_empty());
+        assert!(!f.workspace.join("api").exists());
+        assert_eq!(fs::read_to_string(&packed).unwrap(), refs);
+    } else {
+        f.confirm(review);
+    }
+}
+
+#[test]
+fn cli_parity_case_distinct_branches_cannot_change_another_checkouts_head() {
+    let f = Setup::new();
+    let a = git(&f.seed, &["rev-parse", "HEAD"]);
+    fs::write(f.seed.join("tracked.txt"), "lowercase content").unwrap();
+    git(&f.seed, &["commit", "-qam", "lowercase"]);
+    let b = git(&f.seed, &["rev-parse", "HEAD"]);
+    // Model a case-sensitive server on a case-insensitive test volume, like
+    // TestClonePreservesCaseDistinctRefs in internal/gitcli/ref_storage_test.go.
+    fs::write(f.seed.join(".git/packed-refs"), format!(
+        "# pack-refs with: peeled fully-peeled sorted\n{a} refs/heads/Feature\n{b} refs/heads/feature\n"
+    )).unwrap();
+    let lower_root = f.root.join("another");
+    let other = register_folder(&f.store, &lower_root);
+    let insensitive = f.bare.with_file_name("API.git").is_dir();
+    let supports_reftable = command(
+        &f.root,
+        &["init", "--bare", "--ref-format=reftable", "probe.git"],
+    )
+    .status
+    .success();
+    let refused = |reason: String| {
+        let reason = reason.to_lowercase();
+        assert!(
+            ["case", "ref format", "collision", "spelling", "reftable"]
+                .iter()
+                .any(|word| reason.contains(word)),
+            "unrelated refusal: {reason}"
+        );
+    };
+    let clone = f.store.review_clone(&f.seed, "pair").and_then(|review| {
+        f.store
+            .confirm_clone(review, &AtomicBool::new(false), |_| {})
+    });
+    if let Err(e) = clone {
+        assert!(
+            insensitive && !supports_reftable,
+            "unexpected clone refusal: {e}"
+        );
+        refused(e.to_string());
+        assert!(!f.bare.with_file_name("pair.git").exists());
+        return;
+    }
+    let bare = f.bare.with_file_name("pair.git");
+    let remote_names = git(
+        &bare,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/remotes/origin/",
+        ],
+    );
+    if insensitive {
+        assert_eq!(git(&bare, &["rev-parse", "--show-ref-format"]), "reftable");
+    }
+    // Git's files backend can report success while keeping only one of the pair.
+    for (branch, tip) in [("Feature", &a), ("feature", &b)] {
+        let name = format!("refs/remotes/origin/{branch}");
+        assert!(
+            remote_names.lines().any(|r| r == name),
+            "lost exact tracking ref {name}"
+        );
+        assert_eq!(&git(&bare, &["rev-parse", "--verify", &name]), tip);
+    }
+    for (id, branch, expected) in [(&f.id, "Feature", &a), (&other, "feature", &b)] {
+        let review = f.store.review_worktree_add(id, "pair", branch).unwrap();
+        assert_eq!(&review.summary().commit, expected);
+        f.store
+            .confirm_worktree_add(review, &AtomicBool::new(false), |_| {})
+            .unwrap();
+    }
+    let upper = f.workspace.join("pair");
+    let lower = lower_root.join("pair");
+    assert_eq!(git(&lower, &["rev-parse", "HEAD"]), b);
+    fs::write(upper.join("tracked.txt"), "change only Feature").unwrap();
+    git(&upper, &["commit", "-qam", "upper only"]);
+    assert_eq!(git(&lower, &["symbolic-ref", "HEAD"]), "refs/heads/feature");
+    assert_eq!(
+        git(&lower, &["rev-parse", "HEAD"]),
+        b,
+        "committing to Feature moved feature"
+    );
+    assert!(git(&lower, &["status", "--porcelain"]).is_empty());
+}

@@ -23,19 +23,23 @@ impl Git {
                 directory.push(a);
                 continue;
             }
-            if a.to_lowercase() != b.to_lowercase() {
+            if a.is_ascii() && b.is_ascii() && !a.eq_ignore_ascii_case(b)
+                || !crate::storage::names::equivalent_child_name(a.as_ref(), b.as_ref(), false)
+            {
                 return Ok(false);
             }
             if reftable.is_none() {
-                // Older files-only Git returns the unknown option unchanged.
+                let root = crate::storage::open_directory(bare)
+                    .map_err(|_| "Could not verify the ref storage directory.")?;
                 *reftable = Some(
-                    self.inspect_clone_cancellable(
-                        bare,
-                        &["rev-parse", "--show-ref-format"],
-                        cancel,
-                    )?
-                    .trim_ascii_end()
-                        == b"reftable",
+                    match self
+                        .verified_recovery_ref_storage_at(&root, cancel)?
+                        .as_deref()
+                    {
+                        Some("reftable") => true,
+                        None | Some("files") => false,
+                        Some(_) => return Err("Could not verify the ref storage format.".into()),
+                    },
                 );
             }
             if *reftable == Some(true) {
@@ -43,7 +47,11 @@ impl Git {
             }
             // A files ref must keep the reviewed spelling at every path
             // component, including directories shared with sibling branches.
-            return Ok(case_sensitive(&directory) != Some(true));
+            return Ok(crate::storage::names::equivalent_child_name(
+                a.as_ref(),
+                b.as_ref(),
+                case_sensitive(&directory) == Some(true),
+            ));
         }
     }
 }
