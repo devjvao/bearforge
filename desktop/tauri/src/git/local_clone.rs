@@ -170,30 +170,21 @@ impl Git {
         let entries = self.protected_directories(cancel)?;
         let trust = self.upload_trust_file(source, &entries, cancel)?;
         let source = git_path(source)?;
-        let destination = git_path(destination)?;
-        let mut command = self.isolated_command();
-        if let Some(file) = trust.as_ref() {
-            // Local upload-pack clears command-line config when spawning. A
-            // protected file containing only these source paths survives the hop.
-            command.env("GIT_CONFIG_GLOBAL", file.as_os_str());
-        }
-        // The normal pack transport makes an independent object store even if the
-        // source uses alternates. The explicit protocol allowlist excludes network.
-        command
-            .env("GIT_ALLOW_PROTOCOL", "file")
-            .args([
-                "clone",
-                "--bare",
-                "--no-local",
-                "--no-recurse-submodules",
-                "--origin=origin",
-                "--template=",
-                "--",
-                &source,
-                &destination,
-            ])
-            .stdout(Stdio::null());
-        run_clone(command, cancel, CLONE_TIMEOUT)
+        self.clone_default_branch(
+            &source,
+            destination,
+            cancel,
+            "Git could not clone the local repository",
+            || {
+                let mut command = self.isolated_command();
+                if let Some(file) = trust.as_ref() {
+                    // Local upload-pack drops command-line config when spawning.
+                    command.env("GIT_CONFIG_GLOBAL", file.as_os_str());
+                }
+                command.env("GIT_ALLOW_PROTOCOL", "file");
+                Ok(command)
+            },
+        )
     }
 
     pub(super) fn upload_trust_file(
@@ -382,6 +373,7 @@ pub(super) fn git_path(path: &Path) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+#[cfg(test)]
 pub(super) fn run_clone(
     command: Command,
     cancel: &AtomicBool,

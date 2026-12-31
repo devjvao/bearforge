@@ -4,11 +4,14 @@ mod bare_storage;
 mod checkout_recovery;
 pub use checkout_recovery::{
     CheckoutRecoveryRegistration, CheckoutRecoveryReview, CheckoutRecoverySummary,
+    CheckoutReleaseReview,
 };
 pub mod connections;
 mod git;
 pub use git::RecoveryRegistration;
+mod operation_archive;
 mod operation_file;
+pub use operation_archive::{ArchiveKind, OperationArchiveReview, OperationArchiveSummary};
 mod path_issue;
 mod recovery_backup;
 mod recovery_operation;

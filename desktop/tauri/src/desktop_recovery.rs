@@ -19,6 +19,7 @@ const REPAIR_CANCELED: &str = "The recovery review was canceled or replaced.";
 enum RepairReview {
     Relocate(WorkspaceRelocationReview),
     Recreate(CheckoutRecoveryReview),
+    Release(bearforge_tauri::CheckoutReleaseReview),
     Remove(WorkspaceRemovalReview),
 }
 
@@ -103,6 +104,7 @@ impl RepairRequests {
                 (serde_json::to_value(review.summary()), review.can_confirm())
             }
             RepairReview::Remove(review) => (serde_json::to_value(review), review.can_confirm()),
+            RepairReview::Release(review) => (serde_json::to_value(review), true),
         };
         let mut summary = summary.map_err(|_| "Could not display the recovery review.")?;
         summary["canConfirm"] = can_confirm.into();
@@ -158,6 +160,29 @@ pub(crate) async fn review_missing_checkout(
         store
             .review_checkout_recovery_cancellable(&workspace_id, &repository_id, &cancel)
             .map(|review| Some(RepairReview::Recreate(review)))
+            .map_err(workspace_read_error)
+    })
+    .await
+    .map_err(|error| error.to_string().into())
+    .and_then(|result| result);
+    repair_requests(&state)?
+        .resolve_review(request_id, result)?
+        .ok_or_else(|| REPAIR_CANCELED.into())
+}
+
+#[tauri::command]
+pub(crate) async fn review_checkout_release(
+    state: State<'_, DesktopState>,
+    workspace_id: String,
+    repository_id: String,
+    request_id: String,
+) -> Result<RepairChoice, InvokeError> {
+    let cancel = claim_repair(&state, &request_id)?;
+    let store = state.store.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .review_checkout_release(&workspace_id, &repository_id, &cancel)
+            .map(|review| Some(RepairReview::Release(review)))
             .map_err(workspace_read_error)
     })
     .await
@@ -227,6 +252,9 @@ pub(crate) async fn confirm_recovery_repair(
             RepairReview::Recreate(review) => {
                 store.confirm_checkout_recovery(review, run.cancelled(), progress)
             }
+            RepairReview::Release(review) => {
+                store.confirm_checkout_release(review, run.cancelled(), progress)
+            }
             RepairReview::Remove(review) => {
                 store.confirm_workspace_removal(review, run.cancelled(), progress)
             }
@@ -249,6 +277,11 @@ pub(crate) async fn list_recovery_operations(
         operations.extend(
             store
                 .list_checkout_recoveries()
+                .map_err(workspace_read_error)?,
+        );
+        operations.extend(
+            store
+                .list_checkout_releases()
                 .map_err(workspace_read_error)?,
         );
         operations.extend(
@@ -279,6 +312,9 @@ pub(crate) async fn resume_recovery_repair(
             }
             RecoveryOperationKind::Recreate => {
                 store.resume_checkout_recovery(&id, run.cancelled(), progress)
+            }
+            RecoveryOperationKind::Release => {
+                store.resume_checkout_release(&id, run.cancelled(), progress)
             }
             RecoveryOperationKind::Remove => {
                 store.resume_workspace_removal(&id, run.cancelled(), progress)

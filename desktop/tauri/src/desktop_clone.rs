@@ -7,6 +7,66 @@ use tauri::{AppHandle, State};
 use crate::{DesktopState, select_folder, selection};
 
 #[derive(Serialize)]
+pub(crate) struct ReviewedArchive {
+    token: String,
+    #[serde(flatten)]
+    details: bearforge_tauri::OperationArchiveSummary,
+}
+
+#[tauri::command]
+pub(crate) async fn review_operation_archive(
+    state: State<'_, DesktopState>,
+    kind: bearforge_tauri::ArchiveKind,
+    id: String,
+) -> Result<ReviewedArchive, String> {
+    let generation = selection(&state.archive_selection)?.begin();
+    let store = state.store.clone();
+    let review =
+        tauri::async_runtime::spawn_blocking(move || store.review_operation_archive(kind, &id))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+    let mut slot = selection(&state.archive_selection)?;
+    if slot.generation != generation {
+        return Err("A newer archive review is open.".into());
+    }
+    let result = ReviewedArchive {
+        token: generation.to_string(),
+        details: review.summary().clone(),
+    };
+    slot.review = Some(review);
+    Ok(result)
+}
+
+#[tauri::command]
+pub(crate) fn cancel_operation_archive(
+    state: State<'_, DesktopState>,
+    token: String,
+) -> Result<(), String> {
+    selection(&state.archive_selection)?.cancel(&token);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn confirm_operation_archive(
+    state: State<'_, DesktopState>,
+    token: String,
+) -> Result<PathBuf, String> {
+    let run = state.operations.start(format!("archive-{token}"))?;
+    let review = selection(&state.archive_selection)?
+        .take_review(&token)
+        .ok_or("Review the pending operation again before archiving.")?;
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _run = run;
+        store.confirm_operation_archive(review)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
 pub(crate) struct ReviewedAbandon {
     token: String,
     #[serde(flatten)]
@@ -68,6 +128,7 @@ pub(crate) async fn confirm_clone_abandon(
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReviewedClone {
     token: String,
+    rebuild: bool,
     repository_id: String,
     source: String,
     source_kind: CloneSourceKind,
@@ -113,12 +174,37 @@ pub(crate) async fn review_repository_clone(
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
+    finish_clone_review(&state, generation, review)
+}
+
+#[tauri::command]
+pub(crate) async fn review_repository_rebuild(
+    state: State<'_, DesktopState>,
+    repository_id: String,
+) -> Result<ReviewedClone, String> {
+    let generation = selection(&state.clone_selection)?.begin();
+    let store = state.store.clone();
+    let review = tauri::async_runtime::spawn_blocking(move || {
+        store.review_repository_rebuild(&repository_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    finish_clone_review(&state, generation, review)
+}
+
+fn finish_clone_review(
+    state: &DesktopState,
+    generation: u64,
+    review: CloneReview,
+) -> Result<ReviewedClone, String> {
     let mut slot = selection(&state.clone_selection)?;
     if slot.generation != generation {
         return Err("A newer clone review is open. Review the repository again.".into());
     }
     let result = ReviewedClone {
         token: generation.to_string(),
+        rebuild: review.is_rebuild(),
         source: review.source().into_owned(),
         source_kind: review.source_kind(),
         connection_id: review.connection_id().map(str::to_owned),

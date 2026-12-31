@@ -402,6 +402,50 @@ fn invalid_operation_ids_and_changed_nested_destinations_cannot_resume() {
 }
 
 #[test]
+fn archive_blocked_import_keeps_the_completed_row_and_full_checkpoint() {
+    let f = Fixture::new();
+    let mut batch = Batch::new(&f.review(vec![f.row("first"), f.row("second")]));
+    f.stage(&mut batch, 0);
+    let data = f.store.data_dir();
+    batch.save(data, true).unwrap();
+    let paused = AtomicBool::new(false);
+    f.store
+        .resume_import(&batch.id, &paused, |phase| {
+            if phase == "Importing second" {
+                paused.store(true, Ordering::Release);
+            }
+        })
+        .unwrap();
+    let saved = f.bare.join("saved-first.git");
+    fs::rename(f.bare.join("first.git"), &saved).unwrap();
+    assert!(
+        f.store
+            .resume_import(&batch.id, &AtomicBool::new(false), |_| panic!("resumed"))
+            .is_err()
+    );
+    let registry = fs::read(data.join("state.json")).unwrap();
+    let pending = data.join("operations/pending").join(batch.filename());
+    let bytes = fs::read(&pending).unwrap();
+    let review = f
+        .store
+        .review_operation_archive(crate::ArchiveKind::Import, &batch.id)
+        .unwrap();
+    let summary = review.summary();
+    assert_eq!(summary.entries.len(), 2);
+    assert!(summary.entries[0].registered && !summary.entries[0].present);
+    assert!(!summary.entries[1].registered);
+    assert!(!summary.archive.exists());
+    assert!(check_pending_operations(data).is_err());
+    let archived = f.store.confirm_operation_archive(review).unwrap();
+    assert_eq!(fs::read(archived).unwrap(), bytes);
+    assert_eq!(registry, fs::read(data.join("state.json")).unwrap());
+    assert!(saved.join("HEAD").exists());
+    assert!(!f.bare.join("second.git").exists());
+    assert!(f.store.list_import_operations().unwrap().is_empty());
+    check_pending_operations(data).unwrap();
+}
+
+#[test]
 fn completed_row_must_still_be_its_published_directory_on_restart() {
     let f = Fixture::new();
     let mut batch = Batch::new(&f.review(vec![f.row("first"), f.row("second")]));

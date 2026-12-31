@@ -1,6 +1,54 @@
 use crate::storage::{self, DirectoryIdentity};
 use std::{io, path::Path};
 
+/// Retain a verified Git administrative directory without replacing any
+/// existing entry. Keep both parents bound through the move.
+pub(crate) fn retain_child(
+    from: &storage::OpenDirectory,
+    name: &std::ffi::OsStr,
+    expected: &DirectoryIdentity,
+    to: &storage::OpenDirectory,
+    retained: &std::ffi::OsStr,
+) -> io::Result<()> {
+    storage::require_leaf(name)?;
+    storage::require_leaf(retained)?;
+    from.verify_location()?;
+    to.verify_location()?;
+    if &from.open_child(name)?.identity != expected {
+        return Err(io::Error::other(
+            "The Git registration changed before retention.",
+        ));
+    }
+    #[cfg(windows)]
+    publish(&from.path.join(name), &to.path.join(retained), expected)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{RenameFlags, renameat_with};
+        if !from.owner_controls_names()? || !to.owner_controls_names()? {
+            return Err(io::Error::other(
+                "The Git metadata folders allow changes by other users.",
+            ));
+        }
+        renameat_with(
+            from.handle(),
+            name,
+            to.handle(),
+            retained,
+            RenameFlags::NOREPLACE,
+        )?;
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    return Err(io::Error::other(
+        "Exclusive directory retention is unavailable.",
+    ));
+    from.verify_location()?;
+    to.verify_location()?;
+    if &to.open_child(retained)?.identity != expected {
+        return Err(io::Error::other("The retained Git registration changed."));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(crate) fn publish_private_child(
     source_parent: &storage::OpenDirectory,

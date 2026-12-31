@@ -94,11 +94,18 @@ pub(crate) async fn review_worktree_add(
     workspace_id: String,
     repository_id: String,
     branch: String,
+    offline: Option<bool>,
 ) -> Result<ReviewedWorktree, String> {
     let generation = worktree_selection(&state)?.begin_single();
     let store = state.store.clone();
     let review = tauri::async_runtime::spawn_blocking(move || {
-        store.review_worktree_add(&workspace_id, &repository_id, &branch)
+        store.review_worktree_add_with_mode(
+            &workspace_id,
+            &repository_id,
+            &branch,
+            offline.unwrap_or(false),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -188,6 +195,7 @@ pub(crate) async fn review_worktree_add_batch(
     workspace_id: String,
     entries: Vec<WorktreeAddBatchSelection>,
     request_id: String,
+    offline: Option<bool>,
 ) -> Result<ReviewedWorktreeBatch, InvokeError> {
     let (generation, cancel) = {
         let mut slot = worktree_selection(&state).map_err(batch_review_error)?;
@@ -198,8 +206,12 @@ pub(crate) async fn review_worktree_add_batch(
     };
     let store = state.store.clone();
     let reviewed = tauri::async_runtime::spawn_blocking(move || {
-        let review =
-            store.review_worktree_add_batch_cancellable(&workspace_id, &entries, &cancel)?;
+        let review = store.review_worktree_add_batch_with_mode(
+            &workspace_id,
+            &entries,
+            offline.unwrap_or(false),
+            &cancel,
+        )?;
         let result = ReviewedWorktreeBatch {
             token: generation.to_string(),
             entries: review.summaries().cloned().collect(),

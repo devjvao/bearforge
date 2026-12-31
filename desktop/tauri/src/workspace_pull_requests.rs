@@ -44,10 +44,10 @@ fn choose_connection<'a>(
             "The selected connection does not match this repository origin.".into()
         });
     }
-    if let Some(connection) = bound.and_then(|id| connections.iter().find(|c| c.id == id))
-        && connection.repository_key(origin)?.is_some()
-    {
-        return Ok(connection);
+    if let Some(id) = bound {
+        return matches.find(|c| c.id == id).ok_or_else(|| {
+            "This repository's connection is unavailable. Reassign it or choose a matching account for this inspection.".into()
+        });
     }
     let first = matches
         .next()
@@ -183,6 +183,13 @@ mod tests {
             make("c", "https://forge.example"),
         ];
         let origin = "git@github.com:team/repo.git";
+        assert!(choose_connection(&connections[..1], None, Some("disconnected"), origin).is_err());
+        assert_eq!(
+            choose_connection(&connections[..1], Some("a"), Some("disconnected"), origin)
+                .unwrap()
+                .id,
+            "a"
+        );
         assert!(choose_connection(&connections, None, None, origin).is_err());
         assert_eq!(
             choose_connection(&connections, None, Some("b"), origin)

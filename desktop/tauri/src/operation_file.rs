@@ -18,8 +18,8 @@ pub(crate) struct BoundPending<'a> {
     checkpoint: RefCell<Option<Checkpoint>>,
 }
 
-#[derive(PartialEq)]
-struct Checkpoint {
+#[derive(Clone, PartialEq)]
+pub(crate) struct Checkpoint {
     filename: String,
     identity: storage::DirectoryIdentity,
     bytes: Vec<u8>,
@@ -163,6 +163,72 @@ impl<'a> BoundPending<'a> {
             return Err(checkpoint_changed());
         }
         Ok(())
+    }
+
+    pub(crate) fn reviewed_checkpoint(&self, filename: &str) -> Result<Checkpoint, WorkspaceError> {
+        self.inspect_only(filename)?;
+        let current = self.observe_checkpoint(filename)?;
+        if self.checkpoint.borrow().as_ref() != Some(&current) {
+            return Err(checkpoint_changed());
+        }
+        Ok(current)
+    }
+
+    /// Publish the exact reviewed bytes outside pending before retiring the
+    /// checkpoint. A crash between these steps can leave both names in place.
+    pub(crate) fn archive(
+        &self,
+        reviewed: &Checkpoint,
+        recheck: impl Fn() -> Result<(), WorkspaceError>,
+    ) -> Result<(), WorkspaceError> {
+        let filename = &reviewed.filename;
+        let name = OsStr::new(filename);
+        self.sync_for_replay(filename)?;
+        if self.reviewed_checkpoint(filename)? != *reviewed {
+            return Err(checkpoint_changed());
+        }
+        let archived = self
+            .operations
+            .ensure_child(OsStr::new("archived"))
+            .map_err(file_error)?;
+        sync_journal_directory(&self.operations).map_err(file_error)?;
+        if !archived.has_entry(name).map_err(file_error)? {
+            let mut stage =
+                storage::bound_file::StagedFile::new(&self.operations).map_err(file_error)?;
+            stage
+                .file_mut()
+                .write_all(&reviewed.bytes)
+                .map_err(file_error)?;
+            stage.file_mut().sync_all().map_err(file_error)?;
+            stage.publish_when(
+                &archived,
+                name,
+                true,
+                || {
+                    self.verify_checkpoint(filename)?;
+                    recheck()
+                },
+                file_error,
+            )?;
+        }
+        sync_journal_directory(&archived).map_err(sync_error)?;
+        sync_journal_directory(&self.operations).map_err(sync_error)?;
+        let saved = archived.open_regular_file(name).map_err(file_error)?;
+        if record_bytes(&saved)? != reviewed.bytes {
+            return Err(conflict(
+                "Another archive already uses this name. Both records have been kept.",
+            ));
+        }
+        recheck()?;
+        archived.verify_location().map_err(file_error)?;
+        let current = archived.open_regular_file(name).map_err(file_error)?;
+        if storage::opened_file_identity(&saved).map_err(file_error)?
+            != storage::opened_file_identity(&current).map_err(file_error)?
+            || record_bytes(&current)? != reviewed.bytes
+        {
+            return Err(checkpoint_changed());
+        }
+        self.remove(filename)
     }
 
     pub(crate) fn has_exact_checkpoint(&self, filename: &str) -> Result<bool, WorkspaceError> {
@@ -419,6 +485,42 @@ mod tests {
         assert_eq!(journal.read_record::<u32>(name).unwrap(), 2);
         journal.remove(name).unwrap();
         assert!(journal.read_record::<u32>(name).is_err());
+    }
+
+    #[test]
+    fn archive_rechecks_bytes_and_recovers_if_both_names_exist() {
+        let root = tempfile::tempdir().unwrap();
+        let data = storage::open_directory(&root.path().canonicalize().unwrap()).unwrap();
+        let journal = BoundPending::create(&data).unwrap();
+        let name = "add-test.json";
+        journal.save(name, &1, true).unwrap();
+        let checkpoint = journal.reviewed_checkpoint(name).unwrap();
+        let pending = data.path.join("operations/pending").join(name);
+        let archive = data.path.join("operations/archived").join(name);
+        fs::create_dir(archive.parent().unwrap()).unwrap();
+        fs::write(&archive, b"2").unwrap();
+        assert!(journal.archive(&checkpoint, || Ok(())).is_err());
+        assert_eq!(fs::read(&pending).unwrap(), b"1");
+        assert_eq!(fs::read(&archive).unwrap(), b"2");
+        fs::write(&archive, b"1").unwrap();
+        let other = pending.with_file_name("other.json");
+        fs::write(&other, b"3").unwrap();
+        assert!(journal.archive(&checkpoint, || Ok(())).is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"3");
+        fs::remove_file(other).unwrap();
+        assert!(
+            journal
+                .archive(&checkpoint, || {
+                    fs::write(&archive, b"4").unwrap();
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(fs::read(&pending).unwrap(), b"1");
+        fs::write(&archive, b"1").unwrap();
+        journal.archive(&checkpoint, || Ok(())).unwrap();
+        assert!(!pending.exists());
+        assert_eq!(fs::read(&archive).unwrap(), b"1");
     }
 
     #[test]

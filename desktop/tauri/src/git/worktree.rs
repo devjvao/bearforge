@@ -1,4 +1,4 @@
-mod checkout_paths;
+pub(super) mod checkout_paths;
 mod origin;
 mod pointers;
 mod recovery_checkout;
@@ -6,13 +6,15 @@ mod recovery_refs;
 mod recovery_write;
 pub(crate) use recovery_write::RecoveryWrite;
 mod ref_case;
+mod tracking;
+pub(crate) use tracking::BranchTracking;
 mod removal;
 use super::{
     Git, GitRead, RemoteUrl,
     local_clone::{CLONE_TIMEOUT, git_path, run_clone_with_hint, run_git_write},
     strip_line_end,
 };
-pub(crate) use removal::RemovalEvidence;
+pub(crate) use removal::{MissingRegistration, RemovalEvidence};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -96,17 +98,27 @@ impl Git {
         cancel: &AtomicBool,
     ) -> Result<Option<String>, String> {
         self.validate_add_branch_cancellable(branch, cancel)?;
+        self.exact_branch_tip(bare, "refs/heads/", branch, cancel)
+    }
+
+    fn exact_branch_tip(
+        &self,
+        bare: &Path,
+        prefix: &str,
+        branch: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>, String> {
         let data = self.inspect_clone_cancellable(
             bare,
             &[
                 "for-each-ref",
                 "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)",
-                "refs/heads/",
+                prefix,
             ],
             cancel,
         )?;
-        let name = format!("refs/heads/{branch}");
-        let mut conflict = false;
+        let name = format!("{prefix}{branch}");
+        let mut tip = None;
         let mut ref_format = None;
         for line in data.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
             GitRead::preflight(cancel).check("for-each-ref")?;
@@ -116,22 +128,32 @@ impl Git {
             }
             if fields[0] == name.as_bytes() {
                 if fields[2] != b"commit" || !fields[3].is_empty() {
-                    return Err(
-                        "The local branch is indirect or does not point to a commit.".into(),
-                    );
+                    return Err("The branch is indirect or does not point to a commit.".into());
                 }
-                return Ok(Some(parse_oid(fields[1])?));
+                // A later packed name can alias this branch when Git next
+                // writes a loose ref. Even equal tips can diverge on commit.
+                tip = Some(parse_oid(fields[1])?);
+                continue;
             }
-            if !conflict && let Ok(other) = std::str::from_utf8(fields[0]) {
-                conflict =
-                    self.branch_name_conflicts(bare, &name, other, &mut ref_format, cancel)?;
+            let other = std::str::from_utf8(fields[0])
+                .map_err(|_| "A local branch name is not valid UTF-8.")?;
+            if self.branch_name_conflicts(bare, &name, other, &mut ref_format, cancel)? {
+                return Err("The requested branch conflicts with the spelling or namespace of an existing branch. Review the ref names and storage format.".into());
             }
         }
-        if conflict {
-            return Err("The requested branch conflicts with the spelling or namespace of an existing branch.".into());
+        if let Some(oid) = &tip {
+            let resolved = self.inspect_clone_cancellable(
+                bare,
+                &["rev-parse", "--verify", "--end-of-options", &name],
+                cancel,
+            )?;
+            if parse_oid(resolved.trim_ascii_end())? != *oid {
+                return Err("Git resolves the branch to a different commit than its exact ref name. Review conflicting branch spellings.".into());
+            }
+        } else {
+            self.reject_indirect_ref(bare, &name, cancel)?;
         }
-        self.reject_indirect_ref(bare, &name, cancel)?;
-        Ok(None)
+        Ok(tip)
     }
 
     // for-each-ref omits dangling symbolic refs. Git's no-deref create can
@@ -147,10 +169,11 @@ impl Git {
             .arg(bare)
             .args(["symbolic-ref", "--no-recurse", "--quiet", name]);
         let out = Self::read_command_output_cancellable(cmd, "symbolic-ref", cancel)?;
-        if out.status.success() {
-            return Err("An indirect ref already occupies the requested name.".into());
+        match out.status.code() {
+            Some(0) => Err("An indirect ref already occupies the requested name.".into()),
+            Some(1) => Ok(()),
+            _ => Err("Git could not verify the requested ref.".into()),
         }
-        Ok(())
     }
 
     fn registrations(&self, bare: &Path) -> Result<Vec<Registration>, String> {
@@ -379,6 +402,28 @@ impl Git {
                 if parse_oid(resolved.trim_ascii_end())? != enumerated {
                     return Err("Git resolves the saved branch to a different commit than its exact ref name. Review conflicting branch spellings separately.".into());
                 }
+                // Packed aliases can still resolve to the same commit today.
+                // A subsequent loose write must not change another checkout.
+                let mut all = self.recovery_read_command(bare)?;
+                all.args(["for-each-ref", "--format=%(refname)", "--", "refs/heads/"]);
+                let names = Self::read_command_cancellable(all, "for-each-ref", cancel)?;
+                let mut format = None;
+                for other in names.split(|b| *b == b'\n').filter(|name| !name.is_empty()) {
+                    Self::check_read_cancel(cancel)?;
+                    let other = std::str::from_utf8(other.trim_ascii_end())
+                        .map_err(|_| "A local branch name is not valid UTF-8.")?;
+                    if other != reference
+                        && self.branch_name_conflicts(
+                            bare,
+                            &reference,
+                            other,
+                            &mut format,
+                            cancel,
+                        )?
+                    {
+                        return Err("The saved branch conflicts with another local ref spelling. Review the ref names and storage format.".into());
+                    }
+                }
                 return Ok(Some(enumerated));
             }
         }
@@ -544,6 +589,7 @@ impl Git {
     ) -> Result<(), String> {
         let name = format!("refs/heads/{branch}");
         let mut detached = false;
+        let mut ref_format = None;
         for record in self.registrations_cancellable(bare, cancel)? {
             GitRead::preflight(cancel).check("worktree list")?;
             if record.bare {
@@ -556,7 +602,16 @@ impl Git {
                     record.path.display()
                 ));
             }
-            if record.branch == name.as_bytes() {
+            if !record.branch.is_empty()
+                && self.branch_name_conflicts(
+                    bare,
+                    &name,
+                    std::str::from_utf8(&record.branch)
+                        .map_err(|_| "A registered branch name is not valid UTF-8.")?,
+                    &mut ref_format,
+                    cancel,
+                )?
+            {
                 let conflict = if record.stale {
                     "Git has a stale registration for this branch"
                 } else if record.locked {
@@ -629,7 +684,7 @@ impl Git {
     ) -> Result<(), String> {
         parse_oid(oid.as_bytes())?;
         let (proof, _) = operation_refs(operation_id)?;
-        if self.add_branch_prepared(bare, branch, oid, &proof, cancel)? {
+        if self.add_branch_prepared(bare, branch, oid, &proof, None, cancel)? {
             return Ok(());
         }
         if cancel.load(Ordering::Acquire) {
@@ -663,12 +718,13 @@ impl Git {
         branch: &str,
         oid: &str,
         proof: &str,
+        previous: Option<&str>,
         cancel: &AtomicBool,
     ) -> Result<bool, String> {
         let existing = self.local_branch_tip_cancellable(bare, branch, cancel)?;
         let owned = self.private_ref_cancellable(bare, proof, cancel)?;
         match (existing.as_deref(), owned.as_deref()) {
-            (None, None) => Ok(false),
+            (tip, None) if tip == previous => Ok(false),
             (Some(tip), Some(marker)) if tip == oid && marker == oid => Ok(true),
             _ => Err(
                 "The branch or operation reference changed outside this Add worktree operation."
@@ -681,6 +737,7 @@ impl Git {
         &self,
         bare: &Path,
         target: ReviewedOriginBranch<'_>,
+        tracking: Option<&BranchTracking>,
         operation_id: &str,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
@@ -693,8 +750,18 @@ impl Git {
         parse_oid(oid.as_bytes())?;
         let (proof, fetched) = operation_refs(operation_id)?;
         self.verify_managed_origin_cancellable(bare, origin, cancel)?;
-        if self.add_branch_prepared(bare, branch, oid, &proof, cancel)? {
+        if self.add_branch_prepared(
+            bare,
+            branch,
+            oid,
+            &proof,
+            tracking.and_then(|t| t.previous.as_deref()),
+            cancel,
+        )? {
             return Ok(());
+        }
+        if let Some(before) = tracking {
+            self.check_tracking_before(bare, branch, before, cancel)?;
         }
         let fetch_tip = self.private_ref_cancellable(bare, &fetched, cancel)?;
         if fetch_tip.as_deref().is_some_and(|tip| tip != oid) {
@@ -719,20 +786,27 @@ impl Git {
     pub(crate) fn create_pinned_origin_branch(
         &self,
         bare: &Path,
-        workspace: &Path,
-        branch: &str,
-        oid: &str,
+        destination: &Path,
+        target: ReviewedOriginBranch<'_>,
+        tracking: Option<&BranchTracking>,
         operation_id: &str,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
         let (proof, fetched) = operation_refs(operation_id)?;
-        if self.add_branch_prepared(bare, branch, oid, &proof, cancel)? {
-            return Ok(());
+        let ReviewedOriginBranch {
+            name: branch,
+            commit: oid,
+            ..
+        } = target;
+        let previous = tracking.and_then(|t| t.previous.as_deref());
+        if self.add_branch_prepared(bare, branch, oid, &proof, previous, cancel)? {
+            return self.finish_tracking(bare, branch, oid, tracking, cancel);
         }
         let fetch_tip = self.private_ref_cancellable(bare, &fetched, cancel)?;
         if cancel.load(Ordering::Acquire) {
             return Err("Add worktree canceled.".into());
         }
+        let workspace = destination.parent().ok_or("Missing checkout parent.")?;
         // A remote-only commit first becomes inspectable here. Refuse an
         // unrepresentable tree before creating the local branch or checkout.
         if let Some(conflict) =
@@ -741,11 +815,32 @@ impl Git {
             return Err(conflict);
         }
         GitRead::preflight(cancel).check("update-ref")?;
-        let mut transaction = format!("create refs/heads/{branch} {oid}\ncreate {proof} {oid}\n");
+        let mut transaction = match previous {
+            Some(old) => {
+                if old != oid && !self.is_commit_ancestor_cancellable(bare, old, oid, cancel)? {
+                    return Err("The local branch has diverged from origin. Keep the local branch or reconcile its history before retrying.".into());
+                }
+                format!("update refs/heads/{branch} {oid} {old}\n")
+            }
+            None => format!("create refs/heads/{branch} {oid}\n"),
+        };
+        transaction.push_str(&format!("create {proof} {oid}\n"));
+        if let Some(before) = tracking {
+            self.check_tracking_before(bare, branch, before, cancel)?;
+            let remote = format!("refs/remotes/origin/{branch}");
+            match &before.cached {
+                Some(old) => transaction.push_str(&format!("update {remote} {oid} {old}\n")),
+                None => transaction.push_str(&format!("create {remote} {oid}\n")),
+            }
+        }
         if fetch_tip.is_some() {
             transaction.push_str(&format!("verify {fetched} {oid}\n"));
         }
-        self.ref_transaction(bare, &["--no-deref"], &transaction)
+        // Another checkout could have claimed the branch during the transfer.
+        self.require_branch_available_cancellable(bare, branch, destination, cancel)?;
+        Self::check_read_cancel(cancel)?;
+        self.ref_transaction(bare, &["--no-deref"], &transaction)?;
+        self.finish_tracking(bare, branch, oid, tracking, cancel)
     }
 
     pub(crate) fn release_unapplied_add(
@@ -1066,8 +1161,21 @@ impl Git {
         ancestor: &str,
         descendant: &str,
     ) -> Result<bool, String> {
+        self.is_commit_ancestor_cancellable(bare, ancestor, descendant, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn is_commit_ancestor_cancellable(
+        &self,
+        bare: &Path,
+        ancestor: &str,
+        descendant: &str,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
         parse_oid(ancestor.as_bytes())?;
         parse_oid(descendant.as_bytes())?;
+        let directory = crate::storage::open_directory(bare)
+            .map_err(|_| "Could not open the managed repository for ancestry verification.")?;
+        self.require_complete_history(&directory, cancel)?;
         let mut command = self.isolated_command();
         command
             // Prove ancestry from local commit objects without grafted parents.
@@ -1086,7 +1194,10 @@ impl Git {
                 ancestor,
                 descendant,
             ]);
-        let output = Self::read_command_output(command, "merge-base")?;
+        let output = Self::read_command_output_cancellable(command, "merge-base", cancel)?;
+        if !directory.is_current() {
+            return Err("The repository moved during ancestry verification.".into());
+        }
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
@@ -1094,6 +1205,48 @@ impl Git {
                 Err("Git could not verify the reviewed commit in the local branch history.".into())
             }
         }
+    }
+
+    fn require_complete_history(
+        &self,
+        bare: &crate::storage::OpenDirectory,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        const INCOMPLETE: &str = "Cannot verify ancestry in a shallow or partial repository. Restore complete history before advancing the branch.";
+        if bare.has_entry("shallow".as_ref()).map_err(|_| INCOMPLETE)? {
+            return Err(INCOMPLETE.into());
+        }
+        let mut command = self.isolated_command();
+        command.arg("-C").arg(&bare.path).args([
+            "config",
+            "--get-regexp",
+            r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$",
+        ]);
+        let config = Self::read_command_output_cancellable(command, "config", cancel)?;
+        if config.status.code() != Some(1) {
+            return Err(INCOMPLETE.into());
+        }
+        // Removing the config alone does not make a promisor pack complete.
+        let objects = bare
+            .open_child("objects".as_ref())
+            .map_err(|_| INCOMPLETE)?;
+        match objects.open_child("pack".as_ref()) {
+            Ok(pack) => {
+                for entry in pack.entry_names().map_err(|_| INCOMPLETE)? {
+                    Self::check_read_cancel(cancel)?;
+                    if entry
+                        .map_err(|_| INCOMPLETE)?
+                        .as_encoded_bytes()
+                        .ends_with(b".promisor")
+                    {
+                        return Err(INCOMPLETE.into());
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(_) => return Err(INCOMPLETE.into()),
+        }
+        Ok(())
     }
 }
 
@@ -1297,7 +1450,7 @@ fn equal_path(a: &Path, b: &Path) -> Result<bool, String> {
     ))
 }
 
-fn parse_oid(data: &[u8]) -> Result<String, String> {
+pub(super) fn parse_oid(data: &[u8]) -> Result<String, String> {
     if !matches!(data.len(), 40 | 64)
         || !data
             .iter()

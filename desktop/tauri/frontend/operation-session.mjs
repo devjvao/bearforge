@@ -43,6 +43,10 @@ function sameAddCheckout(entry, record) {
 
 export function createOperationSession(kind, invoke, onChange, reload, captureReloadContext = () => {}) {
   const workflow = workflows[kind];
+  const archive = kind === 'add' || kind === 'import';
+  const reviewCommand = archive ? 'review_operation_archive' : 'review_clone_abandon';
+  const cancelCommand = archive ? 'cancel_operation_archive' : 'cancel_clone_abandon';
+  const confirmCommand = archive ? 'confirm_operation_archive' : 'confirm_clone_abandon';
   const state = {
     operations: [], operationsLoading: false, operationsError: '',
     requestId: null, pauseReady: false, pausing: false, feedback: '', failed: false,
@@ -178,6 +182,8 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
         imported = completed > 0;
         state.failed = completed !== result.rows.length;
         state.feedback = completed + ' of ' + result.rows.length + ' repositories imported.';
+      } else if (kind === 'repair' && record.kind === 'release') {
+        state.feedback = 'Released ' + record.repositoryId + '. Files and Git metadata were kept. The branch is available for Add worktree.';
       } else if (state.removing) {
         const folder = displayFolder(record.folder ?? record.destination ?? '');
         state.feedback = record.deleteFolder === false
@@ -225,15 +231,16 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
   }
 
   async function reviewAbandon(id) {
-    if (kind !== 'clone' || state.abandon || state.requestId || state.operationsLoading || state.operationsError) return;
-    if (!state.operations.some(record => record.id === id && record.canAbandon)) return;
-    const pending = { review: null, confirming: false };
+    if (kind === 'repair' || state.abandon || state.requestId || state.operationsLoading || state.operationsError) return;
+    const operation = state.operations.find(record => record.id === id && (archive ? record.canArchive : record.canAbandon));
+    if (!operation) return;
+    const pending = { review: null, confirming: false, workspaceId: operation.workspaceId };
     state.abandon = pending;
     onChange();
     try {
-      const review = await invoke('review_clone_abandon', { id });
+      const review = await invoke(reviewCommand, archive ? { kind, id } : { id });
       if (state.abandon !== pending) {
-        await invoke('cancel_clone_abandon', { token: review.token });
+        await invoke(cancelCommand, { token: review.token });
         return;
       }
       pending.review = review;
@@ -242,7 +249,7 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
       state.abandon = null;
       state.started = Date.now();
       state.failed = true;
-      state.feedback = messageFor(error, 'Could not review this clone.');
+      state.feedback = messageFor(error, 'Could not review this ' + workflow.label + '.');
       await loadOperations();
     }
     onChange();
@@ -255,11 +262,11 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
     onChange();
     if (review) {
       try {
-        await invoke('cancel_clone_abandon', { token: review.token });
+        await invoke(cancelCommand, { token: review.token });
       } catch (error) {
         state.started = Date.now();
         state.failed = true;
-        state.feedback = messageFor(error, 'Could not discard the clone review.');
+        state.feedback = messageFor(error, 'Could not discard the operation review.');
         onChange();
       }
     }
@@ -272,17 +279,23 @@ export function createOperationSession(kind, invoke, onChange, reload, captureRe
     state.started = Date.now();
     onChange();
     try {
-      const paths = await invoke('confirm_clone_abandon', { token: pending.review.token });
+      const result = await invoke(confirmCommand, { token: pending.review.token });
       state.failed = false;
-      state.feedback = 'Abandoned clone of ' + pending.review.repositoryId + '. ' +
-        (paths.length ? 'Preserved on disk: ' + paths.map(displayFolder).join(', ') + '.' : 'No staging or destination folder was present.') +
-        (pending.review.registered ? ' The repository remains in the catalog.' : '');
+      if (archive) {
+        state.results = null;
+        state.feedback = 'Stopped the ' + workflow.label + '. Files and registrations were kept. Saved record at ' + displayFolder(result);
+      } else {
+        state.feedback = 'Abandoned clone of ' + pending.review.repositoryId + '. ' +
+          (result.length ? 'Preserved on disk: ' + result.map(displayFolder).join(', ') + '.' : 'No staging or destination folder was present.') +
+          (pending.review.registered ? ' The repository remains in the catalog.' : '');
+      }
     } catch (error) {
       state.failed = true;
-      state.feedback = messageFor(error, 'Could not abandon this clone.');
+      state.feedback = messageFor(error, archive ? 'Could not archive this operation.' : 'Could not abandon this clone.');
+      await invoke(cancelCommand, { token: pending.review.token }).catch(() => {});
     } finally {
       state.abandon = null;
-      await Promise.all([loadOperations(), reload(undefined, undefined, !state.failed)]);
+      await Promise.all([loadOperations(), reload(pending.workspaceId, undefined, !state.failed)]);
     }
   }
 

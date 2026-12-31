@@ -1,4 +1,6 @@
 mod journal;
+mod release;
+pub use release::CheckoutReleaseReview;
 
 use journal::check_cancel;
 
@@ -52,6 +54,7 @@ pub struct CheckoutRecoverySummary {
     pub observed_branch: Option<String>,
     pub observed_head: Option<String>,
     pub observed_detached: bool,
+    pub can_review_release: bool,
     pub registrations: Vec<CheckoutRecoveryRegistration>,
     pub blockers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,6 +207,7 @@ impl WorkspaceStore {
             observed_branch: None,
             observed_head: None,
             observed_detached: false,
+            can_review_release: false,
             registrations: Vec::with_capacity(registrations.len()),
             blockers: Vec::new(),
             confirmation_unavailable: CONFIRMATION_UNAVAILABLE,
@@ -386,6 +390,19 @@ fn inspect_registrations(
     let mut saved = summary.registrations.iter().filter(|row| row.at_saved_path);
     let exact = saved.next();
     let ambiguous = saved.next().is_some();
+    let candidate = summary.blockers.is_empty()
+        && !ambiguous
+        && exact.is_some_and(|row| {
+            !row.registration.locked
+                && (!row.registration.incomplete || row.registration.stale)
+                && !row.detached
+                && row.registration.branch.as_ref() == Some(&summary.expected_branch)
+                && row.registration.head == summary.expected_head
+        })
+        && (!occupied
+            || storage::open_directory(&summary.saved_path)
+                .is_ok_and(|dir| matches!(dir.has_entry(OsStr::new(".git")), Ok(false))));
+    let mut missing_path_issue = None;
     if ambiguous {
         summary.blockers.push("Git has ambiguous registrations for the saved checkout path. Preserve each registration for separate recovery.".into());
     } else if occupied {
@@ -404,10 +421,14 @@ fn inspect_registrations(
                 summary.blockers.push("The checkout has a different branch or a detached HEAD. Resolve that checkout separately.".into());
             }
         } else {
-            summary.blockers.push("The saved checkout path is occupied by an unverified entry. Preserve the existing files and resolve the path separately.".into());
+            missing_path_issue = Some(
+                "The saved checkout path is occupied by an unverified entry. Preserve the existing files and resolve the path separately.",
+            );
         }
     } else if exact.is_some() {
-        summary.blockers.push("Git still registers the missing checkout. Locate the original checkout and preserve its registrations and private history for separate recovery.".into());
+        missing_path_issue = Some(
+            "Git still registers the missing checkout. Locate the original checkout and preserve its registrations and private history for separate recovery.",
+        );
     }
 
     check_cancel(cancel)?;
@@ -425,7 +446,7 @@ fn inspect_registrations(
         Ok(reserved) => reserved,
         Err(error) => {
             summary.blockers.push(error);
-            return Ok(());
+            Default::default()
         }
     };
     for row in &summary.registrations {
@@ -451,6 +472,7 @@ fn inspect_registrations(
         }
     }
     if summary.blockers.is_empty()
+        && (missing_path_issue.is_none() || candidate)
         && summary
             .registrations
             .iter()
@@ -464,6 +486,12 @@ fn inspect_registrations(
             ),
             Err(error) => summary.blockers.push(error),
         }
+    }
+    // Only the stale or unlinked checkout itself may block recreation. A
+    // separate review must prove the registration can safely be released.
+    if let Some(issue) = missing_path_issue {
+        summary.can_review_release = candidate && summary.blockers.is_empty();
+        summary.blockers.push(issue.into());
     }
     check_cancel(cancel)
 }

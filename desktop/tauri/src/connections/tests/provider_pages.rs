@@ -377,3 +377,43 @@ fn cloud_ssh_alias_matches_the_same_repository_without_expanding_grants() {
         None
     );
 }
+
+#[test]
+fn cli_parity_cloud_rejects_a_contradictory_terminal_position() {
+    let c = providers().remove(1);
+    let auth = c.api_credential("fixture");
+    let (repo, origin) = info(&c, "repo", 1);
+    let responses = |row: Value| {
+        let first =
+            json!({"page":1,"pagelen":1,"size":2,"values":[row],"next":"?page=2"}).to_string();
+        let last = json!({"page":1,"pagelen":1,"size":2,"values":[row]}).to_string();
+        Fixture::new(&[(&first, None), (&last, None)])
+    };
+    let repos = responses(repo);
+    let pulls = responses(pr(&c, "team", "main", 1, "develop"));
+    let discovery = discovery::discover(&c, &auth, &repos);
+    let lookup = pull_requests::lookup(&c, &origin, "main", &auth, &pulls);
+    assert_eq!(repos.seen.lock().unwrap().len(), 2);
+    assert_eq!(pulls.seen.lock().unwrap().len(), 2);
+    assert!(
+        discovery.is_err() && lookup.is_err(),
+        "accepted incomplete discovery={:?}, pull requests={:?}",
+        discovery.map(|v| v.len()),
+        lookup.map(|v| v.len())
+    );
+}
+
+#[test]
+fn cli_parity_github_unknown_matching_state_is_not_an_empty_observation() {
+    let c = providers().remove(0);
+    let (_, origin) = info(&c, "repo", 1);
+    let mut row = pr(&c, "team", "main", 1, "develop");
+    row["state"] = json!("unknown");
+    let body = page(&c, vec![row]);
+    let io = Fixture::new(&[(&body, None)]);
+    let result = pull_requests::lookup(&c, &origin, "main", &c.api_credential("fixture"), &io);
+    assert!(
+        result.is_err(),
+        "invalid state reported as a successful result: {result:?}"
+    );
+}

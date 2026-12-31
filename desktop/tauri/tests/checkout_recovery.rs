@@ -1,5 +1,4 @@
 use bearforge_tauri::{FolderInspection, WorkspaceStore};
-#[cfg(windows)]
 use std::sync::atomic::Ordering;
 use std::{
     fs,
@@ -263,6 +262,30 @@ fn recreation_review_respects_loose_ref_case_aliases_on_the_repository_filesyste
             .any(|reason| reason.contains("also reserves this branch")),
         aliases
     );
+}
+
+#[test]
+fn recovery_does_not_recreate_ambiguous_packed_heads_even_when_tips_match() {
+    let f = Fixture::new();
+    git(&f.bare, &["worktree", "remove", "../../workspace/api"]);
+    git(&f.bare, &["pack-refs", "--all"]);
+    let refs = f.bare.join("refs/heads");
+    fs::create_dir_all(&refs).unwrap();
+    fs::write(refs.join("probe"), format!("{}\n", f.head)).unwrap();
+    let aliases = refs.join("PROBE").exists();
+    let packed = f.bare.join("packed-refs");
+    let names = fs::read_to_string(&packed).unwrap().replace(
+        &format!("{} refs/heads/main\n", f.head),
+        &format!("{} refs/heads/MAIN\n{} refs/heads/main\n", f.head, f.head),
+    );
+    fs::write(&packed, &names).unwrap();
+    let review = f
+        .store
+        .review_checkout_recovery(&f.workspace_id, "api")
+        .unwrap();
+    assert_eq!(review.summary().expected_head.is_none(), aliases);
+    assert_eq!(fs::read_to_string(&packed).unwrap(), names);
+    assert!(!f.checkout.exists());
 }
 
 #[test]
@@ -649,6 +672,246 @@ fn recreation_review_is_offline_read_only_and_rejects_changed_facts() {
         "checkout_recovery_stale"
     );
     assert_eq!(fs::read(registry).unwrap(), original_registry);
+}
+
+#[test]
+fn release_missing_checkout_retains_metadata_and_allows_an_explicit_new_add() {
+    let f = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    let moved = f.root.join("moved");
+    fs::rename(&f.checkout, &moved).unwrap();
+    let admin = f.bare.join("worktrees/api");
+    let index = fs::read(admin.join("index")).unwrap();
+    let preview = f
+        .store
+        .review_checkout_recovery(&f.workspace_id, "api")
+        .unwrap();
+    assert!(!preview.can_confirm());
+    assert!(preview.summary().can_review_release, "{preview:?}");
+    let review = f
+        .store
+        .review_checkout_release(&f.workspace_id, "api", &cancel)
+        .unwrap();
+    let retained = review.retained_path.clone();
+    assert!(!retained.exists());
+    assert!(admin.is_dir() && !f.checkout.exists());
+    let pause = AtomicBool::new(false);
+    assert!(
+        f.store
+            .confirm_checkout_release(review, &pause, |phase| {
+                if phase == "Saving workspace membership" {
+                    pause.store(true, Ordering::Release);
+                }
+            })
+            .is_err()
+    );
+    assert!(pause.load(Ordering::Acquire));
+    let pending = f.store.list_checkout_releases().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(fs::read(retained.join("index")).unwrap(), index);
+    assert!(!admin.exists());
+    let restarted = WorkspaceStore::new(f.store.data_dir().to_owned());
+    restarted
+        .resume_checkout_release(&pending[0].id, &cancel, |_| {})
+        .unwrap();
+    assert!(restarted.list_checkout_releases().unwrap().is_empty());
+    assert!(
+        restarted
+            .workspace_status(&f.workspace_id)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert_eq!(fs::read(moved.join("tracked")).unwrap(), b"seed");
+    assert_eq!(git(&f.bare, &["rev-parse", "refs/heads/main"]), f.head);
+    let add = restarted
+        .review_worktree_add(&f.workspace_id, "api", "main")
+        .unwrap();
+    restarted
+        .confirm_worktree_add(add, &cancel, |_| {})
+        .unwrap();
+    assert_eq!(git(&f.checkout, &["rev-parse", "HEAD"]), f.head);
+}
+
+#[test]
+fn release_before_rename_preserves_a_restored_checkout_and_retires_the_unstarted_record() {
+    let f = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    let moved = f.root.join("moved");
+    fs::rename(&f.checkout, &moved).unwrap();
+    let review = f
+        .store
+        .review_checkout_release(&f.workspace_id, "api", &cancel)
+        .unwrap();
+    let retained = review.retained_path.clone();
+    let registry = fs::read(f.store.data_dir().join("state.json")).unwrap();
+    f.store
+        .confirm_checkout_release(review, &cancel, |phase| {
+            if phase == "Retaining the private Git registration" {
+                fs::rename(&moved, &f.checkout).unwrap();
+            }
+        })
+        .unwrap_err();
+    assert_eq!(
+        fs::read(f.store.data_dir().join("state.json")).unwrap(),
+        registry
+    );
+    assert_eq!(git(&f.checkout, &["rev-parse", "HEAD"]), f.head);
+    assert!(f.bare.join("worktrees/api").is_dir() && !retained.exists());
+    assert!(f.store.list_checkout_releases().unwrap().is_empty());
+}
+
+#[test]
+fn release_rechecks_the_branch_before_publication_and_resumes_after_publication() {
+    let f = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    fs::rename(&f.checkout, f.root.join("moved")).unwrap();
+    let review = f
+        .store
+        .review_checkout_release(&f.workspace_id, "api", &cancel)
+        .unwrap();
+    let retained = review.retained_path.clone();
+    let registry = fs::read(f.store.data_dir().join("state.json")).unwrap();
+    let changed = git(
+        &f.bare,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "changed",
+        ],
+    );
+    f.store
+        .confirm_checkout_release(review, &cancel, |phase| {
+            if phase == "Saving workspace membership" {
+                git(
+                    &f.bare,
+                    &["update-ref", "refs/heads/main", &changed, &f.head],
+                );
+            }
+        })
+        .unwrap_err();
+    assert!(retained.is_dir());
+    assert_eq!(
+        fs::read(f.store.data_dir().join("state.json")).unwrap(),
+        registry
+    );
+    assert_eq!(git(&f.bare, &["rev-parse", "refs/heads/main"]), changed);
+    let id = f.store.list_checkout_releases().unwrap().remove(0).id;
+    git(
+        &f.bare,
+        &["update-ref", "refs/heads/main", &f.head, &changed],
+    );
+    let pause = AtomicBool::new(false);
+    f.store
+        .resume_checkout_release(&id, &pause, |phase| {
+            if phase == "Verifying checkout release" {
+                pause.store(true, Ordering::Release);
+            }
+        })
+        .unwrap_err();
+    assert!(pause.load(Ordering::Acquire));
+    let saved = fs::read(f.store.data_dir().join("state.json")).unwrap();
+    assert_ne!(registry, saved);
+    let restarted = WorkspaceStore::new(f.store.data_dir().to_owned());
+    restarted
+        .resume_checkout_release(&id, &cancel, |phase| {
+            assert_eq!(phase, "Verifying checkout release");
+        })
+        .unwrap();
+    assert_eq!(
+        fs::read(f.store.data_dir().join("state.json")).unwrap(),
+        saved
+    );
+    assert!(
+        retained.join("index").is_file() && restarted.list_checkout_releases().unwrap().is_empty()
+    );
+}
+
+#[test]
+fn release_missing_link_keeps_residual_files_and_rechecks_directory_identity() {
+    let f = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    fs::rename(f.checkout.join(".git"), f.root.join("saved-link")).unwrap();
+    fs::write(f.checkout.join("tracked"), b"private edits").unwrap();
+    fs::write(f.checkout.join("notes"), b"draft").unwrap();
+    let review = || {
+        f.store
+            .review_checkout_release(&f.workspace_id, "api", &cancel)
+            .unwrap()
+    };
+    let stale = review();
+    let saved = f.root.join("original");
+    fs::rename(&f.checkout, &saved).unwrap();
+    fs::create_dir(&f.checkout).unwrap();
+    assert!(
+        f.store
+            .confirm_checkout_release(stale, &cancel, |_| {})
+            .is_err()
+    );
+    assert!(f.store.list_checkout_releases().unwrap().is_empty());
+    assert!(f.bare.join("worktrees/api").is_dir());
+    fs::remove_dir(&f.checkout).unwrap();
+    fs::rename(&saved, &f.checkout).unwrap();
+    f.store
+        .confirm_checkout_release(review(), &cancel, |_| {})
+        .unwrap();
+    assert_eq!(
+        fs::read(f.checkout.join("tracked")).unwrap(),
+        b"private edits"
+    );
+    assert_eq!(fs::read(f.checkout.join("notes")).unwrap(), b"draft");
+    assert!(
+        f.store
+            .review_worktree_add(&f.workspace_id, "api", "main")
+            .is_err()
+    );
+    assert!(!git(&f.bare, &["worktree", "list", "--porcelain"]).contains("branch refs/heads/main"));
+}
+
+#[test]
+fn release_missing_checkout_refuses_live_locked_staged_and_private_registrations() {
+    let f = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    let review = || {
+        f.store
+            .review_checkout_release(&f.workspace_id, "api", &cancel)
+    };
+    let admin = f.bare.join("worktrees/api");
+    let moved = f.root.join("moved");
+    let registry = fs::read(f.store.data_dir().join("state.json")).unwrap();
+    assert!(review().is_err());
+    git(&f.checkout, &["worktree", "lock", "."]);
+    fs::rename(&f.checkout, &moved).unwrap();
+    assert!(review().is_err());
+    fs::rename(&moved, &f.checkout).unwrap();
+    git(&f.checkout, &["worktree", "unlock", "."]);
+    git(
+        &f.checkout,
+        &["update-ref", "refs/worktree/private", "HEAD"],
+    );
+    fs::rename(&f.checkout, &moved).unwrap();
+    assert!(review().is_err());
+    fs::rename(&moved, &f.checkout).unwrap();
+    git(&f.checkout, &["update-ref", "-d", "refs/worktree/private"]);
+    fs::write(f.checkout.join("tracked"), b"staged").unwrap();
+    git(&f.checkout, &["add", "tracked"]);
+    fs::rename(&f.checkout, &moved).unwrap();
+    let index = fs::read(admin.join("index")).unwrap();
+    let error = review().unwrap_err();
+    assert!(error.to_string().contains("staged"), "{error}");
+    assert_eq!(index, fs::read(admin.join("index")).unwrap());
+    assert_eq!(
+        registry,
+        fs::read(f.store.data_dir().join("state.json")).unwrap()
+    );
+    assert!(f.store.list_checkout_releases().unwrap().is_empty());
 }
 
 #[test]

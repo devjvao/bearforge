@@ -1,15 +1,7 @@
-use super::{
-    Git,
-    local_clone::{CLONE_TIMEOUT, git_path, run_clone_with_hint},
-};
+use super::{Git, local_clone::git_path};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
-use std::{
-    net::Ipv6Addr,
-    path::Path,
-    process::{Command, Stdio},
-    sync::atomic::AtomicBool,
-};
+use std::{net::Ipv6Addr, path::Path, process::Command, sync::atomic::AtomicBool};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Transport {
@@ -245,18 +237,6 @@ impl Git {
     ) -> Result<(), String> {
         let scratch =
             tempfile::tempdir().map_err(|e| format!("Could not prepare the Git transfer: {e}"))?;
-        let mut cmd = self.remote_command(url, scratch.path(), cancel)?;
-        cmd.args([
-            "clone",
-            "--bare",
-            "--no-recurse-submodules",
-            "--origin=origin",
-            "--template=",
-            "--",
-            url.as_str(),
-            &git_path(dest)?,
-        ])
-        .stdout(Stdio::null());
         let failure = match url.transport {
             Transport::Https => {
                 "Git could not complete the HTTPS clone. Check the repository URL, network connection, and account read access"
@@ -265,7 +245,9 @@ impl Git {
                 "Git could not clone over SSH. Check the URL, trusted host key, and access through your SSH key or agent"
             }
         };
-        run_clone_with_hint(cmd, cancel, CLONE_TIMEOUT, failure)
+        self.clone_default_branch(url.as_str(), dest, cancel, failure, || {
+            self.remote_command(url, scratch.path(), cancel)
+        })
     }
 
     pub(crate) fn verify_remote_bare(&self, bare: &Path, url: &RemoteUrl) -> Result<(), String> {

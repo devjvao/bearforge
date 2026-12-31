@@ -41,6 +41,11 @@ impl WorkspaceStore {
         progress: impl Fn(&str),
         mut probe: impl FnMut(&str, Option<&CloneAccount>, &AtomicBool) -> Result<bool, String>,
     ) -> Result<HttpsCloneOutcome, WorkspaceError> {
+        if review.is_rebuild() {
+            return Err(conflict(
+                "Use the reviewed rebuild with its original Git access.",
+            ));
+        }
         let url = match &review.source {
             CloneSource::Remote { url, grant: None } if url.is_https() => url.clone(),
             _ => return Err(conflict("Choose an HTTPS repository URL.")),

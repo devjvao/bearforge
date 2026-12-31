@@ -6,14 +6,14 @@ pub use batch::{
     WorktreeAddBatchOutcome, WorktreeAddBatchReview, WorktreeAddBatchSelection,
     WorktreeAddBatchStatus,
 };
-pub(crate) use journal::{Reservation, pending_advisory_checkout};
+pub(crate) use journal::{Reservation, archive_entries, pending_advisory_checkout};
 
 use crate::{
     WorkspaceError, WorkspaceStore,
     advisories::{Advisory, AdvisoryKind, inspect_workspace_child},
     bare_storage::{StorageBinding, check_pending_operations},
     connections::{ConnectionStore, GitGrantBinding},
-    git::{Git, ReviewedOriginBranch},
+    git::{BranchTracking, Git, ReviewedOriginBranch},
     operation_file::BoundPending,
     state::{MemberRecord, Registry, storage_error, valid_repository_id, valid_uuid},
     storage::{self, DirectoryIdentity, OpenDirectory},
@@ -39,7 +39,7 @@ pub enum BranchSource {
 }
 
 impl BranchSource {
-    fn creates_branch(self) -> bool {
+    fn prepares_branch(self) -> bool {
         self != Self::Local
     }
 }
@@ -51,6 +51,10 @@ pub struct WorktreeAddSummary {
     pub repository_id: String,
     pub branch: String,
     pub branch_source: BranchSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offline: bool,
     pub commit: String,
     pub destination: PathBuf,
     pub workspace_folder: PathBuf,
@@ -93,6 +97,10 @@ struct Plan {
     origin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grant: Option<GitGrantBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tracking: Option<BranchTracking>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked_origin: Option<String>,
 }
 
 #[derive(Debug)]
@@ -117,6 +125,7 @@ pub struct WorktreeAddOperation {
     pub destination: PathBuf,
     pub detail: String,
     pub can_resume: bool,
+    pub can_archive: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registered: Option<bool>,
 }
@@ -174,6 +183,17 @@ impl WorkspaceStore {
         branch: &str,
         cancel: &AtomicBool,
     ) -> Result<WorktreeAddReview, WorkspaceError> {
+        self.review_worktree_add_with_mode(workspace_id, repository_id, branch, false, cancel)
+    }
+
+    pub fn review_worktree_add_with_mode(
+        &self,
+        workspace_id: &str,
+        repository_id: &str,
+        branch: &str,
+        offline: bool,
+        cancel: &AtomicBool,
+    ) -> Result<WorktreeAddReview, WorkspaceError> {
         check_pending_operations(self.data_dir())?;
         let (registry, revision) = Registry::read_with_revision(self.data_dir())?;
         let git = find_git()?;
@@ -187,7 +207,11 @@ impl WorkspaceStore {
             ReviewChecks {
                 expected: None,
                 cancel,
-                origin: OriginReview::Advertise,
+                origin: if offline {
+                    OriginReview::Offline
+                } else {
+                    OriginReview::Advertise
+                },
             },
         )?;
         check_membership_capacity(&registry, std::slice::from_ref(&plan))?;
@@ -315,6 +339,7 @@ impl WorkspaceStore {
 
 #[derive(Clone, Copy)]
 enum OriginReview {
+    Offline,
     Advertise,
     RecheckDuringApply,
 }
@@ -396,45 +421,96 @@ fn review(
         git.require_branch_available_cancellable(&bare.path, branch, &destination, cancel),
         cancel,
     )?;
-    let (branch_source, commit, grant) = match review_git(
+    let local = review_git(
         git.local_branch_tip_cancellable(&bare.path, branch, cancel),
         cancel,
-    )? {
-        Some(oid) => (BranchSource::Local, oid, None),
-        None => {
-            if expected.is_some_and(|plan| plan.summary.branch_source == BranchSource::Local) {
-                return Err(stale());
-            }
-            let grant = registry
-                .repository_connection_id(repository_id)
-                .map(|id| ConnectionStore::new(data).binding_for(id, origin))
-                .transpose()
-                .map_err(git_error)?;
-            if expected.is_some_and(|plan| plan.grant != grant) {
-                return Err(stale());
-            }
-            let advertised = match (origin_review, expected) {
-                (OriginReview::RecheckDuringApply, Some(plan))
-                    if plan.summary.branch_source == BranchSource::Origin =>
-                {
-                    // Applying this row verifies the live origin tip as part of pinning it.
-                    Some(plan.summary.commit.clone())
-                }
-                _ => review_git(
-                    git.with_grant(data, grant.as_ref())
-                        .origin_branch_tip(origin, branch, cancel),
-                    cancel,
-                )?,
-            };
-            match advertised {
-                Some(oid) => (BranchSource::Origin, oid, grant),
-                None => (
-                    BranchSource::NewLocal,
-                    review_git(git.new_branch_base(&bare.path, branch, cancel), cancel)?,
-                    grant,
-                ),
-            }
+    )?;
+    let offline = matches!(origin_review, OriginReview::Offline)
+        || expected.is_some_and(|p| p.summary.offline);
+    let mut tracking = None;
+    let mut checked_origin = None;
+    let (branch_source, commit, grant) = if offline {
+        let tip = local.ok_or_else(|| {
+            conflict("Local-only Add requires an existing local branch. Clear Local branches only to check origin.")
+        })?;
+        (BranchSource::Local, tip, None)
+    } else {
+        let before = review_git(
+            git.branch_tracking(&bare.path, branch, local.clone(), cancel),
+            cancel,
+        )?;
+        let grant = registry
+            .repository_connection_id(repository_id)
+            .map(|id| ConnectionStore::new(data).binding_for(id, origin))
+            .transpose()
+            .map_err(git_error)?;
+        if expected.is_some_and(|plan| plan.grant != grant) {
+            return Err(stale());
         }
+        let advertised = match (origin_review, expected) {
+            (OriginReview::RecheckDuringApply, Some(plan))
+                if plan.summary.branch_source == BranchSource::Origin =>
+            {
+                // Applying this row verifies the live origin tip as part of pinning it.
+                Some(plan.summary.commit.clone())
+            }
+            _ => review_git(
+                git.with_grant(data, grant.as_ref())
+                    .origin_branch_tip(origin, branch, cancel),
+                cancel,
+            )?,
+        };
+        checked_origin = advertised.clone();
+        let (source, tip) = match (local, advertised) {
+            (Some(_), Some(_)) if !before.configured() => {
+                return Err(conflict(
+                    "The local branch has no matching upstream. Choose Local branches only to preserve it or configure its same-name upstream before reviewing again.",
+                ));
+            }
+            (Some(old), Some(oid))
+                if old != oid
+                    && review_git(
+                        git.commit_available_cancellable(&bare.path, &oid, cancel),
+                        cancel,
+                    )? =>
+            {
+                if review_git(
+                    git.is_commit_ancestor_cancellable(&bare.path, &oid, &old, cancel),
+                    cancel,
+                )? {
+                    (BranchSource::Local, old)
+                } else if review_git(
+                    git.is_commit_ancestor_cancellable(&bare.path, &old, &oid, cancel),
+                    cancel,
+                )? {
+                    (BranchSource::Origin, oid)
+                } else {
+                    return Err(conflict(
+                        "The local branch and origin have diverged. Choose Local branches only to keep the local commit or reconcile the histories first.",
+                    ));
+                }
+            }
+            (Some(old), Some(oid))
+                if old == oid && before.complete() && before.cached.as_deref() == Some(&oid) =>
+            {
+                (BranchSource::Local, old)
+            }
+            (_, Some(oid)) => (BranchSource::Origin, oid),
+            (Some(_), None) if before.configured() => {
+                return Err(conflict(
+                    "The tracked branch is missing on origin. Choose Local branches only to keep the local commit.",
+                ));
+            }
+            (Some(old), None) => (BranchSource::Local, old),
+            (None, None) => (
+                BranchSource::NewLocal,
+                review_git(git.new_branch_base(&bare.path, branch, cancel), cancel)?,
+            ),
+        };
+        if source != BranchSource::NewLocal {
+            tracking = Some(before);
+        }
+        (source, tip, grant)
     };
     let commit_available = branch_source != BranchSource::Origin
         || review_git(
@@ -471,6 +547,11 @@ fn review(
             repository_id: repository_id.to_owned(),
             branch: branch.to_owned(),
             branch_source,
+            previous_commit: tracking
+                .as_ref()
+                .and_then(|t| t.previous.clone())
+                .filter(|_| branch_source == BranchSource::Origin),
+            offline,
             commit,
             destination,
             pointer_checkout,
@@ -480,10 +561,36 @@ fn review(
         storage: storage.clone(),
         origin: origin.to_owned(),
         grant,
+        tracking,
+        checked_origin,
     })
 }
 
 impl Plan {
+    fn check_upstream(
+        &self,
+        git: &Git,
+        bare: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(), WorkspaceError> {
+        if let Some(before) = &self.tracking {
+            let s = &self.summary;
+            if s.branch_source == BranchSource::Origin {
+                review_git(
+                    git.verify_tracking(bare, &s.branch, &s.commit, cancel),
+                    cancel,
+                )?;
+            } else if &review_git(
+                git.branch_tracking(bare, &s.branch, Some(s.commit.clone()), cancel),
+                cancel,
+            )? != before
+            {
+                return Err(stale());
+            }
+        }
+        Ok(())
+    }
+
     fn register_in(&self, registry: &mut Registry) -> Result<(), WorkspaceError> {
         let s = &self.summary;
         let connection = registry
@@ -553,7 +660,7 @@ impl Plan {
 
     fn into_record(mut self, accept_pointers: bool) -> Record {
         // Creating and recovering a new local branch use the pinned local commit.
-        if self.summary.branch_source == BranchSource::NewLocal {
+        if self.summary.branch_source != BranchSource::Origin {
             self.grant = None;
         }
         let pointers_accepted = accept_pointers
@@ -716,7 +823,7 @@ fn release_failed_checkout(
     {
         return Ok(false);
     }
-    if s.branch_source.creates_branch() {
+    if s.branch_source.prepares_branch() {
         // Keep the branch this operation already created. Its commit must
         // still be anchored before we release the private operation refs.
         require_tip(git, bare, s, &AtomicBool::new(false))?;
@@ -779,18 +886,21 @@ fn apply(
         progress("Preparing branch");
         check_cancel(cancel)?;
         record.verify_checkpoint(pending)?;
-        plan.locations(registry, git, cancel)?;
+        let current = plan.locations(registry, git, cancel)?;
+        review_git(
+            git.validate_checkout_config_at(&current.bare, cancel),
+            cancel,
+        )?;
         require_vacant(&s.destination)?;
         review_git(
             git.require_branch_available_cancellable(bare, &s.branch, &s.destination, cancel),
             cancel,
         )?;
-        if s.branch_source.creates_branch() && matches!(record.phase, Phase::Planned) {
+        if s.branch_source.prepares_branch() && matches!(record.phase, Phase::Planned) {
             if review_git(
                 git.local_branch_tip_cancellable(bare, &s.branch, cancel),
                 cancel,
-            )?
-            .is_some()
+            )? != s.previous_commit
             {
                 return Err(stale());
             }
@@ -806,6 +916,7 @@ fn apply(
                             name: &s.branch,
                             commit: &s.commit,
                         },
+                        plan.tracking.as_ref(),
                         &record.id,
                         cancel,
                     ),
@@ -828,9 +939,13 @@ fn apply(
             ),
             BranchSource::Origin => git.create_pinned_origin_branch(
                 bare,
-                &locations.workspace.path,
-                &s.branch,
-                &s.commit,
+                &s.destination,
+                ReviewedOriginBranch {
+                    origin: &plan.origin,
+                    name: &s.branch,
+                    commit: &s.commit,
+                },
+                plan.tracking.as_ref(),
                 &record.id,
                 cancel,
             ),
@@ -881,6 +996,7 @@ fn apply(
         plan.locations(registry, git, cancel)?;
         require_vacant(&s.destination)?;
         require_tip(git, bare, s, cancel)?;
+        plan.check_upstream(git, bare, cancel)?;
         review_git(
             git.require_branch_available_cancellable(bare, &s.branch, &s.destination, cancel),
             cancel,
@@ -905,6 +1021,7 @@ fn apply(
         let checkout = matching(&s.destination, identity, "checkout")?;
         if is_empty(&checkout.path)? {
             require_tip(git, bare, s, cancel)?;
+            plan.check_upstream(git, bare, cancel)?;
             review_git(
                 git.require_branch_available_cancellable(bare, &s.branch, &checkout.path, cancel),
                 cancel,
@@ -940,6 +1057,7 @@ fn apply(
         plan.register_in(&mut next)?;
         let verify_for_publication = || {
             let current = plan.locations(registry, git, cancel)?;
+            plan.check_upstream(git, &current.bare.path, cancel)?;
             let current_checkout = matching(&s.destination, &checkout.identity, "checkout")?;
             let tip = if verified_on_entry {
                 CheckoutTip::ReviewedOrDescendant
@@ -962,7 +1080,7 @@ fn apply(
                 record.verify_checkpoint(pending)?;
                 require_registry_revision(data, &catalog.revision)?;
                 let _verified = verify_for_publication()?;
-                if s.branch_source.creates_branch()
+                if s.branch_source.prepares_branch()
                     && git
                         .local_branch_tip(bare, &s.branch)
                         .map_err(git_error)?
@@ -990,7 +1108,7 @@ fn apply(
     progress("Finishing operation");
     check_cancel(cancel)?;
     record.verify_checkpoint(pending)?;
-    if s.branch_source.creates_branch() {
+    if s.branch_source.prepares_branch() {
         plan.locations(registry, git, cancel)?;
         record.finish_branch_refs(git, bare, None)?;
     }

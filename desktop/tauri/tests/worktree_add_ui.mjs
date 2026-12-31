@@ -7,6 +7,41 @@ const reviewed = { token: 'review', workspaceId: 'w', workspaceFolder: 'D:/work'
 const pending = { ...reviewed, id: 'operation', canResume: true };
 const candidates = (...repositoryIds) => ({repositoryIds, catalogEmpty:repositoryIds.length === 0});
 
+test('a local-only choice is explicit for each single or batch review', async () => {
+  const calls = [];
+  const add = createWorktreeAddSession(async (cmd, args) => {
+    if (cmd === 'list_worktree_add_candidates') return candidates('api','web');
+    if (cmd === 'begin_worktree_add_batch_review') return 'request';
+    if (cmd.startsWith('review_worktree_add')) {
+      calls.push([cmd,args.offline]);
+      return { ...reviewed, offline:args.offline, entries:args.entries };
+    }
+  });
+  const entries = ['api','web'].map(repositoryId => ({repositoryId,branch:'release'}));
+  await add.open('w');
+  await add.reviewEntries(entries, true);
+  await add.editReview();
+  await add.reviewEntries(entries.slice(0,1),true);
+  await add.close();
+  await add.open('w');
+  await add.review('api','main');
+  assert.deepEqual(calls,[['review_worktree_add_batch',true],['review_worktree_add',true],['review_worktree_add',undefined]]);
+});
+
+test('review explains the fast-forward and identifies the current commit', () => {
+  const elements = new Proxy({}, {get: (values,key) => values[key] ??= {
+    hidden:true, addEventListener() {}, replaceChildren() {}, focus() {}, showModal() {this.open=true;}, getClientRects(){return [];},
+  }});
+  const state = {form:'review',repositories:[],review:{...reviewed,previousCommit:'b'.repeat(40)}};
+  const render = bindWorktreeAddView(elements,{state});
+  render();
+  assert.match(elements['add-review-source'].textContent,/fast-forward/i);
+  assert.match(elements['add-review-source'].textContent,/bbbbbbb/);
+  state.review = {...reviewed, branchSource:'local', offline:true};
+  render();
+  assert.match(elements['add-review-source'].textContent,/offline|local branches only/i);
+});
+
 test('review renders the pointer count, affected paths, cache behavior and deferred inspection', () => {
   const elements = new Proxy({}, {get: (values, key) => values[key] ??= {
     hidden:true, addEventListener() {}, replaceChildren() {}, focus() {}, showModal() { this.open = true; },

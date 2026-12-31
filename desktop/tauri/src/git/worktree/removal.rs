@@ -1,3 +1,6 @@
+mod missing;
+pub(crate) use missing::MissingRegistration;
+
 use std::{
     collections::BTreeSet,
     ffi::OsStr,

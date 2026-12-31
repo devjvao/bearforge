@@ -20,6 +20,7 @@ let cleanFailure = false;
 let finishImport;
 let cloneReview, usedCloneAccount;
 let pausedClone, abandonToken;
+let archiveRecord, archiveToken, releaseFixture = false;
 let orphanedConnection;
 let catalogMembershipFixture = false;
 let catalogStatus;
@@ -119,6 +120,9 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
         preserves:['Files in the original workspace.'],cannotRecover:[]};
     case 'review_missing_checkout':
       if (args.workspaceId !== 'beta' || args.repositoryId !== 'api') throw Error('Expected to review Beta/api');
+      if (releaseFixture) return {workspaceId:'beta',repositoryId:'api',savedPath:checkoutMissing.path,
+        barePath:'D:/bare/api.git',expectedBranch:'main',expectedHead:'abcdef',canReviewRelease:true,
+        canConfirm:false,blockers:['Git still registers the missing checkout.']};
       if (recreateCheckoutFixture) return {workspaceId:'beta',repositoryId:'api',savedPath:checkoutMissing.path,
         barePath:'D:/bare/api.git',workspaceIdentityVerified:true,bareIdentityVerified:true,expectedBranch:'main',
         expectedHead:'abcdef',registrations:[],blockers:[],canConfirm:true,token:'checkout-token'};
@@ -127,6 +131,11 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
         registrations:[{path:'D:/work/beta/api',branch:'main',head:'abcdef',locked:true,stale:true,atSavedPath:true}],
         blockers:['Resolve the locked Git registration.'],preserves:['The bare repository and its local refs.'],
         cannotRecover:['Uncommitted files from the missing checkout.']};
+    case 'review_checkout_release':
+      if (!releaseFixture || args.workspaceId !== 'beta' || args.repositoryId !== 'api') throw Error('Unexpected release review');
+      return {workspaceId:'beta',repositoryId:'api',savedPath:checkoutMissing.path,
+        barePath:'D:/bare/api.git',expectedBranch:'main',expectedHead:'abcdef',canConfirm:true,
+        token:'release-token',retainedPath:'D:/bare/api.git/.bearforge-released/fixture',residualFiles:true};
     case 'begin_recovery_review': return String(calls.length);
     case 'cancel_recovery_review':
     case 'cancel_recovery_review_request': return;
@@ -327,9 +336,15 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
       orphanedConnection = 'other';
       return;
     case 'list_worktree_add_operations':
+      if (archiveRecord?.kind === 'add') return [archiveRecord];
       if (bulkWorktreeAdd?.listError) throw bulkWorktreeAdd.listError;
       return bulkWorktreeAdd?.pending ? [bulkWorktreeAdd.pending] : [];
     case 'review_worktree_add':
+      if (args.offline) return {token:'offline-token', workspaceId:args.workspaceId, workspaceFolder:'D:/work/alpha', repositoryId:args.repositoryId,
+        branch:args.branch, offline:true, branchSource:'local', commit:'f'.repeat(40), destination:'D:/work/alpha/api'};
+      if (args.branch === 'fast-forward') return {token:'advance-token', workspaceId:args.workspaceId, workspaceFolder:'D:/work/alpha',
+        repositoryId:args.repositoryId, branch:args.branch, branchSource:'origin', previousCommit:'b'.repeat(40),
+        commit:'c'.repeat(40), destination:'D:/work/alpha/api'};
       return {token:'add-token', workspaceId:args.workspaceId, workspaceFolder:'D:/work/alpha', repositoryId:args.repositoryId,
         branch:args.branch, branchSource:'newLocal', commit:'a'.repeat(40), destination:'D:/work/alpha/api'};
     case 'cancel_worktree_add_review': return;
@@ -401,13 +416,34 @@ window.__TAURI__ = {core:{Channel: class { constructor(onmessage) { this.onmessa
       bulkWorktreeAdd.pending = null;
       return {status:'completed'};
     }
-    case 'list_import_operations': return pendingBatch ? [pendingBatch] : [];
+    case 'list_import_operations': return archiveRecord?.kind === 'import' ? [archiveRecord] : pendingBatch ? [pendingBatch] : [];
+    case 'review_operation_archive':
+      if (!archiveRecord || args.id !== archiveRecord.id || args.kind !== archiveRecord.kind) throw Error('Unexpected archive');
+      archiveToken = 'archive-' + calls.length;
+      return {token:archiveToken, id:args.id, kind:args.kind, archive:'D:/data/operations/archived/' + args.id + '.json',
+        entries:Array.from({length:args.kind === 'add' ? 1 : 32}, (_,i) => ({
+          repositoryId:'repo-' + i, branch:args.kind === 'add' ? 'topic' : null, destination:'D:/before/repo-' + i,
+          registered:i===0, present:i!==0, staging:null, stagingPresent:false}))};
+    case 'cancel_operation_archive':
+      if (!archiveToken || args.token !== archiveToken) throw Error('Unreviewed cancellation');
+      archiveToken = null;
+      return;
+    case 'confirm_operation_archive': {
+      if (!archiveToken || args.token !== archiveToken) throw Error('Unreviewed archive');
+      const path = 'D:/data/operations/archived/' + archiveRecord.id + '.json';
+      archiveRecord = archiveToken = null;
+      return path;
+    }
     case 'list_connections': return nextConnectionReads.shift()?.promise ?? connections.slice();
     case 'credential_storage_limitation': return credentialStorageLimitation;
     case 'review_repository_clone':
       cloneReview={token:'clone-token',source:args.source,sourceKind:'remote',repositoryId:args.repositoryId,
         destination:'D:/bare/' + args.repositoryId + '.git'};
       return cloneReview;
+    case 'review_repository_rebuild':
+      if (args.repositoryId !== 'tools') throw Error('Rebuild must use the selected missing repository');
+      return {token:'rebuild-token',rebuild:true,source:'https://example.test/team/tools.git',sourceKind:'remote',
+        repositoryId:'tools',destination:'D:/bare/tools.git'};
     case 'cancel_clone_review': return;
     case 'clone_https_repository': {
       if (args.token !== cloneReview.token || !args.requestId) throw Error('Missing reviewed clone');
@@ -1120,6 +1156,26 @@ async function run() {
   check(by('recovery-feedback').textContent.includes('D:/bare/.bearforge-clone-stage'),'preserved clone staging path');
   check(document.activeElement === by('recovery-feedback'), 'abandon result receives focus');
   click('dismiss-recovery');
+  for (const kind of ['import', 'add']) {
+    archiveRecord = {kind,id:'paused-' + kind,repositoryId:'repo-0',workspaceId:'alpha',
+      branch:'topic',destination:'D:/before/repo-0',canResume:true,canArchive:true,rows:[]};
+    await until(()=>!by('refresh-operations').disabled,'recovery refresh ready');
+    click('refresh-operations');
+    await until(()=>abandonButton()?.dataset.workflow === kind && !abandonButton().disabled,'archive action for ' + kind);
+    abandonButton().click();
+    await until(()=>by('abandon-dialog').open && !by('confirm-abandon').disabled,'archive confirmation for ' + kind);
+    const paths = by('abandon-paths');
+    const last = paths.lastElementChild;
+    last.scrollIntoView({block:'nearest'});
+    const bounds = last.getBoundingClientRect();
+    check(last.textContent.includes(kind === 'import' ? 'repo-31' : 'topic') && bounds.bottom <= innerHeight &&
+      by('confirm-abandon').getBoundingClientRect().bottom <= innerHeight && by('abandon-dialog').scrollWidth <= by('abandon-dialog').clientWidth + 1,
+      'archive details and confirmation fit for ' + kind);
+    click('confirm-abandon');
+    await until(()=>!archiveRecord && !by('abandon-dialog').open && by('recovery-feedback').textContent.includes('paused-' + kind + '.json'),
+      'archived ' + kind + ' record and retained files');
+    click('dismiss-recovery');
+  }
   click('settings-storage');
   check(by('storage-panel').checkVisibility() && !by('operations-panel').checkVisibility(), 'return to Storage');
   click('show-repositories');
@@ -1296,6 +1352,18 @@ async function run() {
   click('add-worktree');
   const onlyBranch = () => by('add-branches').querySelector('input[data-repository-id="api"]');
   await until(()=>onlyBranch(),'a sole managed repository is selected');
+  onlyBranch().value = 'fast-forward';
+  onlyBranch().dispatchEvent(new Event('input',{bubbles:true}));
+  click('review-add');
+  await until(()=>by('add-review-source').textContent.includes('bbbbbbbbbbbb'),'fast-forward shows the previous tip');
+  click('edit-add-review');
+  await until(()=>!by('add-local-only').disabled,'offline option ready');
+  click('add-local-only');
+  click('review-add');
+  await until(()=>by('add-review-source').textContent.includes('Offline'),'local branch review');
+  click('edit-add-review');
+  await until(()=>!by('add-local-only').disabled,'switch back to origin');
+  click('add-local-only');
   onlyBranch().value = 'feature/new';
   onlyBranch().dispatchEvent(new Event('input',{bubbles:true}));
   click('review-add');
@@ -1553,6 +1621,19 @@ async function run() {
     by('drift-recovery-dialog').scrollWidth<=by('drift-recovery-dialog').clientWidth+1,'checkout review explains lost files and fits the viewport');
   click('drift-recovery-close');
   await until(()=>document.activeElement===checkoutOpener,'closing a review restores its available opener');
+  releaseFixture = true;
+  click('review-missing-checkout');
+  await until(()=>by('review-checkout-release'),'release requires its own review');
+  click('review-checkout-release');
+  await until(()=>by('checked-missing-checkout'),'verify release evidence');
+  check(by('drift-recovery-confirm').disabled && by('drift-recovery-facts').textContent.includes('.bearforge-released/fixture'),
+    'release requires checking for a moved checkout and shows the preservation path');
+  by('checked-missing-checkout').scrollIntoView({block:'nearest'});
+  click('checked-missing-checkout');
+  check(!by('drift-recovery-confirm').disabled && by('drift-recovery-confirm').getBoundingClientRect().bottom <= innerHeight,
+    'release confirmation remains reachable');
+  click('drift-recovery-close');
+  releaseFixture = false;
   recreateCheckoutFixture = true;
   click('show-attention');
   checkoutOpener.focus();
@@ -1638,6 +1719,21 @@ async function run() {
     by('catalog-rows').textContent.includes(bareMissing.message),'completed health check adds the tool repository diagnosis');
   check(by('repository-filter').value==='tools' && by('repository-count').textContent==='1 of 2',
     'repository health results preserve the active filter');
+  const rebuildButton = by('catalog-rows').querySelector('[data-rebuild=tools]');
+  check(rebuildButton && !by('catalog-rows').querySelector('[data-rebuild=api]'),'only unused missing storage can be rebuilt');
+  rebuildButton.focus();
+  rebuildButton.click();
+  await until(()=>by('rebuild-confirmation').checkVisibility(), 'missing repository rebuild review');
+  check(by('confirm-clone').disabled && by('clone-review-destination').textContent === 'D:/bare/tools.git', 'rebuild destination and history warning');
+  const rebuildActionsVisible = () => by('cancel-clone').getBoundingClientRect().top >= 0 &&
+    by('confirm-clone').getBoundingClientRect().bottom <= innerHeight;
+  check(rebuildActionsVisible(), 'rebuild actions are visible when the review opens');
+  by('rebuild-checked').scrollIntoView({ block: 'nearest' });
+  click('rebuild-checked');
+  check(!by('confirm-clone').disabled && rebuildActionsVisible() &&
+    by('clone-dialog').scrollWidth <= by('clone-dialog').clientWidth + 1, 'rebuild confirmation fits after scrolling to the warning');
+  click('cancel-clone');
+  await until(()=>document.activeElement===rebuildButton,'return to rebuild opener');
   set('repository-filter','');
   await until(()=>visibleCatalogActions().length===4 && by('storage-advisory-check').checkVisibility(),
     'verified storage and current catalog actions before registry loss');
